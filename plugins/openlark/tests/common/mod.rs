@@ -113,6 +113,8 @@ pub struct World {
     pub calendar_events: Vec<Value>,
     pub calendar_event_details: HashMap<String, Value>,
     pub failed_calendars: Vec<String>,
+    /// Scripted responses for multi-domain read RPCs (`method -> result JSON`).
+    pub rpc_results: HashMap<String, Value>,
 }
 
 impl World {
@@ -173,6 +175,7 @@ impl World {
             calendar_events: Vec::new(),
             calendar_event_details: HashMap::new(),
             failed_calendars: Vec::new(),
+            rpc_results: HashMap::new(),
         }
     }
 
@@ -488,6 +491,9 @@ impl Fake {
             "people.batch" => {
                 keys(&["users"])?;
                 need(&w, "people.read")?;
+                if let Some(res) = w.rpc_results.get("people.batch") {
+                    return Ok(res.clone());
+                }
                 let ids: Vec<&str> =
                     p["users"].as_array().ok_or_else(invalid)?.iter().filter_map(Value::as_str).collect();
                 let people: Vec<Value> = ids
@@ -507,8 +513,11 @@ impl Fake {
             }
             // Grace's card names her departments; anyone else's lookup fails
             "people.get" => {
-                keys(&["user"])?;
+                keys(&["user", "chat"])?;
                 need(&w, "people.read")?;
+                if let Some(res) = w.rpc_results.get("people.get") {
+                    return Ok(res.clone());
+                }
                 match p["user"].as_str() {
                     Some(GRACE) => Ok(json!({"person": w.users[GRACE], "profile": "ok", "departments": {"state": "ok",
                         "paths": [{"accessible": true, "nodes": [{"id": "1", "name": "R&D"}, {"id": "2", "name": " Design "}]}]}})),
@@ -557,7 +566,29 @@ impl Fake {
                     .cloned();
                 found.ok_or_else(|| fail("not_found"))
             }
-            _ => Err(fail("unsupported")),
+            other => {
+                let required_scope = match other {
+                    m if m.starts_with("search.") => Some("search.read"),
+                    m if m.starts_with("docs.") || m.starts_with("wiki.") || m.starts_with("drive.") => {
+                        Some("docs.read")
+                    }
+                    m if m.starts_with("tasks.") || m.starts_with("task_lists.") => Some("tasks.read"),
+                    m if m.starts_with("meetings.") || m.starts_with("minutes.") => Some("meetings.read"),
+                    m if m.starts_with("approval.") => Some("approvals.read"),
+                    m if m.starts_with("mail.") => Some("mail.read"),
+                    m if m.starts_with("okr.") => Some("okr.read"),
+                    m if m.starts_with("people.") => Some("people.read"),
+                    m if m.starts_with("org.") || m.starts_with("teams.") => Some("org.read"),
+                    _ => None,
+                };
+                if let Some(scope) = required_scope {
+                    need(&w, scope)?;
+                    if let Some(res) = w.rpc_results.get(other) {
+                        return Ok(res.clone());
+                    }
+                }
+                Err(fail("unsupported"))
+            }
         }
     }
 

@@ -20,6 +20,7 @@ impl Bridge {
             return match method {
                 "me.get" => self.me_get(),
                 "profile.call" => self.profile_call(params).await,
+                "connector.call" => self.connector_call(params).await,
                 _ => Err(RpcError::new(Reason::Unsupported, "this server does not have that method")),
             };
         }
