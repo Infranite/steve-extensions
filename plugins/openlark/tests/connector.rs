@@ -369,11 +369,12 @@ async fn connector_event_feed_clamps_reminder_time_and_isolates_cursors() {
     rig.fake().append(json!({"kind": "calendar", "op": "upsert", "object_id": "reminder/e4", "at_ms": future_start}));
 
     let batch = hub.batch_with_items().await;
-    let cursor = batch["cursor"].as_str().unwrap().to_string();
+    let mut cursor = batch["cursor"].as_str().unwrap().to_string();
     assert!(cursor.starts_with("c1:"));
     let mut items = batch["items"].as_array().unwrap().clone();
     while items.len() < 5 {
         let next = hub.batch_with_items().await;
+        cursor = next["cursor"].as_str().unwrap().to_string();
         items.extend(next["items"].as_array().unwrap().iter().cloned());
     }
     assert_eq!(items[0]["event_type"], "calendar.event.upsert");
