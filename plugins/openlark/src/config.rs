@@ -111,8 +111,6 @@ pub struct Timing {
     pub hello_wait: Duration,
     /// A gateway silent for this long is taken as gone (it pings every 20 s).
     pub gateway_idle: Duration,
-    /// The wait between lookups of a group whose shared chat id is not known yet.
-    pub oc_retry: Duration,
 }
 
 impl Default for Timing {
@@ -127,7 +125,6 @@ impl Default for Timing {
             reconnect_max: Duration::from_secs(30),
             hello_wait: Duration::from_secs(5),
             gateway_idle: Duration::from_secs(70),
-            oc_retry: Duration::from_secs(1),
         }
     }
 }

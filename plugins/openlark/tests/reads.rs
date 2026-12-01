@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::*;
 use serde_json::{Value, json};
 
@@ -381,4 +383,60 @@ async fn a_gateway_error_keeps_its_meaning() {
     }
     rig.fake().w().fail.clear();
     hub.call("chats.get", read).await.unwrap();
+}
+
+#[tokio::test]
+async fn deep_walk_runs_in_bounded_concurrent_waves() {
+    let rig = Rig::with(|w| {
+        w.delay = Duration::from_millis(40);
+    })
+    .await;
+    let base = now_ms() - 3_600_000;
+    fill(&rig, 40, base);
+    let mut hub = rig.hub().await;
+    // Warm chats.get first so timing measures pure walk_back concurrency.
+    hub.call("chats.get", json!({"chat_id": GROUP_OC})).await.unwrap();
+
+    let params = json!({"chat_id": GROUP_OC, "from_ms": base, "to_ms": base + 50_000, "limit": 1});
+    let t0 = std::time::Instant::now();
+    let page = hub.call("messages.history", params).await.unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(page["complete"], true);
+    assert_eq!(texts(&page), ["m0"]);
+    // Serial 40 pages * 40ms would take >= 1600ms; 1 + wave1 + wave2 <= ~3 waves (< 600ms).
+    assert!(elapsed < Duration::from_millis(600), "deep walk took {elapsed:?}");
+}
+
+#[tokio::test]
+async fn bracket_probe_matches_exact_boundaries_across_depths() {
+    let rig = Rig::start().await;
+    let base = now_ms() - 3_600_000;
+    fill(&rig, 125, base);
+    let mut hub = rig.hub().await;
+
+    // 125 messages at limit=3 (42 pages total): test bounded windows across depths 0, 2, 5, 18, 35, and >40.
+    for (start_idx, end_idx, expected_from, expected_complete) in [
+        (122usize, 125usize, 122usize, true),
+        (116, 120, 116, true),
+        (107, 111, 107, true),
+        (68, 73, 68, true),
+        (17, 22, 17, true),
+        (0, 12, 5, false),
+    ] {
+        let from_ms = if expected_complete { base + i64::try_from(start_idx).unwrap() * 1_000 } else { base - 500 };
+        let to_ms = base + i64::try_from(end_idx).unwrap() * 1_000;
+        let params = json!({"chat_id": GROUP_OC, "from_ms": from_ms, "to_ms": to_ms, "limit": 3, "order": "asc"});
+        let pages = read_all(&mut hub, params).await;
+        assert!(pages.iter().all(|p| p["complete"] == expected_complete), "idx={start_idx}");
+        let got: Vec<String> = pages.iter().flat_map(texts).collect();
+        let expected: Vec<String> = (expected_from..end_idx).map(|i| format!("m{i}")).collect();
+        assert_eq!(got, expected, "idx={start_idx}");
+    }
+
+    // Desc order targeting mid-depth stops accurately too.
+    let desc_params =
+        json!({"chat_id": GROUP_OC, "from_ms": base + 17_000, "to_ms": base + 22_000, "limit": 3, "order": "desc"});
+    let desc_pages = read_all(&mut hub, desc_params).await;
+    let desc_got: Vec<String> = desc_pages.iter().flat_map(texts).collect();
+    assert_eq!(desc_got, ["m21", "m20", "m19", "m18", "m17"]);
 }

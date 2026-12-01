@@ -421,7 +421,7 @@ async fn a_chat_keeps_the_id_it_was_announced_under() {
 }
 
 #[tokio::test]
-async fn a_shared_id_that_is_a_moment_late_is_waited_for() {
+async fn a_group_without_shared_id_settles_immediately_without_retrying() {
     let rig = Rig::with(|w| {
         w.oc_missing.insert(GROUP.into(), 1);
     })
@@ -429,6 +429,80 @@ async fn a_shared_id_that_is_a_moment_late_is_waited_for() {
     let mut hub = rig.hub().await;
     hub.subscribe_now().await;
     rig.fake().post(GROUP, GRACE, "a");
+    assert_eq!(hub.items(1).await[0]["chat_id"], GROUP);
+    assert_eq!(rig.fake().w().called("chats.get").len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_feed_digestion_preserves_seq_order_and_dedupes_chats() {
+    let rig = Rig::with(|w| {
+        w.delay = Duration::from_millis(60);
+    })
+    .await;
+    let mut hub = rig.hub().await;
+    hub.subscribe_now().await;
+    let t0 = std::time::Instant::now();
+    {
+        let mut w = rig.fake().w();
+        let ts = now_ms() + 100;
+        for i in 1..=8 {
+            let text = format!("msg-{i}");
+            let msg = json!({
+                "id": format!("m{i}"),
+                "chat": GROUP,
+                "sender": {"id": GRACE, "name": "Grace", "kind": "user"},
+                "created_ms": ts + i64::from(i),
+                "recalled": false,
+                "content": {"type": "text", "text": text},
+                "mentions": [],
+            });
+            w.messages.push(msg.clone());
+            w.head += 1;
+            let seq = w.head;
+            w.journal.push(json!({
+                "seq": seq,
+                "kind": "message",
+                "op": "upsert",
+                "chat": GROUP,
+                "message_id": format!("m{i}"),
+                "mine": false,
+                "message": msg,
+            }));
+        }
+    }
+    rig.fake().notify();
+    let items = hub.items(8).await;
+    let elapsed = t0.elapsed();
+    let got: Vec<&str> = items.iter().map(|i| i["message"]["text"].as_str().unwrap()).collect();
+    assert_eq!(got, ["msg-1", "msg-2", "msg-3", "msg-4", "msg-5", "msg-6", "msg-7", "msg-8"]);
+    assert_eq!(rig.fake().w().called("chats.get").len(), 1, "per-chat singleflight dedupes unseen chat lookup");
+    assert!(elapsed < Duration::from_millis(350), "took {elapsed:?}, expected concurrent execution");
+}
+
+#[tokio::test]
+async fn gap_for_announced_chat_uses_announced_ext_id_instead_of_wildcard() {
+    let mut rig = Rig::start().await;
+    let mut hub = rig.hub().await;
+    hub.subscribe_now().await;
+    rig.fake().post(GROUP, GRACE, "warmup");
     assert_eq!(hub.items(1).await[0]["chat_id"], GROUP_OC);
-    assert_eq!(rig.fake().w().called("chats.get").len(), 2);
+    drop(hub);
+
+    // Restart bridge so in-memory chat cache is empty while chats.json retains GROUP -> GROUP_OC.
+    rig.stop_bridge().await;
+    rig.fake().w().fail.insert("chats.get".into(), ("upstream".into(), None));
+    rig.start_bridge().await;
+
+    let mut hub = rig.hub().await;
+    hub.subscribe_now().await;
+    {
+        let mut w = rig.fake().w();
+        w.head += 1;
+        let seq = w.head;
+        w.journal.push(json!({"seq": seq, "kind": "gap", "from": seq, "to": seq, "chats": [GROUP]}));
+    }
+    rig.fake().notify();
+    let item = hub.items(1).await.remove(0);
+    assert_eq!(item["type"], "gap");
+    assert_eq!(item["chats"], json!([GROUP_OC]));
 }
