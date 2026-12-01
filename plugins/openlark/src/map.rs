@@ -1,8 +1,6 @@
 //! Gateway objects as the external channel protocol's objects (§6). Nothing here calls the
 //! gateway; what the gateway does not say stays null.
 
-use std::collections::HashSet;
-
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -66,16 +64,26 @@ fn email(raw: &str) -> Option<String> {
     (ok && !e.chars().any(|c| c.is_control() || c.is_whitespace())).then_some(e)
 }
 
+/// All valid, normalised email addresses of a user (`email` first, then `enterprise_email`).
+pub fn emails(u: &User) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in [&u.email, &u.enterprise_email].into_iter().flatten().filter_map(|e| email(e)) {
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// Primary email address of a user (`email`, falling back to `enterprise_email`).
+pub fn primary_email(u: &User) -> Option<String> {
+    [&u.email, &u.enterprise_email].into_iter().flatten().find_map(|e| email(e))
+}
+
 /// The other handles of a user: mail addresses, and the `union_id` under the system Steve's
 /// Feishu bot adapter uses, so that the same person matches across both.
 pub fn aliases(u: &User) -> Vec<Value> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for e in [&u.email, &u.enterprise_email].into_iter().flatten().filter_map(|e| email(e)) {
-        if seen.insert(e.clone()) {
-            out.push(json!({"kind": "email", "value": e}));
-        }
-    }
+    let mut out: Vec<Value> = emails(u).into_iter().map(|e| json!({"kind": "email", "value": e})).collect();
     if let Some(union) = u.union_id.as_deref().filter(|v| opaque_ok(v, 256)) {
         out.push(json!({"kind": "platform", "system": FEISHU_SYSTEM, "value": union}));
     }
@@ -316,7 +324,7 @@ pub fn org(p: &Profile) -> Option<String> {
 /// signed-in user's own tenant is.
 pub fn person(p: &Person, me: Option<&Identity>, org: Option<String>) -> Value {
     let same_tenant = me.is_some_and(|i| p.user.tenant_id.as_deref() == Some(i.tenant_id.as_str()));
-    let mail = [&p.user.email, &p.user.enterprise_email].into_iter().flatten().find_map(|e| email(e));
+    let mail = primary_email(&p.user);
     json!({
         "user": id_handle(&p.user.id),
         "display": display(&p.user),

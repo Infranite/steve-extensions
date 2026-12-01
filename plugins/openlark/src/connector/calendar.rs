@@ -9,6 +9,7 @@ use crate::bridge::Bridge;
 use crate::ext::proto::{Reason, Rpc, RpcError};
 use crate::gateway::client::GwError;
 use crate::gateway::link::{Identity, LinkState};
+use crate::map;
 
 pub const PROFILE_ID: &str = "calendar.v1";
 
@@ -249,7 +250,7 @@ pub fn decode_event_id(encoded: &str) -> (&str, Option<i64>) {
 }
 
 fn map_calendar(cal: GwCalendar, me: Option<&Identity>) -> Value {
-    let kind = if cal.own || cal.kind == "primary" {
+    let kind = if cal.own {
         "primary"
     } else if matches!(cal.kind.as_str(), "google" | "exchange" | "email" | "activity" | "phone") {
         "subscribed"
@@ -274,10 +275,10 @@ fn map_calendar(cal: GwCalendar, me: Option<&Identity>) -> Value {
     if is_own {
         let mut owner = json!({"self": true});
         if let Some(me) = me {
-            if let Some(email) = me.user.email.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(email) = map::primary_email(&me.user) {
                 owner["email"] = email.into();
             }
-            if let Some(name) = me.user.name.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(name) = map::display(&me.user) {
                 owner["name"] = name.into();
             }
             owner["ref"] = format!("lark:{}", me.user.id).into();
@@ -362,9 +363,12 @@ fn map_person(a: &GwAttendee, me: Option<&Identity>) -> Value {
         obj["ref"] = format!("lark:{uid}").into();
     }
     let is_self = me.is_some_and(|m| {
-        a.user.as_deref() == Some(m.user.id.as_str())
-            || (a.email.is_some()
-                && m.user.email.as_deref().is_some_and(|e| a.email.as_deref().unwrap().eq_ignore_ascii_case(e)))
+        a.user.as_deref().is_some_and(|uid| !uid.is_empty() && uid == m.user.id)
+            || a.email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|ae| map::emails(&m.user).iter().any(|e| ae.eq_ignore_ascii_case(e)))
     });
     if is_self {
         obj["self"] = true.into();
@@ -488,6 +492,7 @@ mod tests {
             },
             None,
         );
+        assert_eq!(own["kind"], "primary");
         assert_eq!(own["owner"]["self"], true);
         assert_eq!(own["color"], "#ffffff");
 
@@ -504,6 +509,7 @@ mod tests {
             },
             None,
         );
+        assert_eq!(shared["kind"], "shared");
         assert_eq!(shared["owner"]["self"], false);
         assert_eq!(shared["owner"]["ref"], "lark-cal:c_col");
 
@@ -547,5 +553,130 @@ mod tests {
         );
         assert_eq!(all_day["original_start"], "2024-02-29");
         assert_eq!(all_day["end"]["date"], "2024-03-01");
+    }
+
+    #[test]
+    fn colleague_primary_calendar_maps_to_shared_and_keeps_self_false() {
+        let col_prim = map_calendar(
+            GwCalendar {
+                id: "c_col_prim".into(),
+                name: "Colleague Primary".into(),
+                kind: "primary".into(),
+                role: "free_busy".into(),
+                own: false,
+                shown: true,
+                timezone: None,
+                color: None,
+            },
+            None,
+        );
+        assert_eq!(col_prim["kind"], "shared");
+        assert_eq!(col_prim["owner"]["self"], false);
+
+        let subscribed = map_calendar(
+            GwCalendar {
+                id: "c_google".into(),
+                name: "Google".into(),
+                kind: "google".into(),
+                role: "reader".into(),
+                own: false,
+                shown: true,
+                timezone: None,
+                color: None,
+            },
+            None,
+        );
+        assert_eq!(subscribed["kind"], "subscribed");
+        assert_eq!(subscribed["owner"]["self"], false);
+    }
+
+    #[test]
+    fn enterprise_email_and_en_name_fallback_for_owner_and_attendees() {
+        use crate::gateway::wire::User;
+
+        let me_enterprise_only = Identity {
+            user: User {
+                id: "100".into(),
+                enterprise_email: Some("Ada@Corp.Example".into()),
+                en_name: Some("Ada Lovelace".into()),
+                ..User::default()
+            },
+            tenant_id: "t1".into(),
+        };
+        let cal = map_calendar(
+            GwCalendar {
+                id: "c_own".into(),
+                name: "Primary".into(),
+                kind: "primary".into(),
+                role: "owner".into(),
+                own: true,
+                shown: true,
+                timezone: None,
+                color: None,
+            },
+            Some(&me_enterprise_only),
+        );
+        assert_eq!(cal["owner"]["email"], "ada@corp.example");
+        assert_eq!(cal["owner"]["name"], "Ada Lovelace");
+
+        let att_ent = map_person(
+            &GwAttendee {
+                user: None,
+                email: Some("  ADA@CORP.EXAMPLE ".into()),
+                name: Some("Ada".into()),
+                status: "accept".into(),
+                organizer: false,
+                optional: false,
+            },
+            Some(&me_enterprise_only),
+        );
+        assert_eq!(att_ent["self"], true);
+
+        let me_both = Identity {
+            user: User {
+                id: "100".into(),
+                email: Some("personal@example.com".into()),
+                enterprise_email: Some("ada@corp.example".into()),
+                name: Some("Ada".into()),
+                ..User::default()
+            },
+            tenant_id: "t1".into(),
+        };
+        let att_personal = map_person(
+            &GwAttendee {
+                user: None,
+                email: Some("PERSONAL@example.com".into()),
+                name: None,
+                status: "accept".into(),
+                organizer: false,
+                optional: false,
+            },
+            Some(&me_both),
+        );
+        let att_corp = map_person(
+            &GwAttendee {
+                user: None,
+                email: Some("ada@corp.example".into()),
+                name: None,
+                status: "accept".into(),
+                organizer: false,
+                optional: false,
+            },
+            Some(&me_both),
+        );
+        let att_other = map_person(
+            &GwAttendee {
+                user: None,
+                email: Some("grace@corp.example".into()),
+                name: None,
+                status: "accept".into(),
+                organizer: false,
+                optional: false,
+            },
+            Some(&me_both),
+        );
+        assert_eq!(att_personal["self"], true);
+        assert_eq!(att_corp["self"], true);
+        assert!(att_other.get("self").is_none());
     }
 }

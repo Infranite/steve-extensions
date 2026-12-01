@@ -3,7 +3,6 @@
 use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
 
-use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
@@ -76,7 +75,7 @@ fn log_filter() -> EnvFilter {
 
 /// Runs either plugin binary until shutdown or fatal server error.
 pub async fn main(default_mode: Mode) -> ExitCode {
-    let args = Args::parse();
+    let args = Args::parse_for(default_mode);
     let stderr = std::io::stderr;
     tracing_subscriber::fmt()
         .with_writer(stderr)

@@ -91,11 +91,13 @@ pub async fn open(bridge: &Arc<Bridge>, from: From, subscription: String) -> Rpc
     let (events_tx, events) = mpsc::channel(1);
     let pump = Pump {
         bridge: bridge.clone(),
-        tag,
-        subscription,
-        last_seq: after,
-        whole_at_ms: resume.map_or(watermark_ms, |(_, at_ms)| at_ms.min(watermark_ms)),
-        watermark_ms: resume.is_none().then_some(watermark_ms),
+        conv: Converter {
+            tag,
+            subscription,
+            last_seq: after,
+            whole_at_ms: resume.map_or(watermark_ms, |(_, at_ms)| at_ms.min(watermark_ms)),
+            watermark_ms: resume.is_none().then_some(watermark_ms),
+        },
         conn: conn.clone(),
     };
     let task = tokio::spawn(pump.run(changes, events_tx));
@@ -117,17 +119,63 @@ pub fn parse_cursor(raw: &str, expected_tag: &str) -> Rpc<(u64, i64)> {
     let mut parts = rest.splitn(3, ':');
     let _tag = parts.next().filter(|s| *s == expected_tag).ok_or_else(bad)?;
     let seq: u64 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(bad)?;
-    let at_ms: i64 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+    let at_ms: i64 = parts.next().and_then(|s| s.parse().ok()).filter(|&t| t >= 0).ok_or_else(bad)?;
     Ok((seq, at_ms))
 }
 
-struct Pump {
-    bridge: Arc<Bridge>,
+struct Converter {
     tag: String,
     subscription: String,
     last_seq: u64,
     whole_at_ms: i64,
     watermark_ms: Option<i64>,
+}
+
+impl Converter {
+    fn convert(&mut self, changes: Vec<Change>) -> Vec<Batch> {
+        let mut out = Vec::new();
+        let mut items = Vec::new();
+        let mut moved = false;
+        for ch in changes {
+            if ch.seq <= self.last_seq {
+                continue;
+            }
+            if let Some(ev) = map_change(&ch, self.whole_at_ms, self.watermark_ms) {
+                if !items.is_empty() && items.len() >= MAX_BATCH_ITEMS {
+                    let cursor_at = self.whole_at_ms.max(now_ms());
+                    out.push(self.finish_batch(std::mem::take(&mut items), self.last_seq, cursor_at));
+                }
+                items.push(ev);
+            }
+            self.last_seq = ch.seq;
+            moved = true;
+        }
+        // A batch whose changes were all filtered out still advances `seq` and cursor.
+        if moved {
+            self.whole_at_ms = self.whole_at_ms.max(now_ms());
+            out.push(self.finish_batch(items, self.last_seq, self.whole_at_ms));
+        }
+        out
+    }
+
+    fn finish_batch(&self, items: Vec<Value>, seq: u64, cursor_at_ms: i64) -> Batch {
+        let cursor = format_cursor(&self.tag, seq, cursor_at_ms);
+        let frame = notification(
+            "changes.batch",
+            json!({
+                "subscription": self.subscription,
+                "seq": seq,
+                "cursor": cursor,
+                "items": items,
+            }),
+        );
+        Batch { seq, frame }
+    }
+}
+
+struct Pump {
+    bridge: Arc<Bridge>,
+    conv: Converter,
     conn: Arc<Mutex<Arc<GwConn>>>,
 }
 
@@ -146,7 +194,7 @@ impl Pump {
                     }
                 }
             };
-            for batch in self.convert(chunk) {
+            for batch in self.conv.convert(chunk) {
                 if events.send(Event::Batch(batch)).await.is_err() {
                     return;
                 }
@@ -154,55 +202,10 @@ impl Pump {
         }
     }
 
-    fn convert(&mut self, changes: Vec<Change>) -> Vec<Batch> {
-        let mut out = Vec::new();
-        let mut items = Vec::new();
-        for ch in changes {
-            if ch.seq <= self.last_seq {
-                continue;
-            }
-            self.last_seq = ch.seq;
-            if let Some(at) = ch.at_ms {
-                self.whole_at_ms = self.whole_at_ms.max(at);
-            }
-            if let Some(wm) = self.watermark_ms
-                && ch.at_ms.is_some_and(|at| at < wm)
-                && ch.kind != "gap"
-            {
-                continue;
-            }
-            if let Some(ev) = map_change(&ch, self.whole_at_ms) {
-                items.push(ev);
-                if items.len() >= MAX_BATCH_ITEMS {
-                    out.push(self.finish_batch(std::mem::take(&mut items), self.last_seq));
-                }
-            }
-        }
-        if !items.is_empty() {
-            out.push(self.finish_batch(items, self.last_seq));
-        }
-        out
-    }
-
-    fn finish_batch(&self, items: Vec<Value>, seq: u64) -> Batch {
-        let cursor = format_cursor(&self.tag, seq, self.whole_at_ms);
-        let frame = notification(
-            "changes.batch",
-            json!({
-                "subscription": self.subscription,
-                "seq": seq,
-                "cursor": cursor,
-                "items": items,
-            }),
-        )
-        .to_string();
-        Batch { seq, frame }
-    }
-
     async fn reconnect(&mut self) -> Option<mpsc::Receiver<Vec<Change>>> {
         let settings = &self.bridge.settings;
         let idle_ms = i64::try_from(settings.timing.gateway_idle.as_millis()).unwrap_or(0);
-        self.whole_at_ms = self.whole_at_ms.max(now_ms() - idle_ms);
+        self.conv.whole_at_ms = self.conv.whole_at_ms.max(now_ms().saturating_sub(idle_ms).max(0));
         let mut backoff = settings.timing.reconnect_min;
         let mut stop = self.bridge.stop.clone();
         loop {
@@ -220,7 +223,10 @@ impl Pump {
             else {
                 continue;
             };
-            match conn.call::<Subscribed>("changes.subscribe", json!({"after": self.last_seq, "kinds": KINDS})).await {
+            match conn
+                .call::<Subscribed>("changes.subscribe", json!({"after": self.conv.last_seq, "kinds": KINDS}))
+                .await
+            {
                 Ok(_) => {
                     *self.conn.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(conn);
                     return Some(changes);
@@ -241,11 +247,11 @@ fn bounded_event_id(seq: u64, object_id: &str) -> String {
     if opaque_id_ok(&raw) { raw } else { format!("gw:{seq}:h{}", &sha256_hex(&[object_id])[..32]) }
 }
 
-fn map_change(ch: &Change, whole_at_ms: i64) -> Option<Value> {
+fn map_change(ch: &Change, whole_at_ms: i64, watermark_ms: Option<i64>) -> Option<Value> {
     let now = now_ms();
     if ch.kind == "gap" {
-        let to_ms = ch.at_ms.filter(|&at| (MIN_TIME_MS..=now + MAX_EVENT_AHEAD_MS).contains(&at)).unwrap_or(now);
-        let from_ms = whole_at_ms.saturating_sub(GAP_MARGIN_MS).min(to_ms);
+        let to_ms = ch.at_ms.filter(|&at| (MIN_TIME_MS..=now + MAX_EVENT_AHEAD_MS).contains(&at)).unwrap_or(now).max(0);
+        let from_ms = whole_at_ms.saturating_sub(GAP_MARGIN_MS).clamp(0, to_ms);
         return Some(json!({"type": "gap", "chats": [], "from_ms": from_ms, "to_ms": to_ms}));
     }
     if ch.kind != "calendar" {
@@ -269,11 +275,15 @@ fn map_change(ch: &Change, whole_at_ms: i64) -> Option<Value> {
         ("calendar.reminder", "Calendar event reminder", None, Some(ev_id))
     };
 
-    // Reminders carry the future event start time in `at_ms`; Hub rejects >24h future `occurred_ms`.
-    let occurred_ms = if is_reminder {
-        now
+    // Reminders carry the future event start time in `at_ms`, and deletes / series edits may carry
+    // an older `updated` timestamp or truncated second. Keep `occurred_ms` at live `now` (>= wm)
+    // so Hub does not reject future timestamps or downgrade real-time changes to `record_only`.
+    let live_now = watermark_ms.filter(|&wm| wm <= now + MAX_EVENT_AHEAD_MS).map_or(now, |wm| now.max(wm));
+    let min_ms = watermark_ms.map_or(MIN_TIME_MS, |wm| wm.max(MIN_TIME_MS));
+    let occurred_ms = if is_reminder || op == "delete" {
+        live_now
     } else {
-        ch.at_ms.filter(|&at| (MIN_TIME_MS..=now + MAX_EVENT_AHEAD_MS).contains(&at)).unwrap_or(now)
+        ch.at_ms.filter(|&at| (min_ms..=now + MAX_EVENT_AHEAD_MS).contains(&at)).unwrap_or(live_now)
     };
     let mut payload = json!({"object_id": object_id, "op": op});
     if is_reminder && let Some(start_ms) = ch.at_ms {
@@ -300,6 +310,10 @@ fn map_change(ch: &Change, whole_at_ms: i64) -> Option<Value> {
 mod tests {
     use super::*;
 
+    fn parse_batch(b: &Batch) -> Value {
+        serde_json::from_str::<Value>(&b.frame).expect("valid batch JSON")["params"].clone()
+    }
+
     #[test]
     fn cursor_round_trips_and_rejects_other_tags_or_channel_prefix() {
         let c = format_cursor("abcdef0123456789", 42, 1_700_000_000_000);
@@ -307,6 +321,9 @@ mod tests {
         assert_eq!(parse_cursor(&c, "abcdef0123456789").unwrap(), (42, 1_700_000_000_000));
         assert!(parse_cursor(&c, "other").is_err());
         assert!(parse_cursor("1:abcdef0123456789:42:1700000000000", "abcdef0123456789").is_err());
+        assert!(parse_cursor("g1:abcdef0123456789:42:1700000000000", "abcdef0123456789").is_err());
+        assert!(parse_cursor("c1:abcdef0123456789:42:-1", "abcdef0123456789").is_err());
+        assert!(parse_cursor("c1:abcdef0123456789:42:100:200", "abcdef0123456789").is_err());
     }
 
     #[test]
@@ -320,7 +337,7 @@ mod tests {
             at_ms: Some(now - 5_000),
             ..Default::default()
         };
-        let mapped = map_change(&up, now - 10_000).unwrap();
+        let mapped = map_change(&up, now - 10_000, None).unwrap();
         assert_eq!(mapped["type"], "event");
         assert_eq!(mapped["event_type"], "calendar.event.upsert");
         assert_eq!(mapped["event_id"], "gw:11:event/ev_7");
@@ -335,7 +352,7 @@ mod tests {
             at_ms: Some(now - 1_000),
             ..Default::default()
         };
-        let mapped_sync = map_change(&sync, now - 2_000).unwrap();
+        let mapped_sync = map_change(&sync, now - 2_000, None).unwrap();
         assert_eq!(mapped_sync["event_type"], "calendar.sync");
         assert_eq!(mapped_sync["conversation_id"], "cal_1");
 
@@ -348,7 +365,7 @@ mod tests {
             at_ms: Some(future_start),
             ..Default::default()
         };
-        let mapped_rem = map_change(&rem, now).unwrap();
+        let mapped_rem = map_change(&rem, now, None).unwrap();
         assert_eq!(mapped_rem["event_type"], "calendar.reminder");
         assert!(mapped_rem["occurred_ms"].as_i64().unwrap() <= now + MAX_EVENT_AHEAD_MS);
         assert_eq!(mapped_rem["payload"]["event_start_ms"], future_start);
@@ -363,8 +380,169 @@ mod tests {
             at_ms: Some(1_000),
             ..Default::default()
         };
-        let mapped_fp = map_change(&fp_bad, now).unwrap();
+        let mapped_fp = map_change(&fp_bad, now, None).unwrap();
         assert!(mapped_fp["occurred_ms"].as_i64().unwrap() >= MIN_TIME_MS);
         assert!(mapped_fp.get("topic_id").is_none());
+    }
+
+    #[test]
+    fn old_at_ms_delete_and_series_edits_keep_live_occurred_ms_and_are_not_dropped() {
+        let now = now_ms();
+        let wm = now + 50;
+        let mut conv = Converter {
+            tag: "accttag012345678".into(),
+            subscription: "s1".into(),
+            last_seq: 10,
+            whole_at_ms: wm,
+            watermark_ms: Some(wm),
+        };
+        let batches = conv.convert(vec![
+            Change {
+                seq: 11,
+                kind: "calendar".into(),
+                op: Some("delete".into()),
+                object_id: Some("event/ev_old".into()),
+                at_ms: Some(wm - 3_600_000),
+                ..Default::default()
+            },
+            Change {
+                seq: 12,
+                kind: "calendar".into(),
+                op: Some("upsert".into()),
+                object_id: Some("event/ev_series".into()),
+                at_ms: Some(wm - 500),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(batches.len(), 1);
+        let params = parse_batch(&batches[0]);
+        let items = params["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["event_type"], "calendar.event.delete");
+        assert_eq!(items[0]["topic_id"], "ev_old");
+        assert!(items[0]["occurred_ms"].as_i64().unwrap() >= wm);
+        assert_eq!(items[1]["event_type"], "calendar.event.upsert");
+        assert_eq!(items[1]["topic_id"], "ev_series");
+        assert!(items[1]["occurred_ms"].as_i64().unwrap() >= wm);
+
+        // Even after resuming (watermark_ms = None), deletes with stale `updated * 1000` must not trigger record_only.
+        let resumed_del = map_change(
+            &Change {
+                seq: 13,
+                kind: "calendar".into(),
+                op: Some("delete".into()),
+                object_id: Some("event/ev_resumed_old".into()),
+                at_ms: Some(now - 3_600_000),
+                ..Default::default()
+            },
+            now,
+            None,
+        )
+        .unwrap();
+        assert!(resumed_del["occurred_ms"].as_i64().unwrap() >= now - 1_000);
+    }
+
+    #[test]
+    fn filtered_only_batch_still_advances_seq_and_cursor() {
+        let now = now_ms();
+        let mut conv = Converter {
+            tag: "accttag012345678".into(),
+            subscription: "s1".into(),
+            last_seq: 10,
+            whole_at_ms: now - 5_000,
+            watermark_ms: Some(now),
+        };
+        let batches = conv.convert(vec![
+            Change {
+                seq: 11,
+                kind: "calendar".into(),
+                op: Some("upsert".into()),
+                object_id: Some("unknown/1".into()),
+                at_ms: Some(now),
+                ..Default::default()
+            },
+            Change {
+                seq: 12,
+                kind: "message".into(),
+                op: Some("upsert".into()),
+                object_id: Some("event/ignored".into()),
+                at_ms: Some(now),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(conv.last_seq, 12);
+        let params = parse_batch(&batches[0]);
+        assert_eq!(params["seq"], 12);
+        assert_eq!(params["items"], json!([]));
+        let (seq, at_ms) = parse_cursor(params["cursor"].as_str().unwrap(), "accttag012345678").unwrap();
+        assert_eq!(seq, 12);
+        assert!(at_ms >= now);
+    }
+
+    #[test]
+    fn future_reminder_does_not_pollute_whole_at_ms_and_gap_clamps_non_negative() {
+        let now = now_ms();
+        let future_start = now + 72 * 3_600_000;
+        let mut conv = Converter {
+            tag: "accttag012345678".into(),
+            subscription: "s1".into(),
+            last_seq: 10,
+            whole_at_ms: now - 5_000,
+            watermark_ms: Some(now),
+        };
+        let rem_batches = conv.convert(vec![Change {
+            seq: 11,
+            kind: "calendar".into(),
+            op: Some("upsert".into()),
+            object_id: Some("reminder/ev_fut".into()),
+            at_ms: Some(future_start),
+            ..Default::default()
+        }]);
+        assert_eq!(rem_batches.len(), 1);
+        assert!(conv.whole_at_ms <= now_ms() + 5_000);
+        let rem_params = parse_batch(&rem_batches[0]);
+        let (_, cursor_at) = parse_cursor(rem_params["cursor"].as_str().unwrap(), "accttag012345678").unwrap();
+        assert!(cursor_at <= now_ms() + 5_000);
+
+        let gap_batches = conv.convert(vec![Change { seq: 12, kind: "gap".into(), ..Default::default() }]);
+        assert_eq!(gap_batches.len(), 1);
+        let gap = &parse_batch(&gap_batches[0])["items"][0];
+        let from_ms = gap["from_ms"].as_i64().unwrap();
+        let to_ms = gap["to_ms"].as_i64().unwrap();
+        assert!(from_ms >= 0 && from_ms < to_ms, "gap must not collapse to zero width: {gap}");
+        assert!(to_ms - from_ms >= GAP_MARGIN_MS);
+
+        let low_gap = map_change(&Change { seq: 13, kind: "gap".into(), ..Default::default() }, 50_000, None).unwrap();
+        assert_eq!(low_gap["from_ms"], 0);
+        assert!(low_gap["to_ms"].as_i64().unwrap() > 0);
+    }
+
+    #[test]
+    fn converts_more_than_max_batch_items_with_strictly_increasing_seqs() {
+        let now = now_ms();
+        let mut conv = Converter {
+            tag: "accttag012345678".into(),
+            subscription: "s1".into(),
+            last_seq: 0,
+            whole_at_ms: now,
+            watermark_ms: Some(now),
+        };
+        let changes: Vec<Change> = (1..=u64::try_from(MAX_BATCH_ITEMS + 1).unwrap())
+            .map(|seq| Change {
+                seq,
+                kind: "calendar".into(),
+                op: Some("upsert".into()),
+                object_id: Some(format!("event/ev_{seq}")),
+                at_ms: Some(now),
+                ..Default::default()
+            })
+            .collect();
+        let batches = conv.convert(changes);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].seq, MAX_BATCH_ITEMS as u64);
+        assert_eq!(batches[1].seq, (MAX_BATCH_ITEMS + 1) as u64);
+        assert_eq!(parse_batch(&batches[0])["items"].as_array().unwrap().len(), MAX_BATCH_ITEMS);
+        assert_eq!(parse_batch(&batches[1])["items"].as_array().unwrap().len(), 1);
     }
 }

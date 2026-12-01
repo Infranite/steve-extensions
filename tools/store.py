@@ -48,6 +48,8 @@ SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?
 KINDS = {"channel": {1}, "connector": {1}}
 MANIFEST_KEYS = ["id", "name", "summary", "kind", "version", "contract", "entry", "homepage", "config"]
 MAX_PLUGINS, MAX_FIELDS = 200, 20
+# Plugins whose binary is built from another plugin's Cargo.toml.
+SHARED_CARGO = {"openlark-connector": "openlark"}
 
 
 class Wrong(Exception):
@@ -97,6 +99,18 @@ def check_manifest(m: dict, where: str) -> None:
         need(all(isinstance(f.get(k, False), bool) for k in ("secret", "required")), f"setting {f['key']}: secret and required are true or false")
 
 
+def cargo_toml_for(plugin: str) -> Path | None:
+    direct = PLUGINS / plugin / "Cargo.toml"
+    if direct.is_file():
+        return direct
+    owner = SHARED_CARGO.get(plugin)
+    if owner:
+        shared = PLUGINS / owner / "Cargo.toml"
+        if shared.is_file():
+            return shared
+    return None
+
+
 def manifest(plugin: str) -> dict:
     path = PLUGINS / plugin / "plugin.json"
     if not path.is_file():
@@ -111,11 +125,12 @@ def manifest(plugin: str) -> dict:
     extra = sorted(set(m) - set(MANIFEST_KEYS))
     if extra:
         raise Wrong(f"plugins/{plugin}/plugin.json: {', '.join(extra)} is not part of a manifest (artifacts are written by a release)")
-    cargo = PLUGINS / plugin / "Cargo.toml"
-    if cargo.is_file():
+    cargo = cargo_toml_for(plugin)
+    if cargo is not None:
         found = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo.read_text())
         if found and found.group(1) != m["version"]:
-            raise Wrong(f"plugins/{plugin}: plugin.json says {m['version']}, Cargo.toml says {found.group(1)}")
+            rel = cargo.relative_to(ROOT).as_posix()
+            raise Wrong(f"plugins/{plugin}: plugin.json says {m['version']}, {rel} says {found.group(1)}")
     return m
 
 

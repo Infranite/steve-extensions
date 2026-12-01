@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 
 use crate::bridge::Bridge;
+use crate::config::Mode;
 use crate::ext::proto::MAX_ATTACHMENT_BYTES;
 use crate::ext::server::{authorized, unauthorized};
 
@@ -40,6 +41,9 @@ pub async fn download(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
+    if bridge.settings.mode != Mode::Channel {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if !authorized(&headers, &bridge.settings.token) {
         return unauthorized();
     }

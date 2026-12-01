@@ -469,3 +469,195 @@ async fn connector_binary_speaks_connector_v2_and_stops_when_supervised_stdin_cl
     let logs = stderr_drain.join().unwrap_or_default();
     assert!(status.success(), "expected clean exit on stdin close, got {status:?}\n{logs}");
 }
+
+#[tokio::test]
+async fn connector_feed_delivers_old_at_ms_deletes_advances_empty_batches_and_keeps_gap_non_zero() {
+    let rig = Rig::start_connector(enable_calendar).await;
+    let mut hub = rig.hub().await;
+    let sub = hub.subscribe_now().await;
+    let watermark_ms = sub["watermark_ms"].as_i64().unwrap();
+
+    // Real-time event delete & series update with older `at_ms` must NOT be dropped, and `occurred_ms >= watermark_ms`.
+    rig.fake().append(json!({
+        "kind": "calendar",
+        "op": "delete",
+        "object_id": "event/ev_old",
+        "at_ms": watermark_ms - 3_600_000,
+    }));
+    rig.fake().append(json!({
+        "kind": "calendar",
+        "op": "upsert",
+        "object_id": "event/ev_series",
+        "at_ms": watermark_ms - 500,
+    }));
+    let items = hub.items(2).await;
+    assert_eq!(items[0]["event_type"], "calendar.event.delete");
+    assert_eq!(items[0]["topic_id"], "ev_old");
+    assert!(items[0]["occurred_ms"].as_i64().unwrap() >= watermark_ms);
+    assert_eq!(items[1]["event_type"], "calendar.event.upsert");
+    assert_eq!(items[1]["topic_id"], "ev_series");
+    assert!(items[1]["occurred_ms"].as_i64().unwrap() >= watermark_ms);
+
+    // A batch whose items are all filtered still emits an empty batch advancing `seq` and `cursor`.
+    rig.fake().append(json!({
+        "kind": "calendar",
+        "op": "upsert",
+        "object_id": "unknown/ignored",
+        "at_ms": now_ms(),
+    }));
+    let empty_batch = hub.batch().await;
+    assert_eq!(empty_batch["items"], json!([]));
+    assert_eq!(empty_batch["seq"], 3);
+    hub.ack(&empty_batch).await.unwrap();
+    let empty_cursor = empty_batch["cursor"].as_str().unwrap().to_string();
+
+    // Future reminder start time must not pollute cursor `whole_at_ms`, and subsequent gap stays non-zero width.
+    let future_start = now_ms() + 72 * 3_600_000;
+    rig.fake().append(json!({
+        "kind": "calendar",
+        "op": "upsert",
+        "object_id": "reminder/ev_fut",
+        "at_ms": future_start,
+    }));
+    let rem_batch = hub.batch_with_items().await;
+    let rem_cursor = rem_batch["cursor"].as_str().unwrap().to_string();
+    let mut parts = rem_cursor.split(':');
+    assert_eq!(parts.next(), Some("c1"));
+    let tag = parts.next().unwrap().to_string();
+    let _seq = parts.next().unwrap();
+    let cursor_at_ms: i64 = parts.next().unwrap().parse().unwrap();
+    assert!(cursor_at_ms <= now_ms() + 5_000, "cursor time polluted by +72h reminder: {rem_cursor}");
+
+    rig.fake().append(json!({"kind": "gap"}));
+    let gap_items = hub.items(1).await;
+    assert_eq!(gap_items[0]["type"], "gap");
+    let from_ms = gap_items[0]["from_ms"].as_i64().unwrap();
+    let to_ms = gap_items[0]["to_ms"].as_i64().unwrap();
+    assert!(from_ms >= 0 && from_ms < to_ms, "gap collapsed to zero width or negative: {:?}", gap_items[0]);
+    drop(hub);
+
+    // Resuming from the empty-batch cursor succeeds and negative cursor timestamps are rejected.
+    let mut hub2 = rig.hub().await;
+    let neg_cursor = format!("c1:{tag}:1:-5");
+    let neg_err = hub2.call("changes.subscribe", json!({"from": {"cursor": neg_cursor}})).await.unwrap_err();
+    assert_eq!(reason(&neg_err), "unknown_cursor");
+
+    let resumed = hub2.call("changes.subscribe", json!({"from": {"cursor": empty_cursor}})).await.unwrap();
+    assert_eq!(resumed["resumed"], true);
+    assert_eq!(resumed["next_seq"], 4);
+}
+
+#[tokio::test]
+async fn connector_mode_rejects_http_media_route_while_channel_serves_it() {
+    let rig = Rig::start_connector(|w| {
+        enable_calendar(w);
+        w.scopes.push("messages.read".into());
+        w.features.push("media.v1".into());
+        w.media.insert("m.7.501.abc".into(), common::Media::file("text/plain", b"secret-im-payload"));
+    })
+    .await;
+    let mut ch_peer = rig.spawn_peer(Mode::Channel).await;
+
+    let http = reqwest::Client::new();
+    let conn_url = rig.media_url("m.7.501.abc");
+    let conn_authed = http.get(&conn_url).bearer_auth(HUB_TOKEN).send().await.unwrap();
+    assert_eq!(conn_authed.status(), 404);
+    assert!(conn_authed.bytes().await.unwrap().is_empty());
+
+    let conn_unauthed = http.get(&conn_url).send().await.unwrap();
+    assert_eq!(conn_unauthed.status(), 404);
+
+    let ch_url = format!("http://{}/v1/media/m.7.501.abc", ch_peer.addr);
+    let ch_authed = http.get(&ch_url).bearer_auth(HUB_TOKEN).send().await.unwrap();
+    assert_eq!(ch_authed.status(), 200);
+    assert_eq!(ch_authed.bytes().await.unwrap().as_ref(), b"secret-im-payload");
+
+    ch_peer.stop().await;
+}
+
+#[tokio::test]
+async fn connector_maps_colleague_primary_as_shared_and_falls_back_to_enterprise_email_and_en_name() {
+    let rig = Rig::start_connector(|w| {
+        enable_calendar(w);
+        w.users.insert(
+            common::ME.into(),
+            json!({
+                "id": common::ME,
+                "en_name": "Ada Lovelace",
+                "enterprise_email": "Ada@Corp.Example",
+                "union_id": "on_ada",
+                "tenant_id": common::TENANT,
+            }),
+        );
+        w.calendars = vec![
+            json!({"id": "c_own", "name": "Mine", "kind": "primary", "role": "owner", "own": true, "shown": true}),
+            json!({"id": "c_col_prim", "name": "Colleague Primary", "kind": "primary", "role": "free_busy", "own": false, "shown": true}),
+            json!({"id": "c_google", "name": "External", "kind": "google", "role": "reader", "own": false, "shown": true}),
+        ];
+        w.calendar_event_details.insert(
+            "ev_ent".into(),
+            json!({
+                "id": "ev_ent",
+                "key": {"calendar": "c_own", "uid": "uid-ent", "original_time_ms": 0},
+                "calendar": "c_own",
+                "title": "Sync",
+                "start_ms": 1_700_000_000_000_i64,
+                "end_ms": 1_700_003_600_000_i64,
+                "all_day": false,
+                "status": "confirmed",
+                "rsvp": "accept",
+                "attendees": [
+                    {"id": "a_1", "kind": "user", "email": "ADA@CORP.EXAMPLE", "name": "Ada", "status": "accept"}
+                ],
+                "can": {"modify": true},
+            }),
+        );
+    })
+    .await;
+
+    let mut hub = rig.hub().await;
+    let cals = hub
+        .call("profile.call", json!({"profile": "calendar.v1", "method": "cal.calendars.list", "arguments": {}}))
+        .await
+        .unwrap();
+    let list = cals["calendars"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0]["id"], "c_own");
+    assert_eq!(list[0]["kind"], "primary");
+    assert_eq!(list[0]["owner"]["self"], true);
+    assert_eq!(list[0]["owner"]["email"], "ada@corp.example");
+    assert_eq!(list[0]["owner"]["name"], "Ada Lovelace");
+
+    assert_eq!(list[1]["id"], "c_col_prim");
+    assert_eq!(list[1]["kind"], "shared");
+    assert_eq!(list[1]["owner"]["self"], false);
+
+    assert_eq!(list[2]["id"], "c_google");
+    assert_eq!(list[2]["kind"], "subscribed");
+    assert_eq!(list[2]["owner"]["self"], false);
+
+    let got = hub
+        .call(
+            "profile.call",
+            json!({"profile": "calendar.v1", "method": "cal.events.get", "arguments": {"calendar": "c_own", "event": "ev_ent"}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(got["event"]["attendees"][0]["self"], true);
+}
+
+#[test]
+fn connector_binary_help_describes_connector_mode() {
+    let conn_out = Command::new(env!("CARGO_BIN_EXE_steve-plugin-openlark-connector")).arg("--help").output().unwrap();
+    assert!(conn_out.status.success());
+    let conn_help = String::from_utf8_lossy(&conn_out.stdout);
+    assert!(conn_help.contains("steve-plugin-openlark-connector"), "{conn_help}");
+    assert!(conn_help.contains("Steve connector plugin"), "{conn_help}");
+    assert!(!conn_help.contains("Steve channel plugin"), "{conn_help}");
+
+    let ch_out = Command::new(env!("CARGO_BIN_EXE_steve-plugin-openlark")).arg("--help").output().unwrap();
+    assert!(ch_out.status.success());
+    let ch_help = String::from_utf8_lossy(&ch_out.stdout);
+    assert!(ch_help.contains("steve-plugin-openlark"), "{ch_help}");
+    assert!(ch_help.contains("Steve channel plugin"), "{ch_help}");
+}

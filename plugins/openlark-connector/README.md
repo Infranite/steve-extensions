@@ -13,4 +13,4 @@ Create a gateway credential (`openlark-gateway cred create`) with `calendar.read
 
 ## License
 
-GPL-3.0-or-later (see [../../LICENSE](../../LICENSE)).
+MIT (see [../../LICENSE](../../LICENSE)).

@@ -45,6 +45,31 @@ pub struct Args {
     pub mode: Option<Mode>,
 }
 
+impl Args {
+    /// Builds the CLI `Command` with binary name and summary matching `default_mode`.
+    pub fn command_for(default_mode: Mode) -> clap::Command {
+        use clap::CommandFactory;
+        let cmd = Self::command();
+        match default_mode {
+            Mode::Channel => cmd
+                .name("steve-plugin-openlark")
+                .bin_name("steve-plugin-openlark")
+                .about("Steve channel plugin: Feishu / Lark as you"),
+            Mode::Connector => cmd
+                .name("steve-plugin-openlark-connector")
+                .bin_name("steve-plugin-openlark-connector")
+                .about("Steve connector plugin: Feishu / Lark Calendar and multi-domain connector"),
+        }
+    }
+
+    /// Parses process arguments using the binary name and description for `default_mode`.
+    pub fn parse_for(default_mode: Mode) -> Self {
+        use clap::FromArgMatches;
+        let matches = Self::command_for(default_mode).get_matches();
+        Self::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+    }
+}
+
 /// Why the plugin cannot start. No message carries the content of a secret.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -301,5 +326,18 @@ mod tests {
         assert!(matches!(read_gateway(&path), Err(ConfigError::ConfigKey { key: "gateway_url", .. })));
         std::fs::write(&path, "[]").unwrap();
         assert!(matches!(read_gateway(&path), Err(ConfigError::ConfigShape(_))));
+    }
+
+    #[test]
+    fn cli_help_reflects_binary_mode() {
+        let ch = Args::command_for(Mode::Channel).render_help().to_string();
+        assert!(ch.contains("steve-plugin-openlark"));
+        assert!(ch.contains("Steve channel plugin"));
+        assert!(!ch.contains("steve-plugin-openlark-connector"));
+
+        let conn = Args::command_for(Mode::Connector).render_help().to_string();
+        assert!(conn.contains("steve-plugin-openlark-connector"));
+        assert!(conn.contains("Steve connector plugin"));
+        assert!(!conn.contains("Steve channel plugin"));
     }
 }
