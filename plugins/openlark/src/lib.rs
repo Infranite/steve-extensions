@@ -1,4 +1,4 @@
-//! `steve-plugin-openlark`: unified Steve `provider` plugin (`contract: 2`) bridging Feishu / Lark
+//! `steve-plugin-openlark`: unified Steve `provider` plugin (`protocol: 2`) bridging Feishu / Lark
 //! via a single `openlark-gateway` connection.
 //!
 //! Exposes IM (`channel.v2`), Calendar (`calendar.v1`), and read-only multi-domain workplace ops

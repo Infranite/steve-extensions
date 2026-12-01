@@ -1,4 +1,4 @@
-//! Unified run contract for `steve-plugin-openlark` (`kind: "provider"`, `contract: 2`).
+//! Unified run contract for `steve-plugin-openlark` (`kind: "provider"`, `protocol: 2`).
 //!
 //! Supports:
 //! - Managed Unix Domain Socket (`STEVE_PLUGIN_SOCK` / `--unix-sock`) speaking `channel.v2`

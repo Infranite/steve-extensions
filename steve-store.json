@@ -1,12 +1,22 @@
 {
-  "store": 1,
+  "store": 2,
   "name": {
     "en": "Steve extensions",
     "zh-CN": "Steve 官方插件库"
   },
+  "updated_at": 1796149210000,
   "plugins": [
     {
       "id": "openlark",
+      "kind": "provider",
+      "platform": "feishu",
+      "platform_name": {
+        "en": "Feishu / Lark",
+        "zh-CN": "飞书 / Lark"
+      },
+      "identities": [
+        "self"
+      ],
       "name": {
         "en": "Feishu / Lark as you",
         "zh-CN": "飞书（以你的身份）"
@@ -15,49 +25,90 @@
         "en": "Read and write Feishu / Lark as the signed-in person, not as a bot, through an openlark-gateway you run yourself.",
         "zh-CN": "通过你自己运行的 openlark-gateway，以登录者本人而不是机器人的身份读写飞书。"
       },
-      "kind": "channel",
-      "version": "0.2.0",
-      "contract": 1,
-      "entry": "bin/steve-plugin-openlark",
-      "homepage": "https://github.com/Infranite/steve-extensions/tree/main/plugins/openlark",
-      "config": [
+      "capabilities": [
         {
-          "key": "gateway_url",
-          "label": {
-            "en": "Gateway address",
-            "zh-CN": "网关地址"
-          },
-          "hint": {
-            "en": "wss://… or https://…; ws:// and http:// only for a gateway on this machine",
-            "zh-CN": "wss://… 或 https://…；ws:// 和 http:// 只用于本机上的网关"
-          },
-          "required": true
+          "id": "im.receive",
+          "risk": "read"
         },
         {
-          "key": "gateway_token",
-          "label": {
-            "en": "Gateway credential",
-            "zh-CN": "网关凭据"
-          },
-          "hint": {
-            "en": "Create with `openlark-gateway cred create`. Credential scopes grant methods; the gateway's `[safety] writes` sets target restrictions (`open` removes them). Steve Hub permissions are separate.",
-            "zh-CN": "用 `openlark-gateway cred create` 创建。凭据的 scope 决定可调用的方法；网关的 `[safety] writes` 决定可写的目标（`open` 解除目标限制）。Steve Hub 权限单独管理。"
-          },
-          "secret": true,
-          "required": true
+          "id": "im.history",
+          "risk": "read"
+        },
+        {
+          "id": "im.media",
+          "risk": "read"
+        },
+        {
+          "id": "im.send",
+          "risk": "act_as_user"
+        },
+        {
+          "id": "im.react",
+          "risk": "act_as_user"
+        },
+        {
+          "id": "im.recall",
+          "risk": "act_as_user"
+        },
+        {
+          "id": "calendar.read",
+          "risk": "read"
+        },
+        {
+          "id": "workspace.read",
+          "risk": "read"
         }
       ],
-      "changelog": "### Before upgrading\n\n- openlark now requires an openlark-gateway that supports history_time.v1 (time-anchored history). Upgrade the gateway before updating the openlark plugins. (#13)\n\n### Other changes\n\n- Add openlark-connector plugin and calendar.v1 profile (#9)\n- Add read-only multi-domain Connector v2 ops to openlark-connector (#10)\n- openlark: concurrent feed digestion, singleflight chat lookup, and remove oc_retry (#11)\n- openlark: use gateway history_time.v1 for time-anchored history and drop walk-back (#12)\n- **ci(release):** trigger release on any plugin file change and derive version from conventional commits (#13)\n\n  Merging any change under `plugins/` to `main` now automatically derives the next SemVer version and changelog from Conventional Commits, publishes archives with `SHA256SUMS`, and updates `steve-store.json` without manual version edits. Merging this PR will trigger the first automated release for `openlark` and `openlark-connector`, including previously unreleased changes from PRs #10, #11, and #12 (note: #12 requires an `openlark-gateway` version supporting `history_time.v1`).",
-      "artifacts": {
-        "aarch64-apple-darwin": {
-          "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.2.0/openlark-0.2.0-aarch64-apple-darwin.tar.gz",
-          "sha256": "236d6c4b42e395eb28dedb72b69d5c4828be71f11421d2a05b082a5dd5392e4a"
-        },
-        "x86_64-unknown-linux-gnu": {
-          "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.2.0/openlark-0.2.0-x86_64-unknown-linux-gnu.tar.gz",
-          "sha256": "593031d5c1b3d8f6a93f333c22226c6a78821b014c159a1145248c05b4652ffd"
+      "homepage": "https://github.com/Infranite/steve-extensions/tree/main/plugins/openlark",
+      "revoke_hint": "openlark-gateway cred revoke <id>",
+      "latest": "0.2.0",
+      "versions": [
+        {
+          "version": "0.2.0",
+          "released_at": 1796149210000,
+          "protocol": 1,
+          "entry": "bin/steve-plugin-openlark",
+          "changelog": "### Before upgrading\n\n- openlark now requires an openlark-gateway that supports history_time.v1 (time-anchored history). Upgrade the gateway before updating the openlark plugins. (#13)\n\n### Other changes\n\n- Add openlark-connector plugin and calendar.v1 profile (#9)\n- Add read-only multi-domain Connector v2 ops to openlark-connector (#10)\n- openlark: concurrent feed digestion, singleflight chat lookup, and remove oc_retry (#11)\n- openlark: use gateway history_time.v1 for time-anchored history and drop walk-back (#12)\n- **ci(release):** trigger release on any plugin file change and derive version from conventional commits (#13)\n\n  Merging any change under `plugins/` to `main` now automatically derives the next SemVer version and changelog from Conventional Commits, publishes archives with `SHA256SUMS`, and updates `steve-store.json` without manual version edits. Merging this PR will trigger the first automated release for `openlark` and `openlark-connector`, including previously unreleased changes from PRs #10, #11, and #12 (note: #12 requires an `openlark-gateway` version supporting `history_time.v1`).",
+          "config": [
+            {
+              "key": "gateway_url",
+              "label": {
+                "en": "Gateway address",
+                "zh-CN": "网关地址"
+              },
+              "hint": {
+                "en": "wss://… or https://…; ws:// and http:// only for a gateway on this machine",
+                "zh-CN": "wss://… 或 https://…；ws:// 和 http:// 只用于本机上的网关"
+              },
+              "secret": false,
+              "required": true
+            },
+            {
+              "key": "gateway_token",
+              "label": {
+                "en": "Gateway credential",
+                "zh-CN": "网关凭据"
+              },
+              "hint": {
+                "en": "Create with `openlark-gateway cred create`. Credential scopes grant methods; the gateway's `[safety] writes` sets target restrictions (`open` removes them). Steve Hub permissions are separate.",
+                "zh-CN": "用 `openlark-gateway cred create` 创建。凭据的 scope 决定可调用的方法；网关的 `[safety] writes` 决定可写的目标（`open` 解除目标限制）。Steve Hub 权限单独管理。"
+              },
+              "secret": true,
+              "required": true
+            }
+          ],
+          "artifacts": {
+            "aarch64-apple-darwin": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.2.0/openlark-0.2.0-aarch64-apple-darwin.tar.gz",
+              "sha256": "236d6c4b42e395eb28dedb72b69d5c4828be71f11421d2a05b082a5dd5392e4a"
+            },
+            "x86_64-unknown-linux-gnu": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.2.0/openlark-0.2.0-x86_64-unknown-linux-gnu.tar.gz",
+              "sha256": "593031d5c1b3d8f6a93f333c22226c6a78821b014c159a1145248c05b4652ffd"
+            }
+          }
         }
-      }
+      ]
     }
   ]
 }

@@ -1,27 +1,48 @@
 {
   "id": "openlark",
-  "name": {"en": "Feishu / Lark as you", "zh-CN": "飞书（以你的身份）"},
+  "kind": "provider",
+  "platform": "feishu",
+  "platform_name": {
+    "en": "Feishu / Lark",
+    "zh-CN": "飞书 / Lark"
+  },
+  "identities": ["self"],
+  "name": {
+    "en": "Feishu / Lark as you",
+    "zh-CN": "飞书（以你的身份）"
+  },
   "summary": {
     "en": "Unified Feishu / Lark provider (IM via channel.v2, Calendar via calendar.v1, and read-only multi-domain workplace ops) running as the signed-in person over a single openlark-gateway connection.",
     "zh-CN": "统一飞书 Provider 插件（IM channel.v2、日历 calendar.v1 与只读多域办公能力），以登录者本人身份通过单条 openlark-gateway 连接运行。"
   },
-  "kind": "provider",
-  "contract": 2,
-  "entry": "bin/steve-plugin-openlark",
+  "capabilities": [
+    { "id": "im.receive", "risk": "read" },
+    { "id": "im.history", "risk": "read" },
+    { "id": "im.media", "risk": "read" },
+    { "id": "im.send", "risk": "act_as_user" },
+    { "id": "im.react", "risk": "act_as_user" },
+    { "id": "im.recall", "risk": "act_as_user" },
+    { "id": "calendar.read", "risk": "read" },
+    { "id": "workspace.read", "risk": "read" }
+  ],
   "homepage": "https://github.com/Infranite/steve-extensions/tree/main/plugins/openlark",
+  "revoke_hint": "openlark-gateway cred revoke <id>",
+  "protocol": 2,
+  "entry": "bin/steve-plugin-openlark",
   "config": [
     {
       "key": "gateway_url",
-      "label": {"en": "Gateway address", "zh-CN": "网关地址"},
+      "label": { "en": "Gateway address", "zh-CN": "网关地址" },
       "hint": {
         "en": "wss://… or https://…; ws:// and http:// only for a gateway on this machine",
         "zh-CN": "wss://… 或 https://…；ws:// 和 http:// 只用于本机上的网关"
       },
+      "secret": false,
       "required": true
     },
     {
       "key": "gateway_token",
-      "label": {"en": "Gateway credential", "zh-CN": "网关凭据"},
+      "label": { "en": "Gateway credential", "zh-CN": "网关凭据" },
       "hint": {
         "en": "Create with `openlark-gateway cred create`. Grant IM (`messages.*`, `chats.read`, `reactions.write`), `calendar.read`, and optional read scopes. Steve Hub permissions are separate.",
         "zh-CN": "用 `openlark-gateway cred create` 创建。授予 IM、calendar.read 及所需只读域权限；Steve Hub 权限单独管理。"

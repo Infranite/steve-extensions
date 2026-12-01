@@ -1,6 +1,6 @@
 # openlark: Feishu / Lark unified provider (as you)
 
-`steve-plugin-openlark` is a unified [Steve](https://github.com/Infranite/steve) `provider` plugin (`contract: 2`) that lets a Steve Hub interact with Feishu / Lark as the signed-in person (not a bot) through a single `openlark-gateway` connection.
+`steve-plugin-openlark` is a unified [Steve](https://github.com/Infranite/steve) `provider` plugin (`protocol: 2`) that lets a Steve Hub interact with Feishu / Lark as the signed-in person (not a bot) through a single `openlark-gateway` connection.
 
 One process and one gateway connection serve all coexisting profiles:
 
