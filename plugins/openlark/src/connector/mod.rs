@@ -2,6 +2,7 @@
 
 pub mod calendar;
 pub mod feed;
+pub mod ops;
 
 use serde_json::{Value, json};
 
@@ -22,7 +23,7 @@ pub fn manifest(st: &LinkState) -> Value {
     json!({
         "version": 2,
         "id": "openlark",
-        "operations": [],
+        "operations": ops::operations(st),
         "events": feed::declared_events(st),
         "profiles": profiles,
     })
@@ -85,5 +86,13 @@ mod tests {
         let no_changes = manifest(&link_with(&["calendar.v1"], &["calendar.read"]));
         assert_eq!(no_changes["profiles"].as_array().unwrap().len(), 1);
         assert_eq!(no_changes["events"], json!([]));
+
+        let with_ops = manifest(&link_with(
+            &["calendar.v1", "changes.v1", "search.v1", "org.v1"],
+            &["calendar.read", "search.read", "people.read"],
+        ));
+        assert_eq!(with_ops["profiles"].as_array().unwrap().len(), 1);
+        assert!(!with_ops["events"].as_array().unwrap().is_empty());
+        assert_eq!(with_ops["operations"].as_array().unwrap().len(), 7);
     }
 }
