@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use steve_plugin_openlark::config::{Settings, Timing, endpoints};
+use steve_plugin_openlark::config::{Mode, Settings, Timing, endpoints};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -109,6 +109,10 @@ pub struct World {
     /// Every request received, hello included.
     pub calls: Vec<(String, Value)>,
     pub media: HashMap<String, Media>,
+    pub calendars: Vec<Value>,
+    pub calendar_events: Vec<Value>,
+    pub calendar_event_details: HashMap<String, Value>,
+    pub failed_calendars: Vec<String>,
 }
 
 impl World {
@@ -165,6 +169,10 @@ impl World {
             fail: HashMap::new(),
             calls: Vec::new(),
             media: HashMap::new(),
+            calendars: Vec::new(),
+            calendar_events: Vec::new(),
+            calendar_event_details: HashMap::new(),
+            failed_calendars: Vec::new(),
         }
     }
 
@@ -303,7 +311,17 @@ impl Fake {
             }
             "changes.subscribe" => {
                 keys(&["after", "from_head", "kinds"])?;
-                need(&w, "messages.read")?;
+                let kinds: Vec<String> = p
+                    .get("kinds")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                if kinds.is_empty() || kinds.iter().any(|k| matches!(k.as_str(), "message" | "chat" | "reaction")) {
+                    need(&w, "messages.read")?;
+                }
+                if kinds.iter().any(|k| k == "calendar") {
+                    need(&w, "calendar.read")?;
+                }
                 if !conn.changes {
                     return Err(invalid());
                 }
@@ -311,6 +329,7 @@ impl Fake {
                 if after > w.head {
                     return Err(invalid());
                 }
+                conn.kinds = kinds;
                 conn.sent = Some(after);
                 return Ok(json!({"after": after, "head": w.head, "earliest": w.earliest()}));
             }
@@ -496,12 +515,54 @@ impl Fake {
                     _ => Err(fail("not_found")),
                 }
             }
+            "calendar.calendars.list" => {
+                keys(&["fresh"])?;
+                need(&w, "calendar.read")?;
+                Ok(json!({"calendars": w.calendars}))
+            }
+            "calendar.events.list" => {
+                keys(&["start_ms", "end_ms", "calendars"])?;
+                need(&w, "calendar.read")?;
+                let start_ms = p["start_ms"].as_i64().ok_or_else(invalid)?;
+                let end_ms = p["end_ms"].as_i64().ok_or_else(invalid)?;
+                if end_ms < start_ms || end_ms - start_ms > 62 * 86_400_000 {
+                    return Err(invalid());
+                }
+                let wanted: Vec<String> = p
+                    .get("calendars")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let events: Vec<Value> = w
+                    .calendar_events
+                    .iter()
+                    .filter(|ev| wanted.is_empty() || wanted.iter().any(|c| ev["calendar"] == c.as_str()))
+                    .filter(|ev| {
+                        let es = ev["start_ms"].as_i64().unwrap_or(0);
+                        let ee = ev["end_ms"].as_i64().unwrap_or(es);
+                        ee > start_ms && es < end_ms
+                    })
+                    .cloned()
+                    .collect();
+                Ok(json!({"events": events, "failed_calendars": w.failed_calendars}))
+            }
+            "calendar.events.get" => {
+                keys(&["event", "occurrence_start_ms"])?;
+                need(&w, "calendar.read")?;
+                let event_id = text("event")?;
+                let occ = p.get("occurrence_start_ms").and_then(Value::as_i64);
+                let found = occ
+                    .and_then(|ms| w.calendar_event_details.get(&format!("{event_id}@{ms}")))
+                    .or_else(|| w.calendar_event_details.get(&event_id))
+                    .cloned();
+                found.ok_or_else(|| fail("not_found"))
+            }
             _ => Err(fail("unsupported")),
         }
     }
 
     /// The `changes.batch` frames that bring a subscriber from `sent` to the head.
-    fn pending(&self, sent: &mut u64) -> Vec<String> {
+    fn pending(&self, sent: &mut u64, kinds: &[String]) -> Vec<String> {
         let w = self.w();
         let mut items: Vec<Value> = Vec::new();
         let first_kept = if w.journal.is_empty() { w.head + 1 } else { w.earliest() };
@@ -511,7 +572,17 @@ impl Fake {
                 json!({"seq": first_kept - 1, "kind": "gap", "from": *sent + 1, "to": first_kept - 1, "chats": []}),
             );
         }
-        items.extend(w.journal.iter().filter(|c| c["seq"].as_u64().unwrap() > *sent).cloned());
+        items.extend(
+            w.journal
+                .iter()
+                .filter(|c| c["seq"].as_u64().unwrap() > *sent)
+                .filter(|c| {
+                    c["kind"] == "gap"
+                        || kinds.is_empty()
+                        || kinds.iter().any(|k| k == c["kind"].as_str().unwrap_or(""))
+                })
+                .cloned(),
+        );
         *sent = w.head;
         let frame = |chunk: &[Value]| {
             json!({"jsonrpc": "2.0", "method": "changes.batch", "params": {"items": chunk}}).to_string()
@@ -524,6 +595,7 @@ impl Fake {
 struct ConnState {
     hello: bool,
     changes: bool,
+    kinds: Vec<String>,
     /// The last position sent, once subscribed.
     sent: Option<u64>,
 }
@@ -577,7 +649,7 @@ async fn agent_conn(mut socket: WebSocket, fake: Arc<Fake>) {
             }
         }
         if let Some(sent) = conn.sent.as_mut() {
-            for frame in fake.pending(sent) {
+            for frame in fake.pending(sent, &conn.kinds) {
                 if socket.send(AxMessage::Text(frame.into())).await.is_err() {
                     return;
                 }
@@ -684,8 +756,63 @@ pub struct Rig {
     pub addr: SocketAddr,
     pub data: tempfile::TempDir,
     pub timing: Timing,
+    pub mode: Mode,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<std::io::Result<()>>>,
+}
+
+/// An additional bridge running alongside `Rig` against the same fake gateway.
+pub struct BridgePeer {
+    pub addr: SocketAddr,
+    pub data: tempfile::TempDir,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<std::io::Result<()>>>,
+}
+
+impl BridgePeer {
+    pub async fn hub(&self) -> Hub {
+        let mut hub = Hub::connect(self.addr, "/ws", Some(HUB_TOKEN)).await.expect("the upgrade is accepted");
+        hub.hello().await.expect("hello is answered");
+        hub
+    }
+
+    pub async fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.await.unwrap().unwrap();
+        }
+    }
+}
+
+async fn spawn_bridge_on(
+    gw_addr: SocketAddr,
+    bind_addr: SocketAddr,
+    data: &std::path::Path,
+    timing: &Timing,
+    mode: Mode,
+) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<std::io::Result<()>>) {
+    let listener = loop {
+        match TcpListener::bind(bind_addr).await {
+            Ok(listener) => break listener,
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+    let local = listener.local_addr().unwrap();
+    let settings = Settings {
+        token: HUB_TOKEN.to_string(),
+        gateway: endpoints(&format!("ws://{gw_addr}")).unwrap(),
+        gateway_token: GW_TOKEN.to_string(),
+        data: data.to_path_buf(),
+        timing: timing.clone(),
+        mode,
+    };
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(steve_plugin_openlark::run(listener, settings, async move {
+        let _ = stopped.await;
+    }));
+    (local, stop, task)
 }
 
 impl Rig {
@@ -698,6 +825,14 @@ impl Rig {
         Rig::custom(edit, fast()).await
     }
 
+    /// A connector-mode rig connected to a fake gateway edited before startup.
+    pub async fn start_connector(edit: impl FnOnce(&mut World)) -> Rig {
+        let mut rig = Rig::parked(edit, fast()).await;
+        rig.mode = Mode::Connector;
+        rig.start_bridge().await;
+        rig
+    }
+
     pub async fn custom(edit: impl FnOnce(&mut World), timing: Timing) -> Rig {
         let mut rig = Rig::parked(edit, timing).await;
         rig.start_bridge().await;
@@ -708,31 +843,25 @@ impl Rig {
     pub async fn parked(edit: impl FnOnce(&mut World), timing: Timing) -> Rig {
         let gw = Gateway::start(edit).await;
         let data = tempfile::tempdir().unwrap();
-        Rig { gw, addr: "127.0.0.1:0".parse().unwrap(), data, timing, stop: None, task: None }
+        Rig { gw, addr: "127.0.0.1:0".parse().unwrap(), data, timing, mode: Mode::Channel, stop: None, task: None }
     }
 
     /// Starts the bridge: the first time on a free port, later on the same one, always on the
     /// same data directory.
     pub async fn start_bridge(&mut self) {
-        let listener = loop {
-            match TcpListener::bind(self.addr).await {
-                Ok(listener) => break listener,
-                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-            }
-        };
-        self.addr = listener.local_addr().unwrap();
-        let settings = Settings {
-            token: HUB_TOKEN.to_string(),
-            gateway: endpoints(&format!("ws://{}", self.gw.addr)).unwrap(),
-            gateway_token: GW_TOKEN.to_string(),
-            data: self.data.path().to_path_buf(),
-            timing: self.timing.clone(),
-        };
-        let (stop, stopped) = oneshot::channel::<()>();
+        let (addr, stop, task) =
+            spawn_bridge_on(self.gw.addr, self.addr, self.data.path(), &self.timing, self.mode).await;
+        self.addr = addr;
         self.stop = Some(stop);
-        self.task = Some(tokio::spawn(steve_plugin_openlark::run(listener, settings, async move {
-            let _ = stopped.await;
-        })));
+        self.task = Some(task);
+    }
+
+    /// Spawns a peer bridge on a separate port and data dir against the same gateway.
+    pub async fn spawn_peer(&self, mode: Mode) -> BridgePeer {
+        let data = tempfile::tempdir().unwrap();
+        let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let (addr, stop, task) = spawn_bridge_on(self.gw.addr, bind, data.path(), &self.timing, mode).await;
+        BridgePeer { addr, data, stop: Some(stop), task: Some(task) }
     }
 
     pub async fn stop_bridge(&mut self) {

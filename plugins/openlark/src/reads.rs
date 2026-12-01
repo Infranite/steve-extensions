@@ -5,6 +5,7 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 
 use crate::bridge::{self, Bridge};
+use crate::config::Mode;
 use crate::ext::proto::{MAX_IDS_PER_CALL, Reason, Rpc, RpcError, str_param};
 use crate::gateway::wire::{Chat, Message, People, Profile};
 use crate::map::{self, Ctx};
@@ -15,6 +16,13 @@ const GET_PARALLEL: usize = 8;
 impl Bridge {
     /// Every request except `hello`, `ping` and the feed's two (§4).
     pub async fn dispatch(&self, method: &str, params: &Value) -> Rpc {
+        if self.settings.mode == Mode::Connector {
+            return match method {
+                "me.get" => self.me_get(),
+                "profile.call" => self.profile_call(params).await,
+                _ => Err(RpcError::new(Reason::Unsupported, "this server does not have that method")),
+            };
+        }
         let feature = match method {
             "me.get" => "me",
             "chats.get" | "messages.get" | "messages.history" | "people.get" => method,
@@ -42,7 +50,7 @@ impl Bridge {
 
     fn me_get(&self) -> Rpc {
         let me = self.identity()?;
-        Ok(json!({"realm": map::realm(&me.tenant_id), "user": map::me_user(&me)}))
+        Ok(json!({"realm": map::realm_for(&me.tenant_id, self.settings.mode), "user": map::me_user(&me)}))
     }
 
     /// Always asks the gateway, so that a renamed chat shows its new name.

@@ -18,6 +18,7 @@ use super::proto::{
     notification, now_ms, response,
 };
 use crate::bridge::{self, Bridge};
+use crate::config::Mode;
 use crate::feed::{self, Batch, Event, Feed, Started};
 use crate::gateway::link::{LinkState, LinkStatus, Session};
 use crate::map;
@@ -258,17 +259,22 @@ impl Conn {
             let _ = self.reply(id, Err(e)).await;
             return Flow::Close(CLOSE_TRY_LATER, "the signed-in account is not known yet");
         };
-        let session = bridge::session_status(&st);
+        let mode = self.bridge.settings.mode;
+        let session = bridge::session_status_for(&st, mode);
         let upstream = bridge::upstream_status(&st);
+        let server_name = match mode {
+            Mode::Channel => env!("CARGO_PKG_NAME"),
+            Mode::Connector => "steve-plugin-openlark-connector",
+        };
         let mut result = json!({
             "protocol": 1,
-            "server": {"name": env!("CARGO_PKG_NAME"), "version": env!("CARGO_PKG_VERSION")},
-            "realm": map::realm(&me.tenant_id),
+            "server": {"name": server_name, "version": env!("CARGO_PKG_VERSION")},
+            "realm": map::realm_for(&me.tenant_id, mode),
             // the Hub lists the connection under 飞书 / Lark, beside and independent of any bot (§16)
             "platform": map::FEISHU_SYSTEM,
             "time_precision_ms": 1,
             "time_ms": now_ms(),
-            "features": bridge::features(&st),
+            "features": bridge::features_for(&st, mode),
             "limits": {
                 "max_frame_bytes": MAX_FRAME_BYTES,
                 "max_text_bytes": MAX_TEXT_BYTES,
@@ -285,6 +291,9 @@ impl Conn {
             "upstream": {"status": upstream.0},
             "write_policy": session.2,
         });
+        if mode == Mode::Connector {
+            result["connector"] = crate::connector::manifest(&st);
+        }
         if let Some(reason) = session.1 {
             result["session"]["reason"] = reason.into();
         }
@@ -303,7 +312,7 @@ impl Conn {
             // a new hello gives the Hub the new realm and user
             return Flow::Close(CLOSE_RESTART, "another account is signed in at the gateway");
         }
-        let session = bridge::session_status(&st);
+        let session = bridge::session_status_for(&st, self.bridge.settings.mode);
         if session != self.told_session {
             self.told_session = session;
             let mut params = json!({"status": session.0, "write_policy": session.2});
@@ -329,7 +338,7 @@ impl Conn {
     /// `changes.subscribe` (§5.1). The gateway connection is made beside the socket's loop, so
     /// that pings are answered meanwhile; the answer follows in `on_opened`.
     async fn subscribe(&mut self, id: &Value, params: &Value) -> Flow {
-        if !bridge::features(&self.bridge.link.state()).contains(&"changes") {
+        if !bridge::features_for(&self.bridge.link.state(), self.bridge.settings.mode).contains(&"changes") {
             let e = RpcError::new(Reason::Unsupported, "the gateway or its credential does not offer the change feed");
             return self.reply(id, Err(e)).await;
         }
@@ -361,7 +370,11 @@ impl Conn {
         let subscription = name.clone();
         tokio::spawn(async move {
             // a result nobody waits for any more drops the feed, which ends it
-            let _ = tx.send(feed::open(&bridge, from, subscription).await);
+            let res = match bridge.settings.mode {
+                Mode::Channel => feed::open(&bridge, from, subscription).await,
+                Mode::Connector => crate::connector::feed::open(&bridge, from, subscription).await,
+            };
+            let _ = tx.send(res);
         });
         self.opening = Some(Opening { id: id.clone(), name, result });
         Flow::Go

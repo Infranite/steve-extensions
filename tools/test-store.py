@@ -82,6 +82,12 @@ def main() -> None:
         assert artifact["url"] == "dist/echo-0.2.0-x86_64-unknown-linux-gnu.tar.gz"
         assert hashlib.sha256((out / artifact["url"]).read_bytes()).hexdigest() == artifact["sha256"]
 
+        # a connector manifest with contract 1 is valid; other contracts are refused
+        (plugin / "plugin.json").write_text(json.dumps({**manifest, "kind": "connector", "contract": 1}))
+        run(root, "check")
+        (plugin / "plugin.json").write_text(json.dumps({**manifest, "kind": "connector", "contract": 2}))
+        assert "contract" in run(root, "check", ok=False)
+
         # refused: an id that is not the directory, artifacts in a manifest, a package without its entry, a link
         for change, said in [
             ({"id": "other"}, "the directory is"),
@@ -98,6 +104,41 @@ def main() -> None:
         with (plugin / "package.sh").open("a") as f:
             f.write('ln -s /bin/sh "$STAGE/bin/sh"\n')
         assert "regular files and directories only" in run(root, "package", "echo", "--target", "t", "--out", str(dist), ok=False)
+
+    # openlark-connector must stay in sync with plugins/openlark/Cargo.toml
+    with tempfile.TemporaryDirectory() as shared_tmp:
+        root = Path(shared_tmp) / "library"
+        (root / "tools").mkdir(parents=True)
+        shutil.copy(HERE / "store.py", root / "tools/store.py")
+        (root / "steve-store.json").write_text(json.dumps({"store": 1, "name": "Test", "plugins": []}))
+
+        ch_dir = root / "plugins/openlark"
+        conn_dir = root / "plugins/openlark-connector"
+        ch_dir.mkdir(parents=True)
+        conn_dir.mkdir(parents=True)
+        (ch_dir / "package.sh").write_text("#!/bin/sh\n")
+        (conn_dir / "package.sh").write_text("#!/bin/sh\n")
+        (ch_dir / "Cargo.toml").write_text('[package]\nname = "steve-plugin-openlark"\nversion = "0.1.3"\n')
+
+        ch_manifest = {
+            "id": "openlark", "name": "OpenLark", "summary": "IM", "kind": "channel",
+            "version": "0.1.3", "contract": 1, "entry": "bin/steve-plugin-openlark", "config": [],
+        }
+        conn_manifest = {
+            "id": "openlark-connector", "name": "OpenLark Connector", "summary": "Cal", "kind": "connector",
+            "version": "0.1.3", "contract": 1, "entry": "bin/steve-plugin-openlark-connector", "config": [],
+        }
+        (ch_dir / "plugin.json").write_text(json.dumps(ch_manifest))
+        (conn_dir / "plugin.json").write_text(json.dumps(conn_manifest))
+        assert "2 plugin(s), 0 released" in run(root, "check")
+
+        (conn_dir / "plugin.json").write_text(json.dumps({**conn_manifest, "version": "0.1.4"}))
+        assert "plugins/openlark/Cargo.toml says 0.1.3" in run(root, "check", ok=False)
+
+        (conn_dir / "plugin.json").write_text(json.dumps(conn_manifest))
+        (ch_dir / "Cargo.toml").write_text('[package]\nname = "steve-plugin-openlark"\nversion = "0.1.4"\n')
+        (ch_dir / "plugin.json").write_text(json.dumps({**ch_manifest, "version": "0.1.4"}))
+        assert "plugins/openlark/Cargo.toml says 0.1.4" in run(root, "check", ok=False)
     print("store.py: ok")
 
 

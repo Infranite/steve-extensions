@@ -1,8 +1,6 @@
 //! Gateway objects as the external channel protocol's objects (§6). Nothing here calls the
 //! gateway; what the gateway does not say stays null.
 
-use std::collections::HashSet;
-
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -27,10 +25,28 @@ pub fn sha256_hex(parts: &[&str]) -> String {
 
 /// The realm of an account: its tenant. `[a-z0-9._-]`, at most 64 bytes.
 pub fn realm(tenant_id: &str) -> String {
+    prefixed_realm("lark-", tenant_id)
+}
+
+/// Separate realm for the connector connection so Hub `{realm}:id:{user}` deduplication never
+/// collides with the pure IM channel connection on the same tenant/user.
+pub fn connector_realm(tenant_id: &str) -> String {
+    prefixed_realm("lark-conn-", tenant_id)
+}
+
+/// Selects the channel or connector realm for `mode`.
+pub fn realm_for(tenant_id: &str, mode: crate::config::Mode) -> String {
+    match mode {
+        crate::config::Mode::Channel => realm(tenant_id),
+        crate::config::Mode::Connector => connector_realm(tenant_id),
+    }
+}
+
+fn prefixed_realm(prefix: &str, tenant_id: &str) -> String {
     let plain = !tenant_id.is_empty()
         && tenant_id.len() <= 48
         && tenant_id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
-    if plain { format!("lark-{tenant_id}") } else { format!("lark-h{}", &sha256_hex(&[tenant_id])[..32]) }
+    if plain { format!("{prefix}{tenant_id}") } else { format!("{prefix}h{}", &sha256_hex(&[tenant_id])[..32]) }
 }
 
 pub fn id_handle(id: &str) -> Value {
@@ -48,16 +64,26 @@ fn email(raw: &str) -> Option<String> {
     (ok && !e.chars().any(|c| c.is_control() || c.is_whitespace())).then_some(e)
 }
 
+/// All valid, normalised email addresses of a user (`email` first, then `enterprise_email`).
+pub fn emails(u: &User) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in [&u.email, &u.enterprise_email].into_iter().flatten().filter_map(|e| email(e)) {
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// Primary email address of a user (`email`, falling back to `enterprise_email`).
+pub fn primary_email(u: &User) -> Option<String> {
+    [&u.email, &u.enterprise_email].into_iter().flatten().find_map(|e| email(e))
+}
+
 /// The other handles of a user: mail addresses, and the `union_id` under the system Steve's
 /// Feishu bot adapter uses, so that the same person matches across both.
 pub fn aliases(u: &User) -> Vec<Value> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for e in [&u.email, &u.enterprise_email].into_iter().flatten().filter_map(|e| email(e)) {
-        if seen.insert(e.clone()) {
-            out.push(json!({"kind": "email", "value": e}));
-        }
-    }
+    let mut out: Vec<Value> = emails(u).into_iter().map(|e| json!({"kind": "email", "value": e})).collect();
     if let Some(union) = u.union_id.as_deref().filter(|v| opaque_ok(v, 256)) {
         out.push(json!({"kind": "platform", "system": FEISHU_SYSTEM, "value": union}));
     }
@@ -298,7 +324,7 @@ pub fn org(p: &Profile) -> Option<String> {
 /// signed-in user's own tenant is.
 pub fn person(p: &Person, me: Option<&Identity>, org: Option<String>) -> Value {
     let same_tenant = me.is_some_and(|i| p.user.tenant_id.as_deref() == Some(i.tenant_id.as_str()));
-    let mail = [&p.user.email, &p.user.enterprise_email].into_iter().flatten().find_map(|e| email(e));
+    let mail = primary_email(&p.user);
     json!({
         "user": id_handle(&p.user.id),
         "display": display(&p.user),
@@ -507,5 +533,20 @@ mod tests {
         assert_eq!((v["title"].clone(), v["org"].clone()), (Value::Null, Value::Null));
         let p: Person = serde_json::from_value(json!({"id": "9", "tenant_id": "t2", "external": true})).unwrap();
         assert_eq!(person(&p, Some(&me()), None)["directory"], false);
+    }
+
+    #[test]
+    fn channel_and_connector_realms_are_isolated() {
+        assert_eq!(realm("acme_1"), "lark-acme_1");
+        assert_eq!(connector_realm("acme_1"), "lark-conn-acme_1");
+        assert_ne!(
+            realm_for("acme_1", crate::config::Mode::Channel),
+            realm_for("acme_1", crate::config::Mode::Connector)
+        );
+        let long_id = "Org-With-Uppercase-And-Over-48-Chars-0123456789abcdef";
+        let conn_hashed = connector_realm(long_id);
+        assert!(conn_hashed.starts_with("lark-conn-h"));
+        assert!(conn_hashed.len() <= 64);
+        assert_ne!(realm(long_id), conn_hashed);
     }
 }

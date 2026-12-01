@@ -15,15 +15,16 @@ use axum::routing::get;
 use super::proto::MAX_FRAME_BYTES;
 use super::session;
 use crate::bridge::Bridge;
+use crate::config::Mode;
 use crate::media;
 
 /// The Hub's plugin store connects to `/ws`; `/` is the same socket for a hand-entered address.
 pub fn router(bridge: Arc<Bridge>) -> Router {
-    Router::new()
-        .route("/ws", get(upgrade))
-        .route("/", get(upgrade))
-        .route("/v1/media/{key}", get(media::download))
-        .with_state(bridge)
+    let mut app = Router::new().route("/ws", get(upgrade)).route("/", get(upgrade));
+    if bridge.settings.mode == Mode::Channel {
+        app = app.route("/v1/media/{key}", get(media::download));
+    }
+    app.with_state(bridge)
 }
 
 /// Whether the request carries the token, compared without an early exit.

@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
 
-use crate::config::Settings;
+use crate::config::{Mode, Settings};
 use crate::ext::proto::{Reason, Rpc, RpcError};
 use crate::gateway::client::GwError;
 use crate::gateway::link::{Identity, Link, LinkState, LinkStatus, Session};
@@ -235,6 +235,14 @@ impl Bridge {
     }
 }
 
+/// The features offered for `mode`: channel keeps IM features, connector advertises `me` and `changes`.
+pub fn features_for(st: &LinkState, mode: Mode) -> Vec<&'static str> {
+    match mode {
+        Mode::Channel => features(st),
+        Mode::Connector => vec!["me", "changes"],
+    }
+}
+
 /// The features this server offers now (§3.2): what the gateway has and the credential may use.
 pub fn features(st: &LinkState) -> Vec<&'static str> {
     let has = |feature: &str, scope: &str| st.has_feature(feature) && st.has_scope(scope);
@@ -269,6 +277,15 @@ fn write_features(st: &LinkState) -> impl Iterator<Item = &'static str> + '_ {
         .iter()
         .filter(|(feature, scope, _)| st.has_feature(feature) && st.has_scope(scope))
         .flat_map(|(_, _, methods)| methods.iter().copied())
+}
+
+/// Mode-aware `(status, reason, write_policy)`: connector mode always reports `forbidden` until writes exist.
+pub fn session_status_for(st: &LinkState, mode: Mode) -> (&'static str, Option<&'static str>, &'static str) {
+    let (status, reason, policy) = session_status(st);
+    match mode {
+        Mode::Channel => (status, reason, policy),
+        Mode::Connector => (status, reason, "forbidden"),
+    }
 }
 
 /// What the Hub is told about the session: `(status, reason, write_policy)`.
