@@ -53,13 +53,9 @@ SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?
 RELEASE_SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\Z")
 DEV_CARGO_VERSION = "0.0.0-dev"
 
-KINDS = {"channel": {1}, "connector": {1}}
+KINDS = {"channel": {1}, "connector": {1}, "provider": {2}}
 MANIFEST_KEYS = ["id", "name", "summary", "kind", "contract", "entry", "homepage", "config"]
 MAX_PLUGINS, MAX_FIELDS, MAX_CHANGELOG_BYTES = 200, 20, 16384
-
-# Plugins whose binary is built from another plugin's Cargo.toml. Plugins sharing a Cargo package
-# are released together at the exact same version.
-SHARED_CARGO = {"openlark-connector": "openlark"}
 
 ALLOWED_TYPES = ("feat", "fix", "perf", "refactor", "docs", "test", "build", "ci", "chore", "revert")
 HEADER_RE = re.compile(
@@ -176,20 +172,9 @@ def check_manifest(m: dict, where: str, *, require_version: bool) -> None:
         )
 
 
-def cargo_owner(plugin: str) -> str:
-    return SHARED_CARGO.get(plugin, plugin)
-
-
 def cargo_toml_for(plugin: str) -> Path | None:
     direct = PLUGINS / plugin / "Cargo.toml"
-    if direct.is_file():
-        return direct
-    owner = SHARED_CARGO.get(plugin)
-    if owner:
-        shared = PLUGINS / owner / "Cargo.toml"
-        if shared.is_file():
-            return shared
-    return None
+    return direct if direct.is_file() else None
 
 
 def cargo_package_version(cargo: Path) -> str | None:
@@ -204,16 +189,6 @@ def cargo_package_version(cargo: Path) -> str | None:
             if m:
                 return m.group(1)
     return None
-
-
-def cargo_groups(ids: list[str]) -> list[list[str]]:
-    known = set(ids)
-    grouped: dict[str, list[str]] = {}
-    for plugin in ids:
-        owner = cargo_owner(plugin)
-        key = owner if owner in known else plugin
-        grouped.setdefault(key, []).append(plugin)
-    return sorted((sorted(members) for members in grouped.values()), key=lambda g: g[0])
 
 
 def manifest(plugin: str) -> dict:
@@ -280,20 +255,16 @@ def check() -> None:
     if len(index["plugins"]) > MAX_PLUGINS:
         raise Wrong(f"steve-store.json lists more than {MAX_PLUGINS} plugins")
     for plugin in ids:
-        if plugin in SHARED_CARGO and SHARED_CARGO[plugin] not in ids:
-            raise Wrong(f"plugins/{plugin}: SHARED_CARGO points to missing plugins/{SHARED_CARGO[plugin]}")
         manifest(plugin)
         if not (PLUGINS / plugin / "package.sh").is_file():
             raise Wrong(f"no plugins/{plugin}/package.sh")
     seen = set()
-    by_id: dict[str, dict] = {}
     for entry in index["plugins"]:
         where = f"steve-store.json: {entry.get('id')!r}"
         check_manifest(entry, where, require_version=True)
         if entry["id"] in seen:
             raise Wrong(f"{where} is listed twice")
         seen.add(entry["id"])
-        by_id[entry["id"]] = entry
         if entry["id"] not in ids:
             raise Wrong(f"{where} has no directory under plugins/")
         if "changelog" in entry and not text_ok(entry["changelog"], MAX_CHANGELOG_BYTES):
@@ -305,11 +276,6 @@ def check() -> None:
             ok = isinstance(a, dict) and isinstance(a.get("url"), str) and a["url"].startswith("https://")
             if not ok or not re.fullmatch(r"[0-9a-f]{64}", str(a.get("sha256"))):
                 raise Wrong(f"{where}: artifact for {target} needs an https:// url and a sha256")
-    for group in cargo_groups(ids):
-        versions = {p: by_id[p]["version"] for p in group if p in by_id}
-        if len(set(versions.values())) > 1:
-            detail = ", ".join(f"{p}={v}" for p, v in sorted(versions.items()))
-            raise Wrong(f"steve-store.json: plugins sharing a Cargo package must have the same version ({detail})")
     print(f"{len(ids)} plugin(s), {len(index['plugins'])} released")
 
 
@@ -915,97 +881,58 @@ def plan_releases(ref: str = "HEAD", *, use_github: bool = False) -> list[dict]:
     pr_cache: dict[int, dict | None] = {}
     planned: list[dict] = []
 
-    for group in cargo_groups(ids):
-        prefixes = tuple(f"plugins/{m}/" for m in group)
-        member_tags: dict[str, tuple[tuple[int, int, int], str] | None] = {}
-        member_idx: dict[str, tuple[int, int, int] | None] = {}
-        member_entries: dict[str, list[ChangeEntry]] = {}
-
-        for plugin in group:
-            tag_info = latest_plugin_tag(plugin, ref)
-            idx_entry = released(index, plugin)
-            idx_ver = parse_release_version(idx_entry["version"]) if idx_entry else None
-            if idx_ver is not None and (tag_info is None or tag_info[0] < idx_ver):
-                raise Wrong(
-                    f"{plugin}: steve-store.json has {format_version(idx_ver)} but git is missing tag "
-                    f"{plugin}-v{format_version(idx_ver)} (shallow clone? run with fetch-depth: 0 and fetch-tags: true)"
-                )
-            member_tags[plugin] = tag_info
-            member_idx[plugin] = idx_ver
-            from_tag = tag_info[1] if tag_info else None
-            member_entries[plugin] = _collect_plugin_entries(
-                from_tag, ref, prefixes, use_github=use_github, pr_cache=pr_cache
+    for plugin in ids:
+        prefixes = (f"plugins/{plugin}/",)
+        tag_info = latest_plugin_tag(plugin, ref)
+        idx_entry = released(index, plugin)
+        idx_ver = parse_release_version(idx_entry["version"]) if idx_entry else None
+        if idx_ver is not None and (tag_info is None or tag_info[0] < idx_ver):
+            raise Wrong(
+                f"{plugin}: steve-store.json has {format_version(idx_ver)} but git is missing tag "
+                f"{plugin}-v{format_version(idx_ver)} (shallow clone? run with fetch-depth: 0 and fetch-tags: true)"
             )
+        from_tag = tag_info[1] if tag_info else None
+        entries = _dedupe_entries(
+            _collect_plugin_entries(from_tag, ref, prefixes, use_github=use_github, pr_cache=pr_cache)
+        )
 
-        tagged = [(p, t) for p, t in member_tags.items() if t is not None]
-        if not tagged:
-            group_base = None
-            source_members = group
-            has_new_commits = True
-        else:
-            group_base = max(t[0] for _, t in tagged)
-            source_members = [p for p, t in tagged if t[0] == group_base]
-            has_new_commits = any(member_entries[p] for p in source_members)
-
-        if not has_new_commits:
-            assert group_base is not None
-            needs_resume = any(
-                member_tags[p] is None
-                or member_tags[p][0] < group_base
-                or member_idx[p] is None
-                or member_tags[p][0] > member_idx[p]
-                for p in group
-            )
-            if not needs_resume:
+        if tag_info is not None and not entries:
+            if idx_ver is not None and tag_info[0] <= idx_ver:
                 continue
-
-            version_str = format_version(group_base)
-            resume_entries: dict[str, list[ChangeEntry]] = {}
-            resume_prev: dict[str, tuple[tuple[int, int, int], str] | None] = {}
-            for plugin in group:
-                prev_tag = latest_plugin_tag(plugin, ref, below=group_base)
-                resume_prev[plugin] = prev_tag
-                tag_info = member_tags[plugin]
-                to_ref = tag_info[1] if (tag_info is not None and tag_info[0] == group_base) else ref
-                resume_entries[plugin] = _collect_plugin_entries(
+            version_str = format_version(tag_info[0])
+            prev_tag = latest_plugin_tag(plugin, ref, below=tag_info[0])
+            resume_entries = _dedupe_entries(
+                _collect_plugin_entries(
                     prev_tag[1] if prev_tag else None,
-                    to_ref,
+                    tag_info[1],
                     prefixes,
                     use_github=use_github,
                     pr_cache=pr_cache,
                 )
-            group_resume_entries = _dedupe_entries([e for p in group for e in resume_entries[p]])
-            for plugin in group:
-                entries = resume_entries[plugin] or group_resume_entries
-                prev_tag = resume_prev[plugin]
-                planned.append(
-                    {
-                        "id": plugin,
-                        "version": version_str,
-                        "previous": format_version(prev_tag[0]) if prev_tag else None,
-                        "bump": "resume",
-                        "changelog": render_changelog(entries),
-                        "commits": [e.sha[:7] for e in entries],
-                    }
-                )
-            continue
-
-        group_entries = _dedupe_entries([e for p in source_members for e in member_entries[p]])
-        next_version, bump = compute_next_version(group_base, group_entries)
-
-        for plugin in group:
-            entries = member_entries[plugin] or group_entries
-            tag_info = member_tags[plugin]
+            )
             planned.append(
                 {
                     "id": plugin,
-                    "version": next_version,
-                    "previous": format_version(tag_info[0]) if tag_info else None,
-                    "bump": bump,
-                    "changelog": render_changelog(entries),
-                    "commits": [e.sha[:7] for e in entries],
+                    "version": version_str,
+                    "previous": format_version(prev_tag[0]) if prev_tag else None,
+                    "bump": "resume",
+                    "changelog": render_changelog(resume_entries),
+                    "commits": [e.sha[:7] for e in resume_entries],
                 }
             )
+            continue
+
+        next_version, bump = compute_next_version(tag_info[0] if tag_info else None, entries)
+        planned.append(
+            {
+                "id": plugin,
+                "version": next_version,
+                "previous": format_version(tag_info[0]) if tag_info else None,
+                "bump": bump,
+                "changelog": render_changelog(entries),
+                "commits": [e.sha[:7] for e in entries],
+            }
+        )
 
     return sorted(planned, key=lambda item: item["id"])
 

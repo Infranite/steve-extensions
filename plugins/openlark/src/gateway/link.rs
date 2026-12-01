@@ -7,11 +7,11 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
 
 use super::client::{self, GwConn, GwError};
-use super::wire::{Me, PushStatus, User};
+use super::wire::{Change, Me, PushStatus, User};
 use crate::config::Settings;
 use crate::store;
 
@@ -48,6 +48,8 @@ pub enum LinkStatus {
 pub struct Identity {
     pub user: User,
     pub tenant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_name: Option<String>,
 }
 
 impl Identity {
@@ -107,8 +109,12 @@ pub struct Link {
 }
 
 impl Link {
-    /// Loads what the last run knew and starts connecting.
-    pub fn start(settings: &Settings, stop: watch::Receiver<bool>) -> Arc<Link> {
+    /// Loads what the last run knew and starts connecting over a single shared gateway socket.
+    pub fn start(
+        settings: &Settings,
+        stop: watch::Receiver<bool>,
+        changes: Option<mpsc::Sender<Vec<Change>>>,
+    ) -> Arc<Link> {
         let saved_path = settings.data.join("state.json");
         let saved: Option<Saved> = store::read_json(&saved_path);
         let (identity, features, scopes) = match saved {
@@ -131,7 +137,7 @@ impl Link {
             saved_path,
             saved_last: std::sync::Mutex::new(String::new()),
         });
-        tokio::spawn(link.clone().supervise(stop));
+        tokio::spawn(link.clone().supervise(stop, changes));
         link
     }
 
@@ -156,11 +162,12 @@ impl Link {
         conn.call(method, params).await
     }
 
-    async fn supervise(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+    async fn supervise(self: Arc<Self>, mut stop: watch::Receiver<bool>, changes: Option<mpsc::Sender<Vec<Change>>>) {
         let timing = self.settings.timing.clone();
         let mut backoff = timing.reconnect_min;
         loop {
-            let attempt = client::connect(&self.settings.gateway, &self.settings.gateway_token, &timing, None);
+            let attempt =
+                client::connect(&self.settings.gateway, &self.settings.gateway_token, &timing, changes.clone());
             let ended = tokio::select! {
                 r = attempt => match r {
                     Ok(conn) => {
@@ -213,7 +220,7 @@ impl Link {
         let session = Session::parse(&hello.account.session);
         let mut identity = match (hello.account.user, hello.account.tenant) {
             (Some(user), Some(tenant)) if !user.id.is_empty() && !tenant.id.is_empty() => {
-                Some(Identity { user, tenant_id: tenant.id })
+                Some(Identity { user, tenant_id: tenant.id, tenant_name: tenant.name })
             }
             _ => None,
         };
@@ -221,7 +228,12 @@ impl Link {
         if session == Session::Ok
             && let Ok(me) = conn.call::<Me>("me.get", json!({})).await
         {
-            identity = Some(Identity { user: me.user, tenant_id: me.tenant.id });
+            let fallback_name = identity.as_ref().and_then(|i| i.tenant_name.clone());
+            identity = Some(Identity {
+                user: me.user,
+                tenant_id: me.tenant.id,
+                tenant_name: me.tenant.name.or(fallback_name),
+            });
             from_me = true;
         }
         let push_connected = self.push_status(&conn, &hello.features, &hello.scopes).await.ok().flatten();
@@ -259,7 +271,12 @@ impl Link {
         match conn.call::<Me>("me.get", json!({})).await {
             Ok(me) => {
                 session = Session::Ok;
-                identity = Some(Identity { user: me.user, tenant_id: me.tenant.id });
+                let fallback_name = st.identity.as_ref().and_then(|i| i.tenant_name.clone());
+                identity = Some(Identity {
+                    user: me.user,
+                    tenant_id: me.tenant.id,
+                    tenant_name: me.tenant.name.or(fallback_name),
+                });
             }
             Err(e) if e.code() == Some("session") => {
                 let probe =

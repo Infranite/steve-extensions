@@ -1,112 +1,180 @@
-//! Shared CLI entrypoint for both the channel and connector binaries.
+//! Process entry point for the unified `steve-plugin-openlark` provider binary:
+//! logging, `StartupBootstrap` / flag loading, Unix Socket or loopback WS serving,
+//! and graceful shutdown on signals or stdin EOF.
 
-use std::io::{IsTerminal, Read};
+use std::future::Future;
+use std::io::BufRead;
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
+use clap::Parser;
+use steve_channel_api::{ChannelDriver, StartupBootstrap};
+use steve_channel_wire::{UnixChannelServer, WsChannelServer};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tracing_subscriber::EnvFilter;
+use tokio::sync::{oneshot, watch};
 
-use crate::config::{Args, Mode, Settings};
+use crate::config::{Args, BindTarget, ConfigError, Settings};
+use crate::driver::OpenLarkDriver;
 
-/// Resolves when standard input reaches its end: the Hub that started the plugin is gone.
-///
-/// Read on a plain thread, which does not keep the process from exiting the way a pending
-/// asynchronous read of standard input would.
-fn stdin_closed() -> oneshot::Receiver<()> {
-    let (tx, rx) = oneshot::channel();
-    std::thread::spawn(move || {
-        let mut stdin = std::io::stdin().lock();
-        let mut buf = [0u8; 1024];
-        loop {
-            match stdin.read(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+/// Maximum byte length accepted for the single-line `StartupBootstrap` JSON frame on stdin.
+const MAX_BOOTSTRAP_LINE_BYTES: usize = 64 * 1024;
+
+/// Runs `steve-plugin-openlark` to completion.
+pub async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let args = Args::parse();
+    let use_bootstrap = args.bootstrap_stdin || (args.config.is_none() && args.listen.is_none());
+
+    let (loaded, watch_stdin) = if use_bootstrap {
+        match read_bootstrap_from_stdin() {
+            Ok(bootstrap) => (Settings::from_bootstrap(bootstrap), true),
+            Err(e) => {
+                tracing::error!("{e}");
+                return ExitCode::from(2);
             }
         }
-        let _ = tx.send(());
-    });
-    rx
+    } else {
+        (Settings::load_from_args(&args), args.supervised)
+    };
+
+    let (target, settings) = match loaded {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::error!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(settings, stop_rx);
+
+    let result = match target {
+        #[cfg(unix)]
+        BindTarget::Unix(path) => serve_unix_until(&path, driver, shutdown_signal(watch_stdin)).await,
+        BindTarget::Ws { addr, token } => {
+            let listener = match TcpListener::bind(addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::error!("cannot bind {addr}: {e}");
+                    let _ = stop_tx.send(true);
+                    return ExitCode::from(1);
+                }
+            };
+            serve_ws_until(listener, token.as_str().to_string(), driver, shutdown_signal(watch_stdin)).await
+        }
+    };
+
+    let _ = stop_tx.send(true);
+    if let Err(e) = result {
+        tracing::error!("server error: {e}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
 }
 
-/// Resolves when the plugin is asked to stop.
-async fn shutdown(supervised: bool) {
-    let hub_gone = async {
-        if supervised {
-            let _ = stdin_closed().await;
+/// Serves `channel.v2` NDJSON + `SMV2` binary media over a Unix Domain Socket (`0600`) until
+/// `shutdown` resolves, removing the socket file on clean exit.
+#[cfg(unix)]
+pub async fn serve_unix_until<F>(socket_path: &Path, driver: Arc<dyn ChannelDriver>, shutdown: F) -> std::io::Result<()>
+where
+    F: Future<Output = ()>,
+{
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    if socket_path.exists() {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    let server = UnixChannelServer::bind(socket_path, driver)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    tracing::info!("listening on unix://{}", server.socket_path().display());
+    shutdown.await;
+    drop(server);
+    let _ = std::fs::remove_file(socket_path);
+    Ok(())
+}
+
+/// Serves `channel.v2` WebSocket (`/ws`) + HTTP media (`/v2/media`) over `listener` until
+/// `shutdown` resolves.
+pub async fn serve_ws_until<F>(
+    listener: TcpListener,
+    token: String,
+    driver: Arc<dyn ChannelDriver>,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let addr = listener.local_addr()?;
+    let app = WsChannelServer::router(token, driver);
+    tracing::info!("listening on ws://{addr}/ws");
+    axum::serve(listener, app).with_graceful_shutdown(shutdown).await
+}
+
+fn read_bootstrap_from_stdin() -> Result<StartupBootstrap, ConfigError> {
+    let stdin = std::io::stdin();
+    let mut handle = stdin.lock();
+    let mut line = String::new();
+    let n = handle.read_line(&mut line).map_err(|_| ConfigError::Bootstrap("failed to read stdin bootstrap line"))?;
+    if n == 0 || line.trim().is_empty() {
+        return Err(ConfigError::Bootstrap("empty stdin before StartupBootstrap line"));
+    }
+    if line.len() > MAX_BOOTSTRAP_LINE_BYTES {
+        return Err(ConfigError::Bootstrap("StartupBootstrap line exceeds 64 KiB cap"));
+    }
+    serde_json::from_str::<StartupBootstrap>(line.trim())
+        .map_err(|_| ConfigError::Bootstrap("malformed StartupBootstrap JSON"))
+}
+
+async fn shutdown_signal(watch_stdin: bool) {
+    let (eof_tx, eof_rx) = oneshot::channel::<()>();
+    if watch_stdin {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 64];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = eof_tx.send(());
+        });
+    }
+    let stdin_eof = async move {
+        if watch_stdin {
+            let _ = eof_rx.await;
         } else {
-            // started by hand or by a service manager: standard input says nothing
             std::future::pending::<()>().await;
         }
     };
+
     #[cfg(unix)]
-    let terminated = async {
+    let term = async {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut term) => {
-                term.recv().await;
+            Ok(mut s) => {
+                let _ = s.recv().await;
             }
             Err(_) => std::future::pending::<()>().await,
         }
     };
     #[cfg(not(unix))]
-    let terminated = std::future::pending::<()>();
-    let reason = tokio::select! {
-        () = hub_gone => "standard input closed",
-        () = terminated => "SIGTERM",
-        _ = tokio::signal::ctrl_c() => "SIGINT",
-    };
-    tracing::info!("stopping: {reason}");
-}
+    let term = std::future::pending::<()>();
 
-/// What is logged. `RUST_LOG` may name a level for the plugin's own lines; the libraries under
-/// it stay at `info`, because at their finer levels they print requests with their headers, and
-/// the two bearer tokens are headers.
-fn log_filter() -> EnvFilter {
-    let asked = std::env::var("RUST_LOG").unwrap_or_default().trim().to_lowercase();
-    let level = match asked.as_str() {
-        "off" | "error" | "warn" | "info" | "debug" | "trace" => asked.as_str(),
-        _ => "info",
-    };
-    let others = if matches!(level, "off" | "error" | "warn") { level } else { "info" };
-    EnvFilter::new(format!("{others},steve_plugin_openlark={level}"))
-}
-
-/// Runs either plugin binary until shutdown or fatal server error.
-pub async fn main(default_mode: Mode) -> ExitCode {
-    let args = Args::parse_for(default_mode);
-    let stderr = std::io::stderr;
-    tracing_subscriber::fmt()
-        .with_writer(stderr)
-        .with_ansi(stderr().is_terminal())
-        .with_env_filter(log_filter())
-        .init();
-
-    let (addr, settings) = match Settings::load_with_mode(&args, default_mode) {
-        Ok(loaded) => loaded,
-        Err(e) => {
-            tracing::error!("cannot start: {e}");
-            return ExitCode::from(2);
-        }
-    };
-    let listener = match TcpListener::bind(addr).await {
-        Ok(listener) => listener,
-        Err(e) => {
-            tracing::error!("cannot listen on {addr}: {e}");
-            return ExitCode::from(2);
-        }
-    };
-    // with port 0 this line is how the caller learns the port
-    match listener.local_addr() {
-        Ok(local) => tracing::info!("serving the Hub on ws://{local}/ws"),
-        Err(_) => tracing::info!("serving the Hub on ws://{addr}/ws"),
-    }
-    match crate::run(listener, settings, shutdown(args.supervised)).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            tracing::error!("the server failed: {e}");
-            ExitCode::FAILURE
-        }
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => tracing::info!("received SIGINT; shutting down"),
+        _ = term => tracing::info!("received SIGTERM; shutting down"),
+        _ = stdin_eof => tracing::info!("stdin closed; shutting down"),
     }
 }

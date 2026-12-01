@@ -1,16 +1,38 @@
-//! Steve Connector v2 surface (`kind: "connector"`): `calendar.v1` Profile and non-IM event feed.
+//! Non-IM coexisting profiles exposed on the unified `openlark` provider (`calendar.v1` and
+//! `workspace_ops.v1`) via `channel.v2` `profile.call`.
 
 pub mod calendar;
-pub mod feed;
 pub mod ops;
 
 use serde_json::{Value, json};
+use steve_channel_api::{CapabilityGapReason, CapabilityKey, ChannelError, DEFAULT_SPEC_VERSION, ProfileDecl};
 
-use crate::bridge::Bridge;
-use crate::ext::proto::{Reason, Rpc, RpcError};
+use crate::driver::OpenLarkDriver;
 use crate::gateway::link::LinkState;
 
-/// Connector manifest v2 announced inside `hello.result.connector`.
+/// Lists non-IM profile declarations advertised in `ChannelHello.profiles` for `st`.
+pub fn profile_decls(st: &LinkState) -> Vec<ProfileDecl> {
+    let mut out = Vec::new();
+    if calendar::available(st) {
+        out.push(ProfileDecl {
+            id: calendar::PROFILE_ID.to_string(),
+            spec_version: DEFAULT_SPEC_VERSION,
+            capabilities: vec!["cal.read".to_string(), "instances".to_string(), "ical_uid".to_string()],
+        });
+    }
+    let op_names = ops::active_op_names(st);
+    if !op_names.is_empty() {
+        out.push(ProfileDecl {
+            id: ops::PROFILE_ID.to_string(),
+            spec_version: DEFAULT_SPEC_VERSION,
+            capabilities: op_names,
+        });
+    }
+    out
+}
+
+/// Connector-style operation manifest summary returned by `workspace_ops.v1` `ops.manifest`
+/// and tested against Connector v2 schema invariants.
 pub fn manifest(st: &LinkState) -> Value {
     let mut profiles = Vec::new();
     if calendar::available(st) {
@@ -24,28 +46,24 @@ pub fn manifest(st: &LinkState) -> Value {
         "version": 2,
         "id": "openlark",
         "operations": ops::operations(st),
-        "events": feed::declared_events(st),
         "profiles": profiles,
     })
 }
 
-impl Bridge {
-    /// Dispatches Steve Connector v2 `profile.call {profile, method, arguments}`.
-    pub async fn profile_call(&self, params: &Value) -> Rpc {
-        let Some(profile) = params.get("profile").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            return Err(RpcError::invalid("`profile` must be a non-empty string"));
-        };
-        let Some(method) = params.get("method").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            return Err(RpcError::invalid("`method` must be a non-empty string"));
-        };
-        let arguments = match params.get("arguments") {
-            None | Some(Value::Null) => json!({}),
-            Some(v @ Value::Object(_)) => v.clone(),
-            Some(_) => return Err(RpcError::invalid("`arguments` must be an object")),
-        };
+impl OpenLarkDriver {
+    pub(crate) async fn dispatch_profile(
+        &self,
+        profile: &str,
+        method: &str,
+        arguments: &Value,
+    ) -> Result<Value, ChannelError> {
         match profile {
-            calendar::PROFILE_ID => self.calendar_profile(method, &arguments).await,
-            _ => Err(RpcError::new(Reason::Unsupported, "this connector does not offer that profile")),
+            calendar::PROFILE_ID => self.calendar_profile(method, arguments).await,
+            ops::PROFILE_ID => self.workspace_ops_profile(method, arguments).await,
+            _ => Err(ChannelError::capability_unsupported(
+                CapabilityKey::Signals,
+                CapabilityGapReason::PlatformUnsupported,
+            )),
         }
     }
 }
@@ -68,31 +86,21 @@ mod tests {
     }
 
     #[test]
-    fn manifest_declares_v2_calendar_profile_only_when_supported_and_scoped() {
-        let full = manifest(&link_with(&["calendar.v1", "changes.v1"], &["calendar.read"]));
-        assert_eq!(full["version"], 2);
-        assert_eq!(full["id"], "openlark");
-        assert_eq!(full["operations"], json!([]));
-        assert_eq!(
-            full["profiles"],
-            json!([{"id": "calendar.v1", "caps": ["cal.read"], "features": ["instances", "ical_uid"]}])
-        );
-        assert!(!full["events"].as_array().unwrap().is_empty());
+    fn profile_decls_gate_calendar_and_workspace_ops_by_feature_and_scope() {
+        let cal_only = profile_decls(&link_with(&["calendar.v1"], &["calendar.read"]));
+        assert_eq!(cal_only.len(), 1);
+        assert_eq!(cal_only[0].id, "calendar.v1");
 
-        let no_scope = manifest(&link_with(&["calendar.v1", "changes.v1"], &["messages.read"]));
-        assert_eq!(no_scope["profiles"], json!([]));
-        assert_eq!(no_scope["events"], json!([]));
+        let no_scope = profile_decls(&link_with(&["calendar.v1", "search.v1"], &["messages.read"]));
+        assert!(no_scope.is_empty());
 
-        let no_changes = manifest(&link_with(&["calendar.v1"], &["calendar.read"]));
-        assert_eq!(no_changes["profiles"].as_array().unwrap().len(), 1);
-        assert_eq!(no_changes["events"], json!([]));
-
-        let with_ops = manifest(&link_with(
-            &["calendar.v1", "changes.v1", "search.v1", "org.v1"],
+        let both = profile_decls(&link_with(
+            &["calendar.v1", "search.v1", "org.v1"],
             &["calendar.read", "search.read", "people.read"],
         ));
-        assert_eq!(with_ops["profiles"].as_array().unwrap().len(), 1);
-        assert!(!with_ops["events"].as_array().unwrap().is_empty());
-        assert_eq!(with_ops["operations"].as_array().unwrap().len(), 7);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].id, "calendar.v1");
+        assert_eq!(both[1].id, "workspace_ops.v1");
+        assert_eq!(both[1].capabilities.len(), 7);
     }
 }

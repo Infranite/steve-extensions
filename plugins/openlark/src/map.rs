@@ -1,552 +1,1607 @@
-//! Gateway objects as the external channel protocol's objects (§6). Nothing here calls the
-//! gateway; what the gateway does not say stays null.
+//! Feishu / Lark <-> `channel.v2` typed mapping layer.
+//!
+//! All Feishu-specific interpretation (realm derivation, principal identity keys, member counts,
+//! `@_user_N` / `<at ...>` mention stripping, rich-text `post` parsing, card extraction, system
+//! message classification, outbound rendering + degradation codes, and gateway error taxonomy)
+//! lives here so Steve Hub and Web UI stay 100% platform-agnostic.
 
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
-use crate::ext::proto::{MAX_TEXT_BYTES, opaque_ok};
-use crate::gateway::link::Identity;
-use crate::gateway::wire::{Chat, Content, Message, Person, Profile, User};
+use serde_json::{Map, Value, json};
+use steve_channel_api::{
+    ActionId, ActorOrigin, AssetId, AttachmentRef, CardAction, CardActionStyle, CardField, CardHeader, CardTone,
+    ChannelError, ChannelErrorCode, ChannelLimits, ContentBlock, ContentFidelity, ContentProvenance, DegradationCode,
+    DeleteReason, ErrorScope, ExternalBoundary, ForwardExpandRef, ForwardedBundle, ForwardedItem, IdempotencyKey,
+    IdentityKey, IdentityKeyKind, InlineNode, MAX_REALM_CODE_BYTES, MAX_TENANT_NAME_BYTES, MediaKind, MemberRole,
+    MentionTarget, MessageContent, MessageCreatedEvent, MessageDeletedInfo, MessageLocator, MessageReactionSummary,
+    MessageSourceId, PlatformMessageId, PrincipalId, PrincipalKind, PrincipalRef, RealmId, RemoteSpaceId,
+    RetryDirective, SemanticCard, SharedObject, SharedObjectKind, SpaceKind, SpaceMember, SpaceMetadata,
+    SystemNoticeEvent, SystemNoticeKind, TextStyleFlags, ThreadId, TimestampMs, UnsupportedBlock, UnsupportedCategory,
+    is_valid_opaque_id,
+};
 
-/// The handle system Steve's built-in Feishu adapter stores users under: a `union_id`.
-pub const FEISHU_SYSTEM: &str = "feishu";
+use crate::emoji;
+use crate::gateway::client::GwError;
+use crate::gateway::wire::{
+    Chat, ChatMember, Content, GwAttachment, GwCardAction, GwCardHeader, Mention, Message, User,
+};
 
-/// The sender id of a message the gateway gives no sender for.
-const NO_SENDER: &str = "unknown";
+/// Context describing what kind of resource a gateway `not_found` error refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFoundKind {
+    Space,
+    Message,
+    Thread,
+}
 
-pub fn sha256_hex(parts: &[&str]) -> String {
-    let mut h = Sha256::new();
-    for p in parts {
-        h.update(p.len().to_le_bytes());
-        h.update(p.as_bytes());
+/// Outbound gateway payload derived from a [`MessageContent`] AST.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedOutbound {
+    pub text: String,
+    pub markdown: Option<String>,
+    pub attachments: Vec<AssetId>,
+    pub degradations: Vec<DegradationCode>,
+}
+
+/// Stable `channel.v2` realm identifier for a Feishu tenant (`lark-<sanitized_tenant_id>`).
+pub fn realm(tenant_id: &str) -> RealmId {
+    let mut out = String::from("lark-");
+    for b in tenant_id.trim().bytes() {
+        if out.len() >= MAX_REALM_CODE_BYTES {
+            break;
+        }
+        let ch = match b {
+            b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => b as char,
+            b'A'..=b'Z' => (b + 32) as char,
+            _ => '-',
+        };
+        out.push(ch);
     }
-    hex::encode(h.finalize())
-}
-
-/// The realm of an account: its tenant. `[a-z0-9._-]`, at most 64 bytes.
-pub fn realm(tenant_id: &str) -> String {
-    prefixed_realm("lark-", tenant_id)
-}
-
-/// Separate realm for the connector connection so Hub `{realm}:id:{user}` deduplication never
-/// collides with the pure IM channel connection on the same tenant/user.
-pub fn connector_realm(tenant_id: &str) -> String {
-    prefixed_realm("lark-conn-", tenant_id)
-}
-
-/// Selects the channel or connector realm for `mode`.
-pub fn realm_for(tenant_id: &str, mode: crate::config::Mode) -> String {
-    match mode {
-        crate::config::Mode::Channel => realm(tenant_id),
-        crate::config::Mode::Connector => connector_realm(tenant_id),
+    if out.len() == "lark-".len() {
+        out.push_str("default");
     }
+    RealmId::from(out)
 }
 
-fn prefixed_realm(prefix: &str, tenant_id: &str) -> String {
-    let plain = !tenant_id.is_empty()
-        && tenant_id.len() <= 48
-        && tenant_id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
-    if plain { format!("{prefix}{tenant_id}") } else { format!("{prefix}h{}", &sha256_hex(&[tenant_id])[..32]) }
+/// Sanitizes an optional tenant display name to fit `MAX_TENANT_NAME_BYTES` with no control chars.
+pub fn sanitize_tenant_name(raw: Option<&str>) -> Option<String> {
+    let filtered: String = raw?.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = filtered.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = trimmed.to_string();
+    if out.len() > MAX_TENANT_NAME_BYTES {
+        let mut end = MAX_TENANT_NAME_BYTES;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out = out.trim_end().to_string();
+    }
+    (!out.is_empty()).then_some(out)
 }
 
-pub fn id_handle(id: &str) -> Value {
-    json!({"kind": "id", "value": id})
+/// Display name of a Feishu user (`name` falling back to `en_name`).
+pub fn display(u: &User) -> Option<String> {
+    u.name.as_deref().or(u.en_name.as_deref()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-/// Whether the gateway could mean a user, chat or message by this: its ids are decimal numbers.
-pub fn gateway_id(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_digit())
+/// Primary normalized email of a Feishu user (`enterprise_email` falling back to `email`).
+pub fn primary_email(u: &User) -> Option<String> {
+    emails(u).into_iter().next()
 }
 
-fn email(raw: &str) -> Option<String> {
-    let e = raw.trim().to_lowercase();
-    let ok = e.len() <= 256 && e.matches('@').count() == 1 && !e.starts_with('@') && !e.ends_with('@');
-    (ok && !e.chars().any(|c| c.is_control() || c.is_whitespace())).then_some(e)
-}
-
-/// All valid, normalised email addresses of a user (`email` first, then `enterprise_email`).
+/// All normalized email addresses known for `u` (enterprise first, then personal, deduplicated).
 pub fn emails(u: &User) -> Vec<String> {
     let mut out = Vec::new();
-    for e in [&u.email, &u.enterprise_email].into_iter().flatten().filter_map(|e| email(e)) {
-        if !out.contains(&e) {
-            out.push(e);
+    for raw in [u.enterprise_email.as_deref(), u.email.as_deref()].into_iter().flatten() {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && !out.contains(&trimmed) {
+            out.push(trimmed);
         }
     }
     out
 }
 
-/// Primary email address of a user (`email`, falling back to `enterprise_email`).
-pub fn primary_email(u: &User) -> Option<String> {
-    [&u.email, &u.enterprise_email].into_iter().flatten().find_map(|e| email(e))
-}
-
-/// The other handles of a user: mail addresses, and the `union_id` under the system Steve's
-/// Feishu bot adapter uses, so that the same person matches across both.
-pub fn aliases(u: &User) -> Vec<Value> {
-    let mut out: Vec<Value> = emails(u).into_iter().map(|e| json!({"kind": "email", "value": e})).collect();
-    if let Some(union) = u.union_id.as_deref().filter(|v| opaque_ok(v, 256)) {
-        out.push(json!({"kind": "platform", "system": FEISHU_SYSTEM, "value": union}));
+/// Maps a Feishu [`User`] into a strongly typed `channel.v2` [`PrincipalRef`].
+pub fn principal_ref(u: &User, avatar_override: Option<&str>) -> PrincipalRef {
+    let id =
+        if is_valid_opaque_id(u.id.trim()) { PrincipalId::from(u.id.trim()) } else { PrincipalId::from("unknown") };
+    let is_external = u.external == Some(true);
+    let kind = match u.kind.as_deref().map(str::trim) {
+        Some(k) if k.eq_ignore_ascii_case("bot") || k.eq_ignore_ascii_case("app") => PrincipalKind::Bot,
+        Some(k) if k.eq_ignore_ascii_case("system") => PrincipalKind::System,
+        _ if is_external => PrincipalKind::ExternalGuest,
+        _ if id.as_str() == "unknown" => PrincipalKind::Unknown,
+        _ => PrincipalKind::Human,
+    };
+    let avatar_url =
+        avatar_override.or(u.avatar_url.as_deref()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let mut cross_app_keys = Vec::new();
+    if let Some(uid) = u.union_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cross_app_keys.push(IdentityKey::new(IdentityKeyKind::UnionId, uid));
     }
-    out
-}
-
-fn clip(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
-
-pub fn display(u: &User) -> Option<String> {
-    [&u.name, &u.en_name].into_iter().flatten().map(|n| n.trim()).find(|n| !n.is_empty()).map(|n| clip(n, 256))
-}
-
-/// A `Sender`. The signed-in user's own messages carry the aliases `me.get` gave, which the
-/// gateway does not repeat on every message.
-pub fn sender(u: &User, me: Option<&Identity>) -> Value {
-    let own = me.map(|i| &i.user).filter(|own| own.id == u.id);
-    let id = if opaque_ok(&u.id, 256) { u.id.as_str() } else { NO_SENDER };
-    let mut v = json!({
-        "id": id_handle(id),
-        "is_bot": matches!(u.kind.as_deref(), Some("bot" | "app")),
-        "external": u.external == Some(true),
-        "aliases": aliases(own.unwrap_or(u)),
-    });
-    if let Some(name) = display(u).or_else(|| own.and_then(display)) {
-        v["display"] = name.into();
+    if let Some(email) = primary_email(u) {
+        cross_app_keys.push(IdentityKey::new(IdentityKeyKind::Email, email));
     }
-    v
+    PrincipalRef { id, kind, display_name: display(u), avatar_url, is_external, cross_app_keys }
 }
 
-/// The `user` of `me.get`.
-pub fn me_user(me: &Identity) -> Value {
-    let mut v = json!({"id": id_handle(&me.user.id), "aliases": aliases(&me.user)});
-    if let Some(name) = display(&me.user) {
-        v["display"] = name.into();
+/// Maps a Feishu [`Chat`] into `channel.v2` [`SpaceMetadata`], including human/bot member split.
+pub fn space_metadata(chat: &Chat) -> SpaceMetadata {
+    let kind = match chat.kind.trim().to_ascii_lowercase().as_str() {
+        "self" | "self_note" => SpaceKind::SelfNote,
+        "p2p" | "dm" | "direct" => SpaceKind::Direct,
+        "topic" | "forum" => SpaceKind::Forum,
+        "channel" => SpaceKind::Channel,
+        _ => SpaceKind::Group,
+    };
+    let name = chat
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| chat.id.clone());
+    let human_member_count = chat.human_member_count.or(chat.user_count);
+    let bot_member_count = chat.bot_member_count.or(chat.bot_count);
+    let derived_sum = match (human_member_count, bot_member_count) {
+        (Some(h), Some(b)) => Some(u64::from(h) + u64::from(b)),
+        _ => None,
+    };
+    let member_count = match (chat.member_count, derived_sum) {
+        (Some(total), Some(sum)) => Some(total.max(sum)),
+        (Some(total), None) => Some(total),
+        (None, Some(sum)) => Some(sum),
+        (None, None) => None,
+    };
+    let external_boundary = match chat.external {
+        Some(true) => ExternalBoundary::HasExternal,
+        Some(false) => ExternalBoundary::InternalOnly,
+        None => ExternalBoundary::Unknown,
+    };
+    SpaceMetadata {
+        space_id: RemoteSpaceId::from(chat.id.clone()),
+        kind,
+        name,
+        topic: chat.topic.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        avatar_url: chat.avatar_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        member_count,
+        human_member_count,
+        bot_member_count,
+        external_boundary,
+        shared_space_key: chat.oc.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        archived: chat.archived,
+        native_url: chat.native_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
     }
-    v
 }
 
-/// A chat as the bridge knows it: the gateway's id and the id the Hub sees.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatInfo {
-    pub internal: String,
-    /// The platform's shared chat id (`oc_…`) when the gateway knows it, else `internal`.
-    pub ext_id: String,
-    pub kind: String,
-    pub name: Option<String>,
-    pub external: Option<bool>,
+/// Maps a Feishu [`ChatMember`] into a `channel.v2` [`SpaceMember`].
+pub fn space_member(member: &ChatMember) -> SpaceMember {
+    let principal = principal_ref(&member.user, None);
+    let role = match member.role.as_deref().map(|r| r.trim().to_ascii_lowercase()).as_deref() {
+        Some("owner") => MemberRole::Owner,
+        Some("admin") | Some("manager") => MemberRole::Admin,
+        Some("guest") => MemberRole::Guest,
+        Some("bot") => MemberRole::Bot,
+        _ if principal.kind == PrincipalKind::Bot => MemberRole::Bot,
+        _ if principal.is_external => MemberRole::Guest,
+        _ => MemberRole::Member,
+    };
+    SpaceMember { principal, role, joined_at: member.joined_ms.map(TimestampMs::new) }
 }
 
-impl ChatInfo {
-    pub fn new(chat: &Chat, ext_id: String) -> Self {
-        Self {
-            internal: chat.id.clone(),
-            ext_id,
-            kind: chat.kind.clone(),
-            name: chat.name.as_deref().map(|n| clip(n, 256)).filter(|n| !n.is_empty()),
-            external: chat.external,
+/// True when a gateway message is a Feishu system notice (MUST emit `InboundEvent::SystemNotice`,
+/// never `InboundEvent::MessageCreated`).
+pub fn is_system_message(msg: &Message) -> bool {
+    msg.content.kind.eq_ignore_ascii_case("system")
+        || msg.sender.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("system"))
+}
+
+/// Classifies a Feishu system notice into [`SystemNoticeKind`].
+pub fn classify_system_notice(text: &str, explicit_kind: Option<&str>) -> SystemNoticeKind {
+    if let Some(raw) = explicit_kind.map(|s| s.trim().to_ascii_lowercase()) {
+        match raw.as_str() {
+            "member_joined" | "join" | "add_member" => return SystemNoticeKind::MemberJoined,
+            "member_left" | "leave" | "remove_member" => return SystemNoticeKind::MemberLeft,
+            "space_renamed" | "rename" | "chat_rename" => return SystemNoticeKind::SpaceRenamed,
+            "pin_notice" | "pin" => return SystemNoticeKind::PinNotice,
+            "announcement" => return SystemNoticeKind::Announcement,
+            "call_activity" | "call" => return SystemNoticeKind::CallActivity,
+            _ => {}
         }
     }
-
-    pub fn ext_kind(&self) -> Option<&'static str> {
-        match self.kind.as_str() {
-            "p2p" => Some("dm"),
-            "group" => Some("group"),
-            "topic" => Some("channel"),
-            _ => None,
-        }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("renamed") || text.contains("修改群名") || text.contains("将群名") {
+        SystemNoticeKind::SpaceRenamed
+    } else if lower.contains("joined") || lower.contains("added") || text.contains("加入") || text.contains("邀请")
+    {
+        SystemNoticeKind::MemberJoined
+    } else if lower.contains("left") || lower.contains("removed") || text.contains("退出") || text.contains("移出")
+    {
+        SystemNoticeKind::MemberLeft
+    } else if lower.contains("pinned") || text.contains("置顶") {
+        SystemNoticeKind::PinNotice
+    } else if lower.contains("announcement") || text.contains("群公告") {
+        SystemNoticeKind::Announcement
+    } else if lower.contains("call") || text.contains("通话") || text.contains("会议") {
+        SystemNoticeKind::CallActivity
+    } else {
+        SystemNoticeKind::Other
     }
 }
 
-/// The shared chat id of a gateway chat, when it has a usable one.
-pub fn shared_chat_id(chat: &Chat) -> Option<&str> {
-    chat.oc.as_deref().filter(|oc| oc.starts_with("oc_") && opaque_ok(oc, 256))
-}
-
-/// A `Chat`. The gateway gives no member count.
-pub fn chat(info: &ChatInfo) -> Value {
-    json!({
-        "chat_id": info.ext_id,
-        "kind": info.ext_kind(),
-        "name": info.name,
-        "member_count": null,
-        "has_external": info.external,
-    })
-}
-
-struct Body {
-    kind: &'static str,
-    text: String,
-    attachment: Option<Value>,
-}
-
-fn attachment(kind: &str, c: &Content) -> Option<Value> {
-    let key = c.media.as_deref().filter(|k| !k.is_empty() && k.len() <= 512)?;
-    let mut a = json!({"type": kind, "key": key});
-    if let Some(name) = c.name.as_deref().filter(|n| !n.is_empty()) {
-        a["name"] = clip(name, 256).into();
-    }
-    if let Some(size) = c.size {
-        a["size"] = size.into();
-    }
-    if let Some(mime) = c.mime.as_deref().filter(|m| !m.is_empty() && m.len() <= 128) {
-        a["mime"] = mime.into();
-    }
-    Some(a)
-}
-
-fn body(c: &Content) -> Body {
-    let own = |s: &Option<String>| s.clone().unwrap_or_default();
-    match c.kind.as_str() {
-        "text" => Body { kind: "text", text: own(&c.text), attachment: None },
-        "post" => {
-            let markdown = own(&c.markdown);
-            let text = match c.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-                Some(title) => format!("{title}\n{markdown}"),
-                None => markdown,
-            };
-            Body { kind: "rich", text, attachment: None }
-        }
-        "image" => Body { kind: "rich", text: "[image]".into(), attachment: attachment("image", c) },
-        "file" => {
-            let text = match c.name.as_deref().filter(|n| !n.is_empty()) {
-                Some(name) => format!("[file] {name}"),
-                None => "[file]".into(),
-            };
-            Body { kind: "rich", text, attachment: attachment("file", c) }
-        }
-        // the header title is not part of the card's body; without a body, Lark's digest
-        "card" => {
-            let title = own(&c.title);
-            let body = own(&c.markdown);
-            let text = match (title.is_empty(), body.is_empty()) {
-                (_, true) if !title.is_empty() => title,
-                (_, true) => own(&c.summary),
-                (true, false) => body,
-                (false, false) => format!("{title}\n{body}"),
-            };
-            Body { kind: "rich", text, attachment: None }
-        }
-        _ => Body { kind: "unknown", text: own(&c.summary), attachment: None },
+/// Builds a [`SystemNoticeEvent`] from a Feishu system message.
+pub fn system_notice_from_message(msg: &Message, self_id: &str, explicit_kind: Option<&str>) -> SystemNoticeEvent {
+    let raw = msg
+        .content
+        .text
+        .as_deref()
+        .or(msg.content.summary.as_deref())
+        .or(msg.content.markdown.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_forbidden_placeholder(s))
+        .unwrap_or("Space system activity");
+    let inlines = parse_inlines_with_mentions(raw, &msg.mentions, self_id);
+    let content = MessageContent::from_blocks(
+        vec![ContentBlock::Paragraph { inlines }],
+        ContentProvenance {
+            fidelity: ContentFidelity::Full,
+            native_url: msg.native_url.clone().or_else(|| msg.content.native_url.clone()),
+            platform_type: Some("feishu_system".to_string()),
+        },
+    );
+    let notice_kind = classify_system_notice(&content.plain_fallback, explicit_kind);
+    let actor = if !msg.sender.id.trim().is_empty() && !msg.sender.kind.as_deref().is_some_and(|k| k == "system") {
+        Some(principal_ref(&msg.sender, None))
+    } else {
+        None
+    };
+    SystemNoticeEvent {
+        space_id: RemoteSpaceId::from(msg.chat.clone()),
+        thread_id: msg.thread.as_deref().filter(|s| !s.is_empty()).map(ThreadId::from),
+        notice_kind,
+        content,
+        actor,
     }
 }
 
-/// Cuts a text at a character boundary so that it fits `max` bytes. `true` when it was cut.
-fn fit(text: &mut String, max: usize) -> bool {
-    if text.len() <= max {
-        return false;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
-    true
-}
+/// Maps a Feishu gateway [`Message`] into `channel.v2` [`MessageCreatedEvent`].
+pub fn message_created(
+    msg: &Message,
+    self_id: &str,
+    actor_origin: ActorOrigin,
+    is_backfill: bool,
+) -> MessageCreatedEvent {
+    let space_id = RemoteSpaceId::from(msg.chat.clone());
+    let locator = MessageLocator {
+        space_id: space_id.clone(),
+        source_id: Some(MessageSourceId::from(msg.id.clone())),
+        platform_id: msg.platform_id.as_deref().filter(|s| is_valid_opaque_id(s)).map(PlatformMessageId::from),
+    };
+    let thread_id = msg.thread.as_deref().filter(|s| is_valid_opaque_id(s)).map(ThreadId::from);
+    let root_locator = msg
+        .root
+        .as_deref()
+        .or(msg.thread.as_deref())
+        .filter(|s| is_valid_opaque_id(s))
+        .map(|root_id| MessageLocator::from_source(space_id.clone(), root_id));
+    let reply_to = msg
+        .parent
+        .as_deref()
+        .filter(|s| is_valid_opaque_id(s))
+        .map(|parent_id| MessageLocator::from_source(space_id.clone(), parent_id));
 
-/// What a message is mapped with: the signed-in user and the message's chat.
-pub struct Ctx<'a> {
-    pub me: Option<&'a Identity>,
-    pub chat: &'a ChatInfo,
-}
-
-pub fn is_mine(m: &Message, me: Option<&Identity>, mine_hint: bool) -> bool {
-    mine_hint || me.is_some_and(|i| !m.sender.id.is_empty() && i.user.id == m.sender.id)
-}
-
-/// The metadata of a message: what a feed item carries (§5.2).
-pub fn meta(m: &Message, cx: &Ctx, mine_hint: bool) -> Value {
-    json!({
-        "chat_id": cx.chat.ext_id,
-        "source_id": m.id,
-        "id": null,
-        "created_ms": m.created_ms,
-        "sender": sender(&m.sender, cx.me),
-        "is_mine": is_mine(m, cx.me, mine_hint),
-        "chat_kind": cx.chat.ext_kind(),
-        "thread_id": m.thread.as_deref().filter(|t| opaque_ok(t, 256)),
-    })
-}
-
-/// A full `Message`. `source_id` is the gateway's message id everywhere: feed, reads and
-/// `SendResult`. The platform's own message id is not known to the gateway, so `id` is null.
-pub fn message(m: &Message, cx: &Ctx, mine_hint: bool) -> Value {
-    let mut v = meta(m, cx, mine_hint);
-    let mut b =
-        if m.recalled { Body { kind: "text", text: String::new(), attachment: None } } else { body(&m.content) };
-    let truncated = fit(&mut b.text, MAX_TEXT_BYTES);
-    let me_id = cx.me.map(|i| i.user.id.as_str());
-    let mentions: Vec<Value> = m
-        .mentions
+    let (content, mentions_self) = message_content(msg, self_id);
+    let reactions = msg
+        .reactions
         .iter()
-        .take(256)
-        .map(|x| {
-            let user = gateway_id(&x.user).then(|| id_handle(&x.user));
-            let name = x
-                .name
-                .as_deref()
-                .map(|n| clip(n, 256))
-                .unwrap_or_else(|| if x.user == "all" { "all".to_string() } else { String::new() });
-            json!({"user": user, "name": name, "is_me": me_id == Some(x.user.as_str())})
+        .map(|r| MessageReactionSummary {
+            emoji: emoji::lark_key_to_emoji_ref(&r.emoji),
+            count: r.count.max(1),
+            reactors: r.reactors.iter().filter(|id| is_valid_opaque_id(id)).cloned().map(PrincipalId::from).collect(),
+            includes_self: r.mine || r.reactors.iter().any(|id| id == self_id),
         })
         .collect();
-    let o = v.as_object_mut().expect("meta is an object");
-    o.insert("edited_ms".into(), json!(m.edited_ms));
-    o.insert("chat_name".into(), json!(cx.chat.name));
-    let reply_to = m.parent.as_deref().filter(|p| opaque_ok(p, 256)).map(|p| json!({"source_id": p, "id": null}));
-    o.insert("reply_to".into(), json!(reply_to));
-    o.insert("root_id".into(), Value::Null);
-    o.insert("kind".into(), b.kind.into());
-    o.insert("text".into(), b.text.into());
-    o.insert("mentions".into(), mentions.into());
-    o.insert("attachments".into(), b.attachment.into_iter().collect::<Vec<_>>().into());
-    o.insert("recalled".into(), m.recalled.into());
-    o.insert("raw".into(), if truncated { json!({"text_truncated": true}) } else { json!({}) });
-    v
+    let deleted = if msg.recalled || msg.deleted_ms.is_some() {
+        Some(MessageDeletedInfo {
+            deleted_at: TimestampMs::new(msg.deleted_ms.unwrap_or(msg.created_ms)),
+            reason: parse_delete_reason(msg.delete_reason.as_deref()),
+        })
+    } else {
+        None
+    };
+
+    MessageCreatedEvent {
+        locator,
+        thread_id,
+        root_locator,
+        reply_to,
+        sender: principal_ref(&msg.sender, None),
+        actor_origin,
+        content,
+        created_at: TimestampMs::new(msg.created_ms),
+        edited_at: msg.edited_ms.map(TimestampMs::new),
+        mentions_self,
+        is_backfill,
+        reactions,
+        deleted,
+    }
 }
 
-/// A person's organisation: the first department path of their profile card, top first. The
-/// gateway knows no job title.
-pub fn org(p: &Profile) -> Option<String> {
-    let d = p.departments.as_ref().filter(|d| d.state == "ok")?;
-    let names: Vec<&str> = d
-        .paths
-        .first()?
-        .nodes
+pub fn parse_delete_reason(raw: Option<&str>) -> DeleteReason {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("recalled_by_sender") | Some("recall") | Some("sender") => DeleteReason::RecalledBySender,
+        Some("removed_by_moderator") | Some("moderator") | Some("admin") => DeleteReason::RemovedByModerator,
+        Some("expired") => DeleteReason::Expired,
+        _ => DeleteReason::RecalledBySender,
+    }
+}
+
+/// Converts Feishu [`Message`] content into the `channel.v2` three-layer [`MessageContent`] AST
+/// and returns `(content, mentions_self)`.
+pub fn message_content(msg: &Message, self_id: &str) -> (MessageContent, bool) {
+    let c = &msg.content;
+    let native_url = msg.native_url.clone().or_else(|| c.native_url.clone());
+    let platform_type = c.lark_type.clone().or_else(|| (!c.kind.is_empty()).then(|| c.kind.clone()));
+
+    let mut content = match c.kind.trim().to_ascii_lowercase().as_str() {
+        "text" => {
+            let text = c.text.as_deref().unwrap_or("");
+            let blocks = parse_markdown_blocks(text, &msg.mentions, self_id);
+            let blocks = ensure_non_empty_blocks(blocks, text, &msg.mentions, self_id);
+            MessageContent::from_blocks(
+                blocks,
+                ContentProvenance { fidelity: ContentFidelity::Full, native_url, platform_type },
+            )
+        }
+        "post" | "rich_text" => {
+            let mut blocks = Vec::new();
+            if let Some(title) = c.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                blocks.push(ContentBlock::Heading {
+                    level: 3,
+                    inlines: parse_inlines_with_mentions(title, &msg.mentions, self_id),
+                });
+            }
+            if let Some(body) = c.markdown.as_deref().or(c.text.as_deref()).filter(|s| !s.trim().is_empty()) {
+                blocks.extend(parse_markdown_blocks(body, &msg.mentions, self_id));
+            }
+            append_embedded_attachments(&mut blocks, c);
+            if blocks.is_empty() {
+                blocks.push(ContentBlock::Paragraph { inlines: vec![InlineNode::text("(empty rich post)")] });
+            }
+            MessageContent::from_blocks(
+                blocks,
+                ContentProvenance { fidelity: ContentFidelity::Full, native_url, platform_type },
+            )
+        }
+        "image" | "file" | "audio" | "video" | "sticker" => {
+            let kind = media_kind_from_str(&c.kind);
+            let mut blocks = Vec::new();
+            if let Some(att) = content_primary_attachment(c, kind) {
+                blocks.push(ContentBlock::Attachment { attachment: att });
+            }
+            if let Some(caption) = c.caption.as_deref().or(c.text.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
+                blocks.push(ContentBlock::Paragraph {
+                    inlines: parse_inlines_with_mentions(caption, &msg.mentions, self_id),
+                });
+            }
+            if blocks.is_empty() {
+                return (
+                    unsupported_content(
+                        platform_type.as_deref().unwrap_or("media"),
+                        UnsupportedCategory::Media,
+                        c.name.clone().or_else(|| c.title.clone()),
+                        c.summary.clone().or_else(|| Some(format!("Feishu {} attachment", kind.code()))),
+                        native_url,
+                    ),
+                    false,
+                );
+            }
+            MessageContent::from_blocks(
+                blocks,
+                ContentProvenance { fidelity: ContentFidelity::Full, native_url, platform_type },
+            )
+        }
+        "card" | "interactive" => map_card_content(c, &msg.mentions, self_id, native_url, platform_type),
+        "merge_forward" | "forward" => {
+            let items: Vec<ForwardedItem> = c
+                .items
+                .iter()
+                .map(|sub| {
+                    let (sub_content, _) = message_content(sub, self_id);
+                    ForwardedItem {
+                        sender: principal_ref(&sub.sender, None),
+                        created_at: TimestampMs::new(sub.created_ms),
+                        content: sub_content,
+                    }
+                })
+                .collect();
+            let item_count = c.item_count.unwrap_or(items.len() as u32);
+            let bundle = ForwardedBundle {
+                title: c.title.clone().or_else(|| c.summary.clone()),
+                item_count,
+                items,
+                expand_ref: c.expand_ref.as_deref().filter(|s| is_valid_opaque_id(s)).map(ForwardExpandRef::from),
+                native_url: native_url.clone(),
+            };
+            MessageContent::from_blocks(
+                vec![ContentBlock::ForwardedBundle { bundle }],
+                ContentProvenance { fidelity: ContentFidelity::Full, native_url, platform_type },
+            )
+        }
+        "share_chat" | "share_user" | "location" | "calendar" | "doc" | "shared_object" => {
+            let obj_kind = match c.object_kind.as_deref().unwrap_or(c.kind.as_str()) {
+                "share_chat" | "space" => SharedObjectKind::Space,
+                "share_user" | "contact" => SharedObjectKind::Contact,
+                "location" => SharedObjectKind::Location,
+                "calendar" | "calendar_event" => SharedObjectKind::CalendarEvent,
+                "doc" | "document" => SharedObjectKind::Document,
+                "meeting" => SharedObjectKind::Meeting,
+                "poll" => SharedObjectKind::Poll,
+                "link_preview" => SharedObjectKind::LinkPreview,
+                _ => SharedObjectKind::Other,
+            };
+            let title = c
+                .title
+                .as_deref()
+                .or(c.name.as_deref())
+                .or(c.summary.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_forbidden_placeholder(s))
+                .unwrap_or("Shared Feishu item")
+                .to_string();
+            let obj = SharedObject {
+                kind: obj_kind,
+                title,
+                summary: c.summary.clone().filter(|s| !is_forbidden_placeholder(s)),
+                url: c.url.clone().or_else(|| native_url.clone()),
+                object_id: c.object_id.clone(),
+            };
+            MessageContent::from_blocks(
+                vec![ContentBlock::SharedObject { object: obj }],
+                ContentProvenance { fidelity: ContentFidelity::Full, native_url, platform_type },
+            )
+        }
+        other => {
+            let ptype = c
+                .lark_type
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!other.is_empty() && other != "other").then_some(other))
+                .unwrap_or("feishu_other");
+            let category = match ptype {
+                "hongbao" | "red_packet" | "transfer" => UnsupportedCategory::Financial,
+                "interactive" | "card" => UnsupportedCategory::Card,
+                "system" => UnsupportedCategory::System,
+                "media" | "sticker" | "video" | "audio" => UnsupportedCategory::Media,
+                _ => UnsupportedCategory::AppObject,
+            };
+            let title = c.title.as_deref().map(str::trim).filter(|s| !s.is_empty() && !is_forbidden_placeholder(s));
+            let summary = c
+                .summary
+                .as_deref()
+                .or(c.text.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_forbidden_placeholder(s));
+            unsupported_content(ptype, category, title.map(str::to_string), summary.map(str::to_string), native_url)
+        }
+    };
+
+    // Ensure mentions from gateway metadata that were not already embedded in text still mark mentions_self.
+    let explicit_self_mention = msg.mentions.iter().any(|m| m.user == self_id);
+    let mentions_self = content.mentions_self() || explicit_self_mention;
+
+    // If recalled and content is somehow empty, synthesize a clean tombstone content.
+    if content.validate().is_err() {
+        content = MessageContent::plain(if msg.recalled { "Message recalled" } else { "Feishu message" });
+    }
+    (content, mentions_self)
+}
+
+fn map_card_content(
+    c: &Content,
+    mentions: &[Mention],
+    self_id: &str,
+    native_url: Option<String>,
+    platform_type: Option<String>,
+) -> MessageContent {
+    let header = c.header.as_ref().and_then(map_card_header).or_else(|| {
+        c.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|t| CardHeader {
+            title: t.to_string(),
+            subtitle: None,
+            tone: CardTone::Neutral,
+        })
+    });
+    let mut body = Vec::new();
+    if let Some(md) = c.markdown.as_deref().or(c.text.as_deref()).filter(|s| !s.trim().is_empty()) {
+        body.extend(parse_markdown_blocks(md, mentions, self_id));
+    }
+    append_embedded_attachments(&mut body, c);
+    let fields: Vec<CardField> = c
+        .fields
         .iter()
-        .filter_map(|n| n.name.as_deref())
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
+        .filter(|f| !f.label.trim().is_empty() || !f.value.trim().is_empty())
+        .map(|f| CardField { label: f.label.trim().to_string(), value: f.value.trim().to_string(), short: f.short })
         .collect();
-    (!names.is_empty()).then(|| clip(&names.join(" / "), 256))
+    let actions: Vec<CardAction> = c.actions.iter().filter_map(map_card_action).collect();
+    let footer = c
+        .footer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|f| parse_inlines_with_mentions(f, mentions, self_id));
+
+    if header.is_none() && body.is_empty() && fields.is_empty() && actions.is_empty() && footer.is_none() {
+        return unsupported_content(
+            platform_type.as_deref().unwrap_or("feishu_card"),
+            UnsupportedCategory::Card,
+            c.title.clone().filter(|s| !is_forbidden_placeholder(s)),
+            c.summary.clone().filter(|s| !is_forbidden_placeholder(s)),
+            native_url,
+        );
+    }
+
+    let card = SemanticCard { header, body, fields, actions, footer };
+    MessageContent::from_blocks(
+        vec![ContentBlock::Card { card }],
+        ContentProvenance {
+            fidelity: ContentFidelity::Full,
+            native_url,
+            platform_type: platform_type.or_else(|| Some("interactive".to_string())),
+        },
+    )
 }
 
-/// One entry of `people.get`, with the organisation when the profile card gave one. The gateway
-/// has no job title, and it does not say whether a person is in the directory; someone of the
-/// signed-in user's own tenant is.
-pub fn person(p: &Person, me: Option<&Identity>, org: Option<String>) -> Value {
-    let same_tenant = me.is_some_and(|i| p.user.tenant_id.as_deref() == Some(i.tenant_id.as_str()));
-    let mail = primary_email(&p.user);
-    json!({
-        "user": id_handle(&p.user.id),
-        "display": display(&p.user),
-        "email": mail,
-        "avatar_url": p.avatar_url.as_deref().filter(|u| u.starts_with("https://") && u.len() <= 2048),
-        "title": null,
-        "org": org,
-        "aliases": aliases(&p.user),
-        "directory": same_tenant || p.user.external == Some(false),
+fn map_card_header(h: &GwCardHeader) -> Option<CardHeader> {
+    let title = h.title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let tone = match h.tone.as_deref().or(h.template.as_deref()).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("danger" | "red" | "carmine") => CardTone::Danger,
+        Some("warn" | "warning" | "orange" | "yellow") => CardTone::Warn,
+        Some("success" | "green" | "turquoise") => CardTone::Success,
+        Some("info" | "blue" | "indigo" | "wathet") => CardTone::Info,
+        _ => CardTone::Neutral,
+    };
+    Some(CardHeader {
+        title: title.to_string(),
+        subtitle: h.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        tone,
     })
+}
+
+fn map_card_action(a: &GwCardAction) -> Option<CardAction> {
+    let label = a.label.trim();
+    if label.is_empty() {
+        return None;
+    }
+    if a.kind.eq_ignore_ascii_case("link") || a.url.is_some() {
+        let url = a.url.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        return Some(CardAction::Link { label: label.to_string(), url: url.to_string() });
+    }
+    let id = a.id.as_deref().map(str::trim).filter(|s| is_valid_opaque_id(s))?;
+    let style = match a.style.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("primary") => CardActionStyle::Primary,
+        Some("danger") => CardActionStyle::Danger,
+        _ => CardActionStyle::Default,
+    };
+    Some(CardAction::Button { action_id: ActionId::from(id), label: label.to_string(), style, disabled: a.disabled })
+}
+
+fn append_embedded_attachments(blocks: &mut Vec<ContentBlock>, c: &Content) {
+    let mut seen = Vec::new();
+    for att in c.attachments.iter().chain(c.images.iter()) {
+        if let Some(mapped) = map_gw_attachment(att)
+            && !seen.contains(&mapped.asset_id)
+        {
+            seen.push(mapped.asset_id.clone());
+            blocks.push(ContentBlock::Attachment { attachment: mapped });
+        }
+    }
+    if let Some(media) = c.media.as_deref().filter(|s| is_valid_opaque_id(s)) {
+        let asset_id = AssetId::from(media);
+        if !seen.contains(&asset_id) {
+            let kind =
+                if c.kind.eq_ignore_ascii_case("post") { MediaKind::Image } else { media_kind_from_str(&c.kind) };
+            blocks.push(ContentBlock::Attachment {
+                attachment: AttachmentRef {
+                    asset_id,
+                    kind,
+                    downloadable: true,
+                    name: c.name.clone(),
+                    mime: c.mime.clone(),
+                    size_bytes: c.size,
+                    width: c.width,
+                    height: c.height,
+                    duration_ms: c.duration_ms,
+                    is_voice_note: c.is_voice_note,
+                    transcript: c.transcript.clone(),
+                    caption: c.caption.clone(),
+                },
+            });
+        }
+    }
+}
+
+fn map_gw_attachment(a: &GwAttachment) -> Option<AttachmentRef> {
+    if !is_valid_opaque_id(a.media.trim()) {
+        return None;
+    }
+    Some(AttachmentRef {
+        asset_id: AssetId::from(a.media.trim()),
+        kind: media_kind_from_str(&a.kind),
+        downloadable: true,
+        name: a.name.clone(),
+        mime: a.mime.clone(),
+        size_bytes: a.size,
+        width: a.width,
+        height: a.height,
+        duration_ms: a.duration_ms,
+        is_voice_note: a.is_voice_note,
+        transcript: a.transcript.clone(),
+        caption: a.caption.clone(),
+    })
+}
+
+fn content_primary_attachment(c: &Content, kind: MediaKind) -> Option<AttachmentRef> {
+    let media = c.media.as_deref().map(str::trim).filter(|s| is_valid_opaque_id(s))?;
+    Some(AttachmentRef {
+        asset_id: AssetId::from(media),
+        kind,
+        downloadable: true,
+        name: c.name.clone(),
+        mime: c.mime.clone(),
+        size_bytes: c.size,
+        width: c.width,
+        height: c.height,
+        duration_ms: c.duration_ms,
+        is_voice_note: c.is_voice_note || kind == MediaKind::Audio,
+        transcript: c.transcript.clone(),
+        caption: c.caption.clone(),
+    })
+}
+
+fn media_kind_from_str(s: &str) -> MediaKind {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "image" | "img" => MediaKind::Image,
+        "audio" | "voice" => MediaKind::Audio,
+        "video" | "media" => MediaKind::Video,
+        "sticker" => MediaKind::Sticker,
+        _ => MediaKind::File,
+    }
+}
+
+fn is_forbidden_placeholder(s: &str) -> bool {
+    let t = s.trim();
+    t.eq_ignore_ascii_case("[system message]")
+        || t.eq_ignore_ascii_case("[unknown]")
+        || t.eq_ignore_ascii_case("[unsupported message]")
+        || t.eq_ignore_ascii_case("[unsupported]")
+}
+
+fn unsupported_content(
+    platform_type: &str,
+    category: UnsupportedCategory,
+    title: Option<String>,
+    summary: Option<String>,
+    native_url: Option<String>,
+) -> MessageContent {
+    let clean_type = platform_type.trim();
+    let ptype = if clean_type.is_empty() { "feishu_item" } else { clean_type };
+    let final_summary = if title.is_none() && summary.is_none() && native_url.is_none() {
+        Some(format!("Feishu {ptype} message"))
+    } else {
+        summary
+    };
+    MessageContent::unsupported(UnsupportedBlock {
+        platform_type: ptype.to_string(),
+        category,
+        title,
+        summary: final_summary,
+        native_url,
+    })
+}
+
+fn ensure_non_empty_blocks(
+    blocks: Vec<ContentBlock>,
+    raw_text: &str,
+    mentions: &[Mention],
+    self_id: &str,
+) -> Vec<ContentBlock> {
+    if !blocks.is_empty() {
+        return blocks;
+    }
+    let inlines = parse_inlines_with_mentions(raw_text, mentions, self_id);
+    if inlines.is_empty() { Vec::new() } else { vec![ContentBlock::Paragraph { inlines }] }
+}
+
+/// Parses Markdown-formatted Feishu text/post into `channel.v2` Layer-1 [`ContentBlock`]s.
+fn parse_markdown_blocks(input: &str, mentions: &[Mention], self_id: &str) -> Vec<ContentBlock> {
+    let mut blocks = Vec::new();
+    let lines: Vec<&str> = input.lines().collect();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        // Fenced code block.
+        if let Some(fence_rest) = trimmed.strip_prefix("```") {
+            let lang = fence_rest.trim();
+            let language = (!lang.is_empty()).then(|| lang.to_string());
+            i += 1;
+            let mut code_lines = Vec::new();
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                code_lines.push(lines[i]);
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            blocks.push(ContentBlock::CodeBlock { language, code: code_lines.join("\n") });
+            continue;
+        }
+        // Divider.
+        if trimmed == "---" || trimmed == "***" {
+            blocks.push(ContentBlock::Divider);
+            i += 1;
+            continue;
+        }
+        // Heading (`# `..`###### `).
+        if let Some((level, heading_text)) = parse_heading_line(trimmed) {
+            blocks.push(ContentBlock::Heading {
+                level,
+                inlines: parse_inlines_with_mentions(heading_text, mentions, self_id),
+            });
+            i += 1;
+            continue;
+        }
+        // Block quote.
+        if trimmed.starts_with("> ") || trimmed == ">" {
+            let mut quote_lines = Vec::new();
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if let Some(rest) = t.strip_prefix("> ") {
+                    quote_lines.push(rest);
+                } else if t == ">" {
+                    quote_lines.push("");
+                } else {
+                    break;
+                }
+                i += 1;
+            }
+            let inner = parse_markdown_blocks(&quote_lines.join("\n"), mentions, self_id);
+            if !inner.is_empty() {
+                blocks.push(ContentBlock::BlockQuote { blocks: inner });
+            }
+            continue;
+        }
+        // Unordered list.
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+            let mut items = Vec::new();
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+                    items.push(vec![ContentBlock::Paragraph {
+                        inlines: parse_inlines_with_mentions(rest, mentions, self_id),
+                    }]);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            blocks.push(ContentBlock::List { ordered: false, start: 1, items });
+            continue;
+        }
+        // Ordered list.
+        if let Some((start, first_item)) = parse_ordered_list_line(trimmed) {
+            let mut items = vec![vec![ContentBlock::Paragraph {
+                inlines: parse_inlines_with_mentions(first_item, mentions, self_id),
+            }]];
+            i += 1;
+            while i < lines.len() {
+                if let Some((_, rest)) = parse_ordered_list_line(lines[i].trim()) {
+                    items.push(vec![ContentBlock::Paragraph {
+                        inlines: parse_inlines_with_mentions(rest, mentions, self_id),
+                    }]);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            blocks.push(ContentBlock::List { ordered: true, start, items });
+            continue;
+        }
+        // Regular paragraph (consume contiguous plain lines until blank or block starter).
+        let mut para_lines = vec![line];
+        i += 1;
+        while i < lines.len() {
+            let t = lines[i].trim();
+            if t.is_empty()
+                || t.starts_with("```")
+                || t == "---"
+                || t == "***"
+                || parse_heading_line(t).is_some()
+                || t.starts_with("> ")
+                || t.starts_with("- ")
+                || t.starts_with("* ")
+                || parse_ordered_list_line(t).is_some()
+            {
+                break;
+            }
+            para_lines.push(lines[i]);
+            i += 1;
+        }
+        let mut inlines = Vec::new();
+        for (idx, pl) in para_lines.iter().enumerate() {
+            if idx > 0 {
+                inlines.push(InlineNode::LineBreak);
+            }
+            inlines.extend(parse_inlines_with_mentions(pl, mentions, self_id));
+        }
+        if !inlines.is_empty() {
+            blocks.push(ContentBlock::Paragraph { inlines });
+        }
+    }
+    blocks
+}
+
+fn parse_heading_line(trimmed: &str) -> Option<(u8, &str)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = trimmed[hashes..].strip_prefix(' ')?;
+    Some((hashes as u8, rest.trim()))
+}
+
+fn parse_ordered_list_line(trimmed: &str) -> Option<(u32, &str)> {
+    let dot = trimmed.find(". ")?;
+    let num: u32 = trimmed[..dot].parse().ok()?;
+    Some((num, trimmed[dot + 2..].trim()))
+}
+
+/// Resolves Feishu `<at user_id="...">Label</at>` tags, `@_user_N` placeholders, `@Name` mentions,
+/// and inline Markdown formatting (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, `[text](url)`).
+fn parse_inlines_with_mentions(text: &str, mentions: &[Mention], self_id: &str) -> Vec<InlineNode> {
+    let mut by_key: HashMap<String, &Mention> = HashMap::new();
+    let mut by_user: HashMap<&str, &Mention> = HashMap::new();
+    let mut by_name: HashMap<String, &Mention> = HashMap::new();
+    for (idx, m) in mentions.iter().enumerate() {
+        by_user.insert(m.user.as_str(), m);
+        if let Some(k) = m.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            by_key.insert(k.to_string(), m);
+        } else {
+            by_key.insert(format!("@_user_{}", idx + 1), m);
+        }
+        if let Some(name) = m.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            by_name.insert(format!("@{name}"), m);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    let flush_buf = |buf: &mut String, out: &mut Vec<InlineNode>| {
+        if !buf.is_empty() {
+            out.push(InlineNode::text(std::mem::take(buf)));
+        }
+    };
+
+    while i < bytes.len() {
+        // 1. Feishu raw `<at user_id="...">label</at>` tag.
+        if text[i..].starts_with("<at ")
+            && let Some(gt) = text[i..].find('>')
+        {
+            let tag_head = &text[i..i + gt + 1];
+            let after_head = i + gt + 1;
+            let (end_pos, inner_label) = if let Some(close) = text[after_head..].find("</at>") {
+                (after_head + close + "</at>".len(), Some(text[after_head..after_head + close].trim()))
+            } else {
+                (after_head, None)
+            };
+            let uid =
+                extract_xml_attr(tag_head, "user_id").or_else(|| extract_xml_attr(tag_head, "id")).unwrap_or("unknown");
+            flush_buf(&mut buf, &mut out);
+            out.push(mention_node_from_id(uid, inner_label, by_user.get(uid).copied(), self_id));
+            i = end_pos;
+            continue;
+        }
+
+        // 2. Feishu `@_user_N` placeholder.
+        if text[i..].starts_with("@_user_") {
+            let rest = &text[i + 7..];
+            let token_len = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len());
+            let full_key = &text[i..i + 7 + token_len];
+            flush_buf(&mut buf, &mut out);
+            if let Some(m) = by_key.get(full_key).copied() {
+                out.push(mention_node_from_mention(m, self_id));
+            } else {
+                // Never leak raw `@_user_N` tokens even if gateway omitted the mention entry.
+                out.push(InlineNode::text("@user"));
+            }
+            i += full_key.len();
+            continue;
+        }
+
+        // 3. Explicit `@Name` or `@all` / `@here` matching a gateway Mention entry.
+        if bytes[i] == b'@' {
+            if let Some(matched) = match_named_mention(&text[i..], &by_name) {
+                let (token_len, m) = matched;
+                flush_buf(&mut buf, &mut out);
+                out.push(mention_node_from_mention(m, self_id));
+                i += token_len;
+                continue;
+            }
+            if text[i..].starts_with("@all") && is_token_boundary(&text[i + 4..]) {
+                flush_buf(&mut buf, &mut out);
+                out.push(InlineNode::Mention { target: MentionTarget::All });
+                i += 4;
+                continue;
+            }
+            if text[i..].starts_with("@here") && is_token_boundary(&text[i + 5..]) {
+                flush_buf(&mut buf, &mut out);
+                out.push(InlineNode::Mention { target: MentionTarget::Here });
+                i += 5;
+                continue;
+            }
+        }
+
+        // 4. Inline Markdown links `[label](url)`.
+        if bytes[i] == b'['
+            && let Some((consumed, url, label_raw)) = parse_inline_link(&text[i..])
+        {
+            flush_buf(&mut buf, &mut out);
+            out.push(InlineNode::link(url, parse_inlines_with_mentions(label_raw, mentions, self_id)));
+            i += consumed;
+            continue;
+        }
+
+        // 5. Inline Markdown styles: `***bold+italic***`, `**bold**`, `~~strike~~`, `` `code` ``, `*italic*`.
+        if let Some((consumed, flags, inner)) = parse_inline_style(&text[i..]) {
+            flush_buf(&mut buf, &mut out);
+            let children = if flags.code {
+                vec![InlineNode::text(inner)]
+            } else {
+                parse_inlines_with_mentions(inner, mentions, self_id)
+            };
+            out.push(InlineNode::styled(flags, children));
+            i += consumed;
+            continue;
+        }
+
+        let ch = text[i..].chars().next().expect("valid utf-8 boundary");
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+
+    flush_buf(&mut buf, &mut out);
+    out
+}
+
+fn is_token_boundary(rest: &str) -> bool {
+    rest.chars().next().is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+}
+
+fn match_named_mention<'a>(slice: &str, by_name: &HashMap<String, &'a Mention>) -> Option<(usize, &'a Mention)> {
+    let mut best: Option<(usize, &'a Mention)> = None;
+    for (pat, m) in by_name {
+        if slice.starts_with(pat.as_str())
+            && is_token_boundary(&slice[pat.len()..])
+            && best.is_none_or(|(len, _)| pat.len() > len)
+        {
+            best = Some((pat.len(), *m));
+        }
+    }
+    best
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let needle = format!("{attr}={quote}");
+        if let Some(pos) = tag.find(&needle) {
+            let start = pos + needle.len();
+            if let Some(end) = tag[start..].find(quote) {
+                let val = tag[start..start + end].trim();
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mention_node_from_mention(m: &Mention, self_id: &str) -> InlineNode {
+    mention_node_from_id(&m.user, m.name.as_deref(), Some(m), self_id)
+}
+
+fn mention_node_from_id(uid: &str, label: Option<&str>, m: Option<&Mention>, self_id: &str) -> InlineNode {
+    let trimmed = uid.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
+        return InlineNode::Mention { target: MentionTarget::All };
+    }
+    if trimmed.eq_ignore_ascii_case("here") {
+        return InlineNode::Mention { target: MentionTarget::Here };
+    }
+    let resolved_name = label
+        .or_else(|| m.and_then(|entry| entry.name.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let id = if is_valid_opaque_id(trimmed) { trimmed } else { "unknown" };
+    let principal = PrincipalRef::human(id, resolved_name);
+    InlineNode::mention_user(principal, id == self_id)
+}
+
+fn parse_inline_link(slice: &str) -> Option<(usize, &str, &str)> {
+    let close_bracket = slice[1..].find(']')? + 1;
+    if slice.as_bytes().get(close_bracket + 1) != Some(&b'(') {
+        return None;
+    }
+    let url_start = close_bracket + 2;
+    let close_paren = slice[url_start..].find(')')? + url_start;
+    let label = &slice[1..close_bracket];
+    let url = slice[url_start..close_paren].trim();
+    if label.is_empty() || url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
+        return None;
+    }
+    Some((close_paren + 1, url, label))
+}
+
+fn parse_inline_style(slice: &str) -> Option<(usize, TextStyleFlags, &str)> {
+    for (delim, flags) in [
+        ("***", TextStyleFlags::NONE.bold().italic()),
+        ("**", TextStyleFlags::NONE.bold()),
+        ("~~", TextStyleFlags::NONE.strike()),
+        ("`", TextStyleFlags::NONE.code()),
+        ("*", TextStyleFlags::NONE.italic()),
+    ] {
+        if let Some(rest) = slice.strip_prefix(delim)
+            && !rest.starts_with(' ')
+            && let Some(end) = rest.find(delim)
+            && end > 0
+        {
+            let inner = &rest[..end];
+            if !inner.ends_with(' ') && !inner.contains('\n') {
+                return Some((delim.len() * 2 + end, flags, inner));
+            }
+        }
+    }
+    None
+}
+
+/// Validates and renders a `channel.v2` [`MessageContent`] into gateway outbound text/markdown
+/// plus any attached asset IDs and explicit [`DegradationCode`]s.
+pub fn render_outbound_content(
+    content: &MessageContent,
+    limits: &ChannelLimits,
+) -> Result<RenderedOutbound, ChannelError> {
+    if let Err(v) = content.validate() {
+        return Err(ChannelError::invalid_field("content", violation_code(&v)));
+    }
+    let mut degradations = Vec::new();
+    let mut attachments = Vec::new();
+    let mut has_rich = false;
+    let mut md_parts = Vec::new();
+
+    for block in &content.blocks {
+        render_block_markdown(block, &mut md_parts, &mut attachments, &mut degradations, &mut has_rich);
+    }
+
+    let rendered = if md_parts.is_empty() { content.plain_fallback.clone() } else { md_parts.join("\n\n") };
+    let clamped = limits.clamped_to_ceiling();
+    if rendered.len() > clamped.max_text_bytes {
+        return Err(ChannelError::limit_exceeded(
+            ChannelErrorCode::ContentTooLarge,
+            "max_text_bytes",
+            clamped.max_text_bytes as u64,
+            Some(rendered.len() as u64),
+        ));
+    }
+    let char_count = rendered.chars().count();
+    if char_count > clamped.max_text_chars as usize {
+        return Err(ChannelError::limit_exceeded(
+            ChannelErrorCode::ContentTooLarge,
+            "max_text_chars",
+            u64::from(clamped.max_text_chars),
+            Some(char_count as u64),
+        ));
+    }
+
+    let markdown = has_rich.then(|| rendered.clone());
+    Ok(RenderedOutbound { text: rendered, markdown, attachments, degradations })
+}
+
+fn violation_code(v: &steve_channel_api::ContentViolation) -> &'static str {
+    use steve_channel_api::ContentViolation;
+    match v {
+        ContentViolation::EmptyContent => "empty_content",
+        ContentViolation::NestingTooDeep { .. } => "nesting_too_deep",
+        ContentViolation::TooManyBlocks { .. } => "too_many_blocks",
+        ContentViolation::TooManyAttachments { .. } => "too_many_attachments",
+        ContentViolation::InvalidHeadingLevel { .. } => "invalid_heading_level",
+        ContentViolation::InvalidAttachmentAssetId { .. } => "invalid_attachment_asset_id",
+        ContentViolation::UnsupportedMissingPlatformType => "unsupported_missing_platform_type",
+        ContentViolation::UnsupportedMissingContext => "unsupported_missing_context",
+    }
+}
+
+fn push_unique_degradation(list: &mut Vec<DegradationCode>, code: DegradationCode) {
+    if !list.contains(&code) {
+        list.push(code);
+    }
+}
+
+fn render_block_markdown(
+    block: &ContentBlock,
+    out: &mut Vec<String>,
+    attachments: &mut Vec<AssetId>,
+    degradations: &mut Vec<DegradationCode>,
+    has_rich: &mut bool,
+) {
+    match block {
+        ContentBlock::Paragraph { inlines } | ContentBlock::Footer { inlines } => {
+            let line = render_inlines_markdown(inlines, has_rich);
+            if !line.is_empty() {
+                out.push(line);
+            }
+        }
+        ContentBlock::Heading { level, inlines } => {
+            *has_rich = true;
+            let prefix = "#".repeat((*level).clamp(1, 6) as usize);
+            out.push(format!("{prefix} {}", render_inlines_markdown(inlines, has_rich)));
+        }
+        ContentBlock::List { ordered, start, items } => {
+            *has_rich = true;
+            let mut lines = Vec::new();
+            for (idx, item) in items.iter().enumerate() {
+                let mut item_parts = Vec::new();
+                for sub in item {
+                    render_block_markdown(sub, &mut item_parts, attachments, degradations, has_rich);
+                }
+                let text = item_parts.join(" ");
+                if *ordered {
+                    lines.push(format!("{}. {text}", start + idx as u32));
+                } else {
+                    lines.push(format!("- {text}"));
+                }
+            }
+            if !lines.is_empty() {
+                out.push(lines.join("\n"));
+            }
+        }
+        ContentBlock::BlockQuote { blocks } => {
+            *has_rich = true;
+            let mut inner = Vec::new();
+            for sub in blocks {
+                render_block_markdown(sub, &mut inner, attachments, degradations, has_rich);
+            }
+            let quoted: Vec<String> = inner.join("\n").lines().map(|l| format!("> {l}")).collect();
+            if !quoted.is_empty() {
+                out.push(quoted.join("\n"));
+            }
+        }
+        ContentBlock::CodeBlock { language, code } => {
+            *has_rich = true;
+            let lang = language.as_deref().unwrap_or("");
+            out.push(format!("```{lang}\n{code}\n```"));
+        }
+        ContentBlock::Divider => {
+            *has_rich = true;
+            out.push("---".to_string());
+        }
+        ContentBlock::Attachment { attachment } => {
+            attachments.push(attachment.asset_id.clone());
+            if let Some(caption) = attachment.caption.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push(caption.to_string());
+            }
+        }
+        ContentBlock::Card { card } => {
+            *has_rich = true;
+            push_unique_degradation(degradations, DegradationCode::CardDegradedToRichText);
+            let mut lines = Vec::new();
+            if let Some(header) = &card.header {
+                lines.push(format!("**{}**", header.title));
+                if let Some(sub) = &header.subtitle {
+                    lines.push(sub.clone());
+                }
+            }
+            for sub in &card.body {
+                render_block_markdown(sub, &mut lines, attachments, degradations, has_rich);
+            }
+            for f in &card.fields {
+                lines.push(format!("**{}**: {}", f.label, f.value));
+            }
+            if let Some(footer) = &card.footer {
+                lines.push(render_inlines_markdown(footer, has_rich));
+            }
+            if !lines.is_empty() {
+                out.push(lines.join("\n"));
+            }
+        }
+        ContentBlock::ForwardedBundle { bundle } => {
+            let mut lines = Vec::new();
+            if let Some(title) = &bundle.title {
+                lines.push(format!("**{title}**"));
+            }
+            for item in &bundle.items {
+                lines.push(format!("{}: {}", item.sender.readable_label(), item.content.plain_fallback));
+            }
+            if !lines.is_empty() {
+                out.push(lines.join("\n"));
+            }
+        }
+        ContentBlock::SharedObject { object } => {
+            let mut s = object.title.clone();
+            if let Some(url) = &object.url {
+                s.push(' ');
+                s.push_str(url);
+            }
+            out.push(s);
+        }
+        ContentBlock::Unsupported { unsupported } => {
+            if let Some(text) = unsupported.summary.as_deref().or(unsupported.title.as_deref()) {
+                out.push(text.to_string());
+            }
+        }
+    }
+}
+
+fn render_inlines_markdown(inlines: &[InlineNode], has_rich: &mut bool) -> String {
+    let mut out = String::new();
+    for node in inlines {
+        match node {
+            InlineNode::Text { text } => out.push_str(text),
+            InlineNode::Styled { flags, children } => {
+                *has_rich = true;
+                let inner = render_inlines_markdown(children, has_rich);
+                let mut wrapped = inner;
+                if flags.code {
+                    wrapped = format!("`{wrapped}`");
+                }
+                if flags.strike {
+                    wrapped = format!("~~{wrapped}~~");
+                }
+                if flags.bold && flags.italic {
+                    wrapped = format!("***{wrapped}***");
+                } else if flags.bold {
+                    wrapped = format!("**{wrapped}**");
+                } else if flags.italic {
+                    wrapped = format!("*{wrapped}*");
+                }
+                out.push_str(&wrapped);
+            }
+            InlineNode::Link { url, label } => {
+                *has_rich = true;
+                let label_text = render_inlines_markdown(label, has_rich);
+                out.push_str(&format!("[{label_text}]({url})"));
+            }
+            InlineNode::Mention { target } => match target {
+                MentionTarget::User { principal, .. } => {
+                    out.push('@');
+                    out.push_str(principal.readable_label());
+                }
+                MentionTarget::All => out.push_str("@all"),
+                MentionTarget::Here => out.push_str("@here"),
+                MentionTarget::Role { label, .. } => {
+                    out.push('@');
+                    out.push_str(label);
+                }
+                MentionTarget::Space { label, space_id } => {
+                    out.push('#');
+                    out.push_str(label.as_deref().unwrap_or(space_id.as_str()));
+                }
+            },
+            InlineNode::Emoji { emoji } => out.push_str(&emoji.plain_display()),
+            InlineNode::LineBreak => out.push('\n'),
+        }
+    }
+    out
+}
+
+/// Builds gateway RPC params for `messages.send` / `messages.reply` with optional markdown/attachments.
+pub fn attach_outbound_body(params: &mut Map<String, Value>, rendered: &RenderedOutbound) {
+    params.insert("text".to_string(), json!(rendered.text));
+    if let Some(md) = &rendered.markdown {
+        params.insert("markdown".to_string(), json!(md));
+    }
+    if !rendered.attachments.is_empty() {
+        let refs: Vec<&str> = rendered.attachments.iter().map(AssetId::as_str).collect();
+        params.insert("attachments".to_string(), json!(refs));
+    }
+}
+
+/// Translates an `openlark-gateway` [`GwError`] into a canonical typed [`ChannelError`].
+pub fn map_gw_error(err: GwError, not_found: NotFoundKind) -> ChannelError {
+    match err {
+        GwError::Unauthorized => {
+            ChannelError::simple(ChannelErrorCode::AuthRevoked, RetryDirective::Never, ErrorScope::Connection)
+                .with_platform_raw_code("unauthorized")
+        }
+        GwError::Down => {
+            ChannelError::simple(ChannelErrorCode::UpstreamUnavailable, RetryDirective::Backoff, ErrorScope::Connection)
+                .with_platform_raw_code("gateway_down")
+        }
+        GwError::Timeout => {
+            ChannelError::simple(ChannelErrorCode::NetworkTimeout, RetryDirective::Backoff, ErrorScope::Operation)
+                .with_platform_raw_code("gateway_timeout")
+        }
+        GwError::Protocol(reason) => {
+            ChannelError::simple(ChannelErrorCode::UpstreamUnavailable, RetryDirective::Backoff, ErrorScope::Connection)
+                .with_platform_raw_code(reason)
+        }
+        GwError::Rpc { code, retry_after_ms, scope } => {
+            let mapped = match code.as_str() {
+                "rate_limited" | "429" => ChannelError::rate_limited(retry_after_ms),
+                "session" | "auth_expired" => {
+                    ChannelError::simple(ChannelErrorCode::AuthExpired, RetryDirective::Never, ErrorScope::Connection)
+                }
+                "session_locked" | "locked" => {
+                    ChannelError::simple(ChannelErrorCode::SessionLocked, RetryDirective::Never, ErrorScope::Connection)
+                }
+                "unauthorized" | "auth_revoked" => {
+                    ChannelError::simple(ChannelErrorCode::AuthRevoked, RetryDirective::Never, ErrorScope::Connection)
+                }
+                "target_forbidden" | "forbidden_target" | "write_target_forbidden" => ChannelError::target_forbidden(),
+                "write_forbidden" | "writes_disabled" => ChannelError::write_forbidden(),
+                "permission" | "permission_denied" | "missing_scope" | "scope" | "forbidden" => {
+                    ChannelError::missing_permission(scope.as_deref().unwrap_or("gateway_scope"))
+                }
+                "not_found" => {
+                    let c = match not_found {
+                        NotFoundKind::Space => ChannelErrorCode::SpaceNotFound,
+                        NotFoundKind::Message => ChannelErrorCode::MessageNotFound,
+                        NotFoundKind::Thread => ChannelErrorCode::ThreadNotFound,
+                    };
+                    ChannelError::simple(c, RetryDirective::Never, ErrorScope::TargetSpace)
+                }
+                "chat_not_found" | "space_not_found" => ChannelError::simple(
+                    ChannelErrorCode::SpaceNotFound,
+                    RetryDirective::Never,
+                    ErrorScope::TargetSpace,
+                ),
+                "message_not_found" => ChannelError::simple(
+                    ChannelErrorCode::MessageNotFound,
+                    RetryDirective::Never,
+                    ErrorScope::Operation,
+                ),
+                "thread_not_found" => ChannelError::simple(
+                    ChannelErrorCode::ThreadNotFound,
+                    RetryDirective::Never,
+                    ErrorScope::TargetSpace,
+                ),
+                "not_member" | "not_space_member" => ChannelError::simple(
+                    ChannelErrorCode::NotSpaceMember,
+                    RetryDirective::Never,
+                    ErrorScope::TargetSpace,
+                ),
+                "archived" | "space_archived" => ChannelError::simple(
+                    ChannelErrorCode::SpaceArchived,
+                    RetryDirective::Never,
+                    ErrorScope::TargetSpace,
+                ),
+                "not_editable" | "message_not_editable" => ChannelError::simple(
+                    ChannelErrorCode::MessageNotEditable,
+                    RetryDirective::Never,
+                    ErrorScope::Operation,
+                ),
+                "too_large" | "content_too_large" => ChannelError::simple(
+                    ChannelErrorCode::ContentTooLarge,
+                    RetryDirective::Never,
+                    ErrorScope::Operation,
+                ),
+                "cursor_too_old" | "stale_cursor" => {
+                    ChannelError::simple(ChannelErrorCode::CursorTooOld, RetryDirective::Never, ErrorScope::Operation)
+                }
+                "cursor_unknown" => {
+                    ChannelError::simple(ChannelErrorCode::CursorUnknown, RetryDirective::Never, ErrorScope::Operation)
+                }
+                "invalid_params" | "invalid_request" => ChannelError::invalid_field("params", "gateway_rejected"),
+                "upstream_unavailable" | "unavailable" | "upstream" => ChannelError::simple(
+                    ChannelErrorCode::UpstreamUnavailable,
+                    RetryDirective::Backoff,
+                    ErrorScope::Connection,
+                ),
+                "timeout" => ChannelError::simple(
+                    ChannelErrorCode::NetworkTimeout,
+                    RetryDirective::Backoff,
+                    ErrorScope::Operation,
+                ),
+                _ => ChannelError::simple(
+                    ChannelErrorCode::UpstreamUnavailable,
+                    RetryDirective::Backoff,
+                    ErrorScope::Operation,
+                ),
+            };
+            mapped.with_platform_raw_code(code)
+        }
+    }
+}
+
+/// Helper to build a deterministic `ActorOrigin` for a sender/actor ID.
+pub fn resolve_actor_origin(
+    actor_id: &str,
+    self_id: &str,
+    plugin_idem: Option<IdempotencyKey>,
+    is_system: bool,
+) -> ActorOrigin {
+    if is_system {
+        return ActorOrigin::System;
+    }
+    if actor_id == self_id {
+        if let Some(key) = plugin_idem {
+            return ActorOrigin::SelfViaPlugin { idempotency_key: Some(key) };
+        }
+        return ActorOrigin::SelfManual;
+    }
+    ActorOrigin::Peer
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::wire::{GwCardField, GwCardHeader};
 
-    fn user(v: Value) -> User {
-        serde_json::from_value(v).unwrap()
+    #[test]
+    fn realm_sanitizes_and_bounds_tenant_id() {
+        assert_eq!(realm("acme_1").as_str(), "lark-acme_1");
+        assert_eq!(realm("Acme Corp/1").as_str(), "lark-acme-corp-1");
+        assert!(realm(&"a".repeat(200)).as_str().len() <= MAX_REALM_CODE_BYTES);
     }
 
-    fn me() -> Identity {
-        Identity {
-            user: user(json!({"id": "100", "union_id": "on_me", "email": "Ada@Example.com", "name": "Ada"})),
-            tenant_id: "t1".into(),
-        }
-    }
-
-    fn group() -> ChatInfo {
-        ChatInfo {
-            internal: "7".into(),
-            ext_id: "oc_7".into(),
+    #[test]
+    fn space_metadata_preserves_human_bot_member_counts_and_boundary() {
+        let chat = Chat {
+            id: "c_1".into(),
+            oc: Some("oc_1".into()),
             kind: "group".into(),
-            name: Some("Design".into()),
+            name: Some("Engineering".into()),
             external: Some(false),
-        }
-    }
-
-    fn msg(v: Value) -> Message {
-        serde_json::from_value(v).unwrap()
-    }
-
-    #[test]
-    fn the_realm_is_the_tenant() {
-        assert_eq!(realm("t1"), "lark-t1");
-        assert_eq!(realm("7300000000000000001"), "lark-7300000000000000001");
-        let hashed = realm("Tenant One");
-        assert!(hashed.starts_with("lark-h") && hashed.len() == 38);
-        assert_ne!(realm(""), realm("Tenant One"));
-        for r in [realm("t1"), hashed, realm("")] {
-            assert!(
-                r.len() <= 64 && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-            );
-        }
-    }
-
-    #[test]
-    fn a_sender_has_an_id_handle_and_typed_aliases() {
-        let s = sender(&user(json!({"id": "9", "name": " Grace ", "kind": "bot", "external": true})), Some(&me()));
-        assert_eq!(
-            s,
-            json!({"id": {"kind": "id", "value": "9"}, "display": "Grace", "is_bot": true, "external": true, "aliases": []})
-        );
-        // the own account brings the aliases me.get gave
-        let s = sender(&user(json!({"id": "100"})), Some(&me()));
-        assert_eq!(
-            s["aliases"],
-            json!([{"kind": "email", "value": "ada@example.com"}, {"kind": "platform", "system": "feishu", "value": "on_me"}])
-        );
-        assert_eq!(s["display"], "Ada");
-        // a second address is kept once, a broken one is left out
-        let u = user(json!({"id": "3", "email": "a@b.example", "enterprise_email": "A@B.example"}));
-        assert_eq!(aliases(&u).len(), 1);
-        assert!(aliases(&user(json!({"id": "3", "email": "a@b@c"}))).is_empty());
-        assert_eq!(sender(&user(json!({})), None)["id"]["value"], "unknown");
-    }
-
-    #[test]
-    fn a_text_message_maps_field_by_field() {
-        let m = msg(
-            json!({"id": "501", "chat": "7", "thread": "400", "parent": "450", "sender": {"id": "9", "name": "Grace"},
-            "created_ms": 1_762_430_401_234_i64, "content": {"type": "text", "text": "hello @Ada"},
-            "mentions": [{"user": "100", "name": "Ada"}, {"user": "all"}]}),
-        );
-        let own = me();
-        let chat = group();
-        let v = message(&m, &Ctx { me: Some(&own), chat: &chat }, false);
-        assert_eq!(v["chat_id"], "oc_7");
-        assert_eq!(v["source_id"], "501");
-        assert_eq!(v["id"], Value::Null);
-        assert_eq!(v["created_ms"], 1_762_430_401_234_i64);
-        assert_eq!(v["is_mine"], false);
-        assert_eq!(v["chat_kind"], "group");
-        assert_eq!(v["chat_name"], "Design");
-        assert_eq!(v["thread_id"], "400");
-        assert_eq!(v["reply_to"], json!({"source_id": "450", "id": null}));
-        assert_eq!(v["kind"], "text");
-        assert_eq!(v["text"], "hello @Ada");
-        assert_eq!(v["mentions"][0], json!({"user": {"kind": "id", "value": "100"}, "name": "Ada", "is_me": true}));
-        assert_eq!(v["mentions"][1], json!({"user": null, "name": "all", "is_me": false}));
-        assert_eq!(v["attachments"], json!([]));
-        assert_eq!(v["recalled"], false);
-    }
-
-    #[test]
-    fn mine_is_the_gateways_word_or_the_own_sender() {
-        let own = me();
-        let chat = group();
-        let cx = Ctx { me: Some(&own), chat: &chat };
-        let theirs = msg(
-            json!({"id": "1", "chat": "7", "sender": {"id": "9"}, "created_ms": 1, "content": {"type": "text", "text": "x"}}),
-        );
-        let mine = msg(
-            json!({"id": "2", "chat": "7", "sender": {"id": "100"}, "created_ms": 1, "content": {"type": "text", "text": "x"}}),
-        );
-        assert_eq!(meta(&theirs, &cx, false)["is_mine"], false);
-        assert_eq!(meta(&theirs, &cx, true)["is_mine"], true);
-        assert_eq!(meta(&mine, &cx, false)["is_mine"], true);
-    }
-
-    #[test]
-    fn other_contents_become_a_rendering_and_attachments() {
-        let own = me();
-        let chat = group();
-        let cx = Ctx { me: Some(&own), chat: &chat };
-        let base = |content: Value| {
-            msg(json!({"id": "1", "chat": "7", "sender": {"id": "9"}, "created_ms": 1, "content": content}))
+            member_count: Some(5),
+            human_member_count: Some(3),
+            bot_member_count: Some(2),
+            ..Default::default()
         };
-        let v = message(&base(json!({"type": "post", "title": "Plan", "markdown": "**a**"})), &cx, false);
-        assert_eq!((v["kind"].as_str(), v["text"].as_str()), (Some("rich"), Some("Plan\n**a**")));
-        let v = message(&base(json!({"type": "image", "ref": "m.7.1.abc", "width": 2, "height": 3})), &cx, false);
-        assert_eq!(v["attachments"], json!([{"type": "image", "key": "m.7.1.abc"}]));
-        let v = message(
-            &base(json!({"type": "file", "ref": "m.7.1.abc", "name": "a.pdf", "size": 9, "mime": "application/pdf"})),
-            &cx,
-            false,
-        );
-        assert_eq!(
-            v["attachments"],
-            json!([{"type": "file", "key": "m.7.1.abc", "name": "a.pdf", "size": 9, "mime": "application/pdf"}])
-        );
-        assert_eq!(v["text"], "[file] a.pdf");
-        let card = |c: Value| message(&base(c), &cx, false)["text"].as_str().unwrap().to_string();
-        assert_eq!(
-            card(json!({"type": "card", "title": "Deploy", "markdown": "**done**", "summary": "d"})),
-            "Deploy\n**done**"
-        );
-        assert_eq!(card(json!({"type": "card", "markdown": "**done**", "summary": "d"})), "**done**");
-        assert_eq!(card(json!({"type": "card", "title": "Deploy", "summary": "d"})), "Deploy");
-        let v = message(&base(json!({"type": "card", "summary": "Approval", "raw": {}})), &cx, false);
-        assert_eq!((v["kind"].as_str(), v["text"].as_str()), (Some("rich"), Some("Approval")));
-        let v = message(&base(json!({"type": "other", "summary": "a sticker", "lark_type": "sticker"})), &cx, false);
-        assert_eq!((v["kind"].as_str(), v["text"].as_str()), (Some("unknown"), Some("a sticker")));
-        let v = message(&base(json!({"type": "hologram"})), &cx, false);
-        assert_eq!((v["kind"].as_str(), v["text"].as_str()), (Some("unknown"), Some("")));
+        let meta = space_metadata(&chat);
+        assert_eq!(meta.kind, SpaceKind::Group);
+        assert_eq!(meta.member_count, Some(5));
+        assert_eq!(meta.human_member_count, Some(3));
+        assert_eq!(meta.bot_member_count, Some(2));
+        assert_eq!(meta.external_boundary, ExternalBoundary::InternalOnly);
+        assert_eq!(meta.shared_space_key.as_deref(), Some("oc_1"));
     }
 
     #[test]
-    fn a_recalled_message_has_no_body_and_a_long_text_is_cut() {
-        let own = me();
-        let chat = group();
-        let cx = Ctx { me: Some(&own), chat: &chat };
-        let m = msg(json!({"id": "1", "chat": "7", "sender": {"id": "9"}, "created_ms": 1, "recalled": true,
-            "content": {"type": "image", "ref": "m.7.1.abc"}}));
-        let v = message(&m, &cx, false);
-        assert_eq!((v["recalled"].as_bool(), v["text"].as_str()), (Some(true), Some("")));
-        assert_eq!(v["attachments"], json!([]));
-        let long = "é".repeat(MAX_TEXT_BYTES);
-        let m = msg(
-            json!({"id": "1", "chat": "7", "sender": {"id": "9"}, "created_ms": 1, "content": {"type": "text", "text": long}}),
-        );
-        let v = message(&m, &cx, false);
-        assert_eq!(v["text"].as_str().unwrap().len(), MAX_TEXT_BYTES);
-        assert_eq!(v["raw"], json!({"text_truncated": true}));
+    fn inbound_mentions_strip_feishu_raw_tokens_and_set_mentions_self() {
+        let msg = Message {
+            id: "m1".into(),
+            chat: "c1".into(),
+            sender: User { id: "u_peer".into(), name: Some("Bob".into()), ..Default::default() },
+            created_ms: 1_700_000_000_000,
+            content: Content {
+                kind: "text".into(),
+                text: Some("Hi @_user_1 and <at user_id=\"u_2\">Carol</at>".into()),
+                ..Default::default()
+            },
+            mentions: vec![Mention { user: "u_self".into(), name: Some("Ada".into()), key: Some("@_user_1".into()) }],
+            ..Default::default()
+        };
+        let (content, mentions_self) = message_content(&msg, "u_self");
+        assert!(mentions_self);
+        assert!(content.plain_fallback.contains("@Ada"));
+        assert!(content.plain_fallback.contains("@Carol"));
+        assert!(!content.plain_fallback.contains("@_user_1"));
+        assert!(!content.plain_fallback.contains("<at "));
+        assert!(content.validate().is_ok());
     }
 
     #[test]
-    fn a_chat_uses_the_shared_id_when_there_is_one() {
-        let c: Chat =
-            serde_json::from_value(json!({"id": "7", "oc": "oc_7", "kind": "group", "name": "Design"})).unwrap();
-        assert_eq!(shared_chat_id(&c), Some("oc_7"));
-        let info = ChatInfo::new(&c, "oc_7".into());
-        assert_eq!(
-            chat(&info),
-            json!({"chat_id": "oc_7", "kind": "group", "name": "Design", "member_count": null, "has_external": null})
-        );
-        let p: Chat = serde_json::from_value(json!({"id": "8", "kind": "p2p", "external": true})).unwrap();
-        assert_eq!(shared_chat_id(&p), None);
-        assert_eq!(
-            chat(&ChatInfo::new(&p, "8".into())),
-            json!({"chat_id": "8", "kind": "dm", "name": null, "member_count": null, "has_external": true})
-        );
-        let odd: Chat = serde_json::from_value(json!({"id": "9", "oc": "9", "kind": "topic"})).unwrap();
-        assert_eq!(shared_chat_id(&odd), None);
-        assert_eq!(ChatInfo::new(&odd, "9".into()).ext_kind(), Some("channel"));
+    fn rich_post_preserves_inline_styles_and_embedded_images() {
+        let msg = Message {
+            id: "m2".into(),
+            chat: "c1".into(),
+            sender: User { id: "u_peer".into(), name: Some("Bob".into()), ..Default::default() },
+            created_ms: 1_700_000_000_000,
+            content: Content {
+                kind: "post".into(),
+                title: Some("Release Notes".into()),
+                markdown: Some("~~old~~ ***new***".into()),
+                images: vec![
+                    GwAttachment {
+                        media: "img_1".into(),
+                        kind: "image".into(),
+                        name: Some("a.png".into()),
+                        ..Default::default()
+                    },
+                    GwAttachment {
+                        media: "img_2".into(),
+                        kind: "image".into(),
+                        name: Some("b.png".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (content, _) = message_content(&msg, "u_self");
+        let ids: Vec<&str> = content.attachments().iter().map(|a| a.asset_id.as_str()).collect();
+        assert_eq!(ids, vec!["img_1", "img_2"]);
+        assert!(content.plain_fallback.contains("~~old~~"));
+        assert!(content.plain_fallback.contains("Release Notes"));
+        assert!(content.validate().is_ok());
     }
 
     #[test]
-    fn a_person_says_only_what_the_gateway_knows() {
-        let p: Person = serde_json::from_value(json!({"id": "9", "name": "Grace", "email": "Grace@Example.com",
-            "tenant_id": "t1", "avatar_url": "https://cdn.example.com/a.png", "description": "x"}))
-        .unwrap();
-        let v = person(&p, Some(&me()), None);
-        assert_eq!(v["user"], json!({"kind": "id", "value": "9"}));
-        assert_eq!(v["email"], "grace@example.com");
-        assert_eq!(v["directory"], true);
-        assert_eq!((v["title"].clone(), v["org"].clone()), (Value::Null, Value::Null));
-        let p: Person = serde_json::from_value(json!({"id": "9", "tenant_id": "t2", "external": true})).unwrap();
-        assert_eq!(person(&p, Some(&me()), None)["directory"], false);
+    fn card_extracts_semantic_card_and_unknown_never_uses_placeholders() {
+        let card_msg = Message {
+            id: "m3".into(),
+            chat: "c1".into(),
+            sender: User { id: "b1".into(), kind: Some("bot".into()), name: Some("CI".into()), ..Default::default() },
+            created_ms: 1_700_000_000_000,
+            content: Content {
+                kind: "card".into(),
+                header: Some(GwCardHeader {
+                    title: "Deploy".into(),
+                    subtitle: Some("Prod".into()),
+                    template: Some("orange".into()),
+                    ..Default::default()
+                }),
+                markdown: Some("Ready for rollout".into()),
+                fields: vec![GwCardField { label: "Env".into(), value: "prod".into(), short: true }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (card_content, _) = message_content(&card_msg, "u_self");
+        assert!(card_content.blocks.iter().any(|b| matches!(b, ContentBlock::Card { card } if card.header.as_ref().is_some_and(|h| h.tone == CardTone::Warn))));
+        assert!(card_content.plain_fallback.contains("Deploy"));
+
+        let unknown_msg = Message {
+            id: "m4".into(),
+            chat: "c1".into(),
+            sender: User { id: "u_peer".into(), ..Default::default() },
+            created_ms: 1_700_000_000_000,
+            content: Content {
+                kind: "other".into(),
+                lark_type: Some("hongbao".into()),
+                summary: Some("[unsupported]".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (unk, _) = message_content(&unknown_msg, "u_self");
+        assert!(unk.validate().is_ok());
+        assert!(!unk.plain_fallback.contains("[unsupported]"));
+        assert!(matches!(unk.provenance.fidelity, ContentFidelity::SummaryOnly));
     }
 
     #[test]
-    fn channel_and_connector_realms_are_isolated() {
-        assert_eq!(realm("acme_1"), "lark-acme_1");
-        assert_eq!(connector_realm("acme_1"), "lark-conn-acme_1");
-        assert_ne!(
-            realm_for("acme_1", crate::config::Mode::Channel),
-            realm_for("acme_1", crate::config::Mode::Connector)
-        );
-        let long_id = "Org-With-Uppercase-And-Over-48-Chars-0123456789abcdef";
-        let conn_hashed = connector_realm(long_id);
-        assert!(conn_hashed.starts_with("lark-conn-h"));
-        assert!(conn_hashed.len() <= 64);
-        assert_ne!(realm(long_id), conn_hashed);
+    fn system_message_classifies_notice_kind_cleanly() {
+        let sys_msg = Message {
+            id: "m5".into(),
+            chat: "c1".into(),
+            sender: User { id: "sys".into(), kind: Some("system".into()), ..Default::default() },
+            created_ms: 1_700_000_000_000,
+            content: Content {
+                kind: "system".into(),
+                text: Some("Ada renamed the group to Core".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(is_system_message(&sys_msg));
+        let notice = system_notice_from_message(&sys_msg, "u_self", None);
+        assert_eq!(notice.notice_kind, SystemNoticeKind::SpaceRenamed);
+        assert_eq!(notice.content.plain_fallback, "Ada renamed the group to Core");
     }
 }

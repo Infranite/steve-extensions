@@ -1,6 +1,8 @@
-//! The part of the gateway's protocol (openlark-protocol v0) this bridge uses, as lenient serde
-//! types: only the methods it calls and only the fields it reads. A field the gateway adds later
-//! is ignored.
+//! Lenient serde types for the `openlark-protocol v0` gateway interface.
+//!
+//! Only fields read by this plugin are deserialized; unknown future fields are ignored cleanly.
+//! Optional extensions (G1/G2/G3 rich media, system messages, edits, member counts, tenant name)
+//! default cleanly so older gateways continue to work without shims.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,7 +15,7 @@ pub struct User {
     /// The gateway's own id of the user.
     #[serde(default)]
     pub id: String,
-    /// Known only for the signed-in user.
+    /// Cross-app union id when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub union_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -25,10 +27,12 @@ pub struct User {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub en_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<bool>,
-    /// `user`, `bot` or `app`.
+    /// `user`, `bot`, `app`, or `system`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
 }
@@ -37,6 +41,8 @@ pub struct User {
 pub struct Tenant {
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -60,7 +66,7 @@ pub struct HelloResult {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub features: Vec<String>,
-    /// The gateway's target policy: `self`, `allowlist` or `open`. Older gateways omit it.
+    /// Gateway write policy: `self`, `allowlist`, `open`, or `forbidden`.
     #[serde(default)]
     pub write_mode: Option<String>,
 }
@@ -71,28 +77,152 @@ pub struct Me {
     pub tenant: Tenant,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Chat {
     pub id: String,
-    /// The chat id the platform's open API uses, when the gateway knows it.
+    /// Platform open chat id (`oc_...`), used as `shared_space_key` when present.
     #[serde(default)]
     pub oc: Option<String>,
-    /// `p2p`, `group` or `topic`.
+    /// `p2p`, `self`, `group`, `topic`, or `channel`.
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
     pub external: Option<bool>,
+    #[serde(default)]
+    pub member_count: Option<u64>,
+    #[serde(default)]
+    pub human_member_count: Option<u32>,
+    #[serde(default)]
+    pub user_count: Option<u32>,
+    #[serde(default)]
+    pub bot_member_count: Option<u32>,
+    #[serde(default)]
+    pub bot_count: Option<u32>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub native_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ChatListPage {
+    #[serde(default)]
+    pub items: Vec<Chat>,
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ChatMember {
+    #[serde(flatten)]
+    pub user: User,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub joined_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ChatMembersPage {
+    #[serde(default)]
+    pub items: Vec<ChatMember>,
+    #[serde(default)]
+    pub next: Option<String>,
+    #[serde(default)]
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Mention {
-    /// A user id, or `all`.
+    /// A user id, `all`, or `here`.
     #[serde(default)]
     pub user: String,
     #[serde(default)]
     pub name: Option<String>,
+    /// Optional raw placeholder key in Feishu payloads (e.g. `@_user_1`).
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GwAttachment {
+    #[serde(rename = "ref", default)]
+    pub media: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub is_voice_note: bool,
+    #[serde(default)]
+    pub transcript: Option<String>,
+    #[serde(default)]
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GwCardHeader {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub tone: Option<String>,
+    #[serde(default)]
+    pub template: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GwCardField {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub short: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GwCardAction {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub style: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GwReactionSummary {
+    pub emoji: String,
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub reactors: Vec<String>,
+    #[serde(default)]
+    pub mine: bool,
 }
 
 /// A message body. `type` says which of the other fields are set.
@@ -106,7 +236,7 @@ pub struct Content {
     pub title: Option<String>,
     #[serde(default)]
     pub markdown: Option<String>,
-    /// The media reference of an image or file.
+    /// The media reference of an image, file, audio, video, or sticker.
     #[serde(rename = "ref", default)]
     pub media: Option<String>,
     #[serde(default)]
@@ -116,45 +246,63 @@ pub struct Content {
     #[serde(default)]
     pub mime: Option<String>,
     #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub is_voice_note: bool,
+    #[serde(default)]
+    pub transcript: Option<String>,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default)]
+    pub lark_type: Option<String>,
+    #[serde(default)]
+    pub native_url: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<GwAttachment>,
+    #[serde(default)]
+    pub images: Vec<GwAttachment>,
+    #[serde(default)]
+    pub header: Option<GwCardHeader>,
+    #[serde(default)]
+    pub fields: Vec<GwCardField>,
+    #[serde(default)]
+    pub actions: Vec<GwCardAction>,
+    #[serde(default)]
+    pub footer: Option<String>,
+    #[serde(default)]
+    pub items: Vec<Message>,
+    #[serde(default)]
+    pub item_count: Option<u32>,
+    #[serde(default)]
+    pub expand_ref: Option<String>,
+    #[serde(default)]
+    pub object_kind: Option<String>,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
-/// `people.get`: one person's profile card, of which the bridge reads the departments.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct Profile {
-    #[serde(default)]
-    pub departments: Option<Departments>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct Departments {
-    #[serde(default)]
-    pub state: String,
-    #[serde(default)]
-    pub paths: Vec<DepartmentPath>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct DepartmentPath {
-    #[serde(default)]
-    pub nodes: Vec<DepartmentNode>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct DepartmentNode {
-    #[serde(default)]
-    pub name: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Message {
     pub id: String,
+    #[serde(default)]
+    pub platform_id: Option<String>,
     /// The gateway's id of the chat.
     pub chat: String,
-    /// The root message of the thread the message is in.
+    /// The thread id (or root message id) when the message belongs to a thread.
     #[serde(default)]
     pub thread: Option<String>,
-    /// The message this one answers.
+    /// The root message id of a thread.
+    #[serde(default)]
+    pub root: Option<String>,
+    /// The message this one quotes / answers.
     #[serde(default)]
     pub parent: Option<String>,
     #[serde(default)]
@@ -165,9 +313,17 @@ pub struct Message {
     #[serde(default)]
     pub recalled: bool,
     #[serde(default)]
+    pub deleted_ms: Option<i64>,
+    #[serde(default)]
+    pub delete_reason: Option<String>,
+    #[serde(default)]
     pub content: Content,
     #[serde(default)]
     pub mentions: Vec<Mention>,
+    #[serde(default)]
+    pub reactions: Vec<GwReactionSummary>,
+    #[serde(default)]
+    pub native_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -175,10 +331,8 @@ pub struct HistoryPage {
     /// Oldest first.
     #[serde(default)]
     pub items: Vec<Message>,
-    /// Where the page before this one ends (`before`).
     #[serde(default)]
     pub prev: Option<String>,
-    /// Where the page after this one starts (`after`).
     #[serde(default)]
     pub next: Option<String>,
 }
@@ -200,14 +354,13 @@ impl ChatRef {
     }
 }
 
-/// One journal entry. `message` stays raw so that an entry the bridge cannot read still moves
-/// the position.
+/// One journal entry. `message` stays raw so an entry the plugin cannot parse still moves cursor.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Change {
     pub seq: u64,
     #[serde(default)]
     pub kind: String,
-    /// `upsert`, `update`, `recall` or `delete`.
+    /// `upsert`, `update`, `recall`, `delete`, `add`, `remove`, etc.
     #[serde(default)]
     pub op: Option<String>,
     #[serde(default)]
@@ -223,26 +376,47 @@ pub struct Change {
     pub mine: bool,
     #[serde(default)]
     pub at_ms: Option<i64>,
-    /// A `gap` covers the positions `from..=to` of `chats` (all chats when empty).
+    #[serde(default)]
+    pub edited_ms: Option<i64>,
+    /// A `gap` covers positions of `chats` (all chats when empty).
     #[serde(default)]
     pub chats: Vec<String>,
-    /// Calendar / non-IM object identifier (e.g. `event/<id>`, `calendar/<id>`, `reminder/<id>`).
+    #[serde(default)]
+    pub from_ms: Option<i64>,
+    #[serde(default)]
+    pub to_ms: Option<i64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Optional reaction / system / auth metadata.
+    #[serde(default)]
+    pub actor: Option<User>,
+    #[serde(default)]
+    pub emoji: Option<String>,
+    #[serde(default)]
+    pub reaction_id: Option<String>,
+    #[serde(default)]
+    pub notice_kind: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub auth_state: Option<String>,
+    #[serde(default)]
+    pub write_mode: Option<String>,
+    #[serde(default)]
+    pub reason_code: Option<String>,
+    /// Calendar / non-IM object identifier.
     #[serde(default)]
     pub object_id: Option<String>,
-    /// Optional non-IM event payload if carried inline by the gateway.
     #[serde(default)]
     pub event: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub struct Subscribed {
-    /// The position the subscription continues after.
     #[serde(default)]
     pub after: u64,
-    /// The newest position in the journal.
     #[serde(default)]
     pub head: u64,
-    /// The oldest position still kept, 0 when nothing is.
     #[serde(default)]
     pub earliest: u64,
 }

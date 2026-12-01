@@ -32,7 +32,7 @@ pub enum GwError {
     Timeout,
     /// An error the gateway answered, by its `data.code`.
     #[error("the gateway answered {code}")]
-    Rpc { code: String, retry_after_ms: Option<u64> },
+    Rpc { code: String, retry_after_ms: Option<u64>, scope: Option<String> },
     #[error("the gateway did not follow its protocol: {0}")]
     Protocol(&'static str),
 }
@@ -229,7 +229,13 @@ fn rpc_error(e: &Value) -> GwError {
     let data = e.get("data");
     let code = data.and_then(|d| d.get("code")).and_then(Value::as_str).unwrap_or("internal");
     let retry_after_ms = data.and_then(|d| d.get("retry_after_ms")).and_then(Value::as_u64);
-    GwError::Rpc { code: code.to_string(), retry_after_ms }
+    let scope = data
+        .and_then(|d| d.get("scope").or_else(|| d.get("scope_code")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    GwError::Rpc { code: code.to_string(), retry_after_ms, scope }
 }
 
 #[cfg(test)]
@@ -241,7 +247,14 @@ mod tests {
         let e = rpc_error(
             &json!({"code": -32000, "message": "slow", "data": {"code": "rate_limited", "retry_after_ms": 700}}),
         );
-        assert_eq!(e, GwError::Rpc { code: "rate_limited".into(), retry_after_ms: Some(700) });
+        assert_eq!(e, GwError::Rpc { code: "rate_limited".into(), retry_after_ms: Some(700), scope: None });
+        let perm = rpc_error(
+            &json!({"code": -32009, "message": "denied", "data": {"code": "missing_scope", "scope": "im:message:send"}}),
+        );
+        assert_eq!(
+            perm,
+            GwError::Rpc { code: "missing_scope".into(), retry_after_ms: None, scope: Some("im:message:send".into()) }
+        );
         assert_eq!(rpc_error(&json!({"code": -32603})).code(), Some("internal"));
     }
 

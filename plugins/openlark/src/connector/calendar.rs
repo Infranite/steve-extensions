@@ -4,12 +4,16 @@ use std::collections::HashSet;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use steve_channel_api::{
+    CapabilityGapReason, CapabilityKey, ChannelError, ChannelErrorCode, ErrorScope, RetryDirective,
+};
 
-use crate::bridge::Bridge;
-use crate::ext::proto::{Reason, Rpc, RpcError};
+use crate::driver::OpenLarkDriver;
 use crate::gateway::client::GwError;
 use crate::gateway::link::{Identity, LinkState};
 use crate::map;
+
+type CalResult<T = Value> = Result<T, ChannelError>;
 
 pub const PROFILE_ID: &str = "calendar.v1";
 
@@ -134,20 +138,29 @@ struct GwEvent {
     can: GwAbilities,
 }
 
-impl Bridge {
-    pub(crate) async fn calendar_profile(&self, method: &str, args: &Value) -> Rpc {
-        if !available(&self.link.state()) {
-            return Err(RpcError::new(Reason::Unsupported, "the gateway or its credential does not offer calendar.v1"));
+impl OpenLarkDriver {
+    pub(crate) async fn calendar_profile(&self, method: &str, args: &Value) -> CalResult {
+        let st = self.link.state();
+        if !available(&st) {
+            let reason = if !st.has_feature("calendar.v1") {
+                CapabilityGapReason::PlatformUnsupported
+            } else {
+                CapabilityGapReason::MissingPermission { scope_code: "calendar.read".to_string() }
+            };
+            return Err(ChannelError::capability_unsupported(CapabilityKey::Signals, reason));
         }
         match method {
             "cal.calendars.list" => self.cal_calendars_list().await,
             "cal.events.list" => self.cal_events_list(args).await,
             "cal.events.get" => self.cal_events_get(args).await,
-            _ => Err(RpcError::new(Reason::Unsupported, "calendar.v1 does not have that method")),
+            _ => Err(ChannelError::capability_unsupported(
+                CapabilityKey::Signals,
+                CapabilityGapReason::PlatformUnsupported,
+            )),
         }
     }
 
-    async fn cal_calendars_list(&self) -> Rpc {
+    async fn cal_calendars_list(&self) -> CalResult {
         let me = self.identity().ok();
         let res: GwCalendarsList = self.gw("calendar.calendars.list", json!({"fresh": false})).await?;
         let mut cals: Vec<GwCalendar> = res.calendars.into_iter().filter(|c| c.kind != "resource").collect();
@@ -158,22 +171,22 @@ impl Bridge {
         Ok(json!({"calendars": calendars}))
     }
 
-    async fn cal_events_list(&self, args: &Value) -> Rpc {
+    async fn cal_events_list(&self, args: &Value) -> CalResult {
         let Some(calendar) = args.get("calendar").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
         else {
-            return Err(RpcError::invalid("`calendar` is required"));
+            return Err(ChannelError::invalid_field("calendar", "required"));
         };
         let Some(from_ms) = args.get("from_ms").and_then(Value::as_i64) else {
-            return Err(RpcError::invalid("`from_ms` must be an integer"));
+            return Err(ChannelError::invalid_field("from_ms", "expected_integer"));
         };
         let Some(to_ms) = args.get("to_ms").and_then(Value::as_i64) else {
-            return Err(RpcError::invalid("`to_ms` must be an integer"));
+            return Err(ChannelError::invalid_field("to_ms", "expected_integer"));
         };
         if to_ms < from_ms {
-            return Err(RpcError::invalid("`to_ms` must not precede `from_ms`"));
+            return Err(ChannelError::invalid_field("to_ms", "precedes_from_ms"));
         }
         if to_ms.saturating_sub(from_ms) > MAX_QUERY_RANGE_MS {
-            return Err(RpcError::invalid("requested calendar range is too large"));
+            return Err(ChannelError::invalid_field("to_ms", "range_too_large"));
         }
         if to_ms == from_ms {
             return Ok(json!({"events": []}));
@@ -188,10 +201,12 @@ impl Bridge {
                 .gw("calendar.events.list", json!({"start_ms": cursor, "end_ms": seg_end, "calendars": [calendar]}))
                 .await?;
             if !page.failed_calendars.is_empty() {
-                return Err(RpcError::new(
-                    Reason::UpstreamUnavailable,
-                    format!("calendar read incomplete for {}", page.failed_calendars.join(", ")),
-                ));
+                return Err(ChannelError::simple(
+                    ChannelErrorCode::UpstreamUnavailable,
+                    RetryDirective::Backoff,
+                    ErrorScope::Operation,
+                )
+                .with_platform_raw_code("calendar_read_incomplete"));
             }
             for ev in page.events {
                 let remote_id = encode_event_id(&ev.id, ev.occurrence_start_ms);
@@ -207,9 +222,9 @@ impl Bridge {
         Ok(json!({"events": out}))
     }
 
-    async fn cal_events_get(&self, args: &Value) -> Rpc {
+    async fn cal_events_get(&self, args: &Value) -> CalResult {
         let Some(event_arg) = args.get("event").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-            return Err(RpcError::invalid("`event` is required"));
+            return Err(ChannelError::invalid_field("event", "required"));
         };
         let (base_id, occ_ms) = decode_event_id(event_arg);
         let mut gw_params = json!({"event": base_id});
@@ -222,8 +237,9 @@ impl Bridge {
             Err(GwError::Rpc { code, .. }) if code == "not_found" => return Ok(json!({"event": null})),
             Err(e) => return Err(self.gw_err(e).await),
         };
-        let ev: GwEvent =
-            serde_json::from_value(raw).map_err(|_| RpcError::new(Reason::Internal, "malformed calendar event"))?;
+        let ev: GwEvent = serde_json::from_value(raw).map_err(|_| {
+            ChannelError::simple(ChannelErrorCode::InternalError, RetryDirective::Never, ErrorScope::Operation)
+        })?;
         let remote_id = encode_event_id(&ev.summary.id, ev.summary.occurrence_start_ms.or(occ_ms));
         Ok(json!({"event": map_event_full(&ev, remote_id, me.as_ref())}))
     }
@@ -602,6 +618,7 @@ mod tests {
                 ..User::default()
             },
             tenant_id: "t1".into(),
+            tenant_name: None,
         };
         let cal = map_calendar(
             GwCalendar {
@@ -641,6 +658,7 @@ mod tests {
                 ..User::default()
             },
             tenant_id: "t1".into(),
+            tenant_name: None,
         };
         let att_personal = map_person(
             &GwAttendee {

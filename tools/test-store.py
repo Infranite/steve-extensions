@@ -164,75 +164,49 @@ def test_manifest_package_index_and_local() -> None:
         )
 
 
-def test_cargo_placeholder_and_shared_version_check() -> None:
+def test_cargo_placeholder_and_provider_contract_check() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "library"
         init_library(root)
 
-        ch_dir = root / "plugins/openlark"
-        conn_dir = root / "plugins/openlark-connector"
-        ch_dir.mkdir(parents=True)
-        conn_dir.mkdir(parents=True)
-        (ch_dir / "package.sh").write_text("#!/bin/sh\n")
-        (conn_dir / "package.sh").write_text("#!/bin/sh\n")
-        (ch_dir / "Cargo.toml").write_text('[package]\nname = "steve-plugin-openlark"\nversion = "0.0.0-dev"\n')
+        prov_dir = root / "plugins/openlark"
+        prov_dir.mkdir(parents=True)
+        (prov_dir / "package.sh").write_text("#!/bin/sh\n")
+        (prov_dir / "Cargo.toml").write_text('[package]\nname = "steve-plugin-openlark"\nversion = "0.0.0-dev"\n')
 
-        ch_manifest = {
+        prov_manifest = {
             "id": "openlark",
             "name": "OpenLark",
-            "summary": "IM",
-            "kind": "channel",
-            "contract": 1,
+            "summary": "Unified provider",
+            "kind": "provider",
+            "contract": 2,
             "entry": "bin/steve-plugin-openlark",
             "config": [],
         }
-        conn_manifest = {
-            "id": "openlark-connector",
-            "name": "OpenLark Connector",
-            "summary": "Cal",
-            "kind": "connector",
-            "contract": 1,
-            "entry": "bin/steve-plugin-openlark-connector",
-            "config": [],
-        }
-        (ch_dir / "plugin.json").write_text(json.dumps(ch_manifest))
-        (conn_dir / "plugin.json").write_text(json.dumps(conn_manifest))
-        assert "2 plugin(s), 0 released" in run(root, "check")
+        (prov_dir / "plugin.json").write_text(json.dumps(prov_manifest))
+        assert "1 plugin(s), 0 released" in run(root, "check")
+
+        # provider requires contract 2 (rejects contract 1)
+        (prov_dir / "plugin.json").write_text(json.dumps({**prov_manifest, "contract": 1}))
+        assert "contract of a provider plugin" in run(root, "check", ok=False)
+        (prov_dir / "plugin.json").write_text(json.dumps(prov_manifest))
 
         # Cargo.toml must stay on 0.0.0-dev
-        (ch_dir / "Cargo.toml").write_text('[package]\nname = "steve-plugin-openlark"\nversion = "0.1.4"\n')
+        (prov_dir / "Cargo.toml").write_text('[package]\nname = "steve-plugin-openlark"\nversion = "0.1.4"\n')
         assert "0.0.0-dev" in run(root, "check", ok=False)
-        (ch_dir / "Cargo.toml").write_text('[package]\nname = "steve-plugin-openlark"\nversion = "0.0.0-dev"\n')
+        (prov_dir / "Cargo.toml").write_text('[package]\nname = "steve-plugin-openlark"\nversion = "0.0.0-dev"\n')
 
-        # shared Cargo plugins in steve-store.json must share the same version
         art = {"aarch64-apple-darwin": {"url": "https://example.org/a.tar.gz", "sha256": "0" * 64}}
         (root / "steve-store.json").write_text(
             json.dumps(
                 {
                     "store": 1,
                     "name": "Test",
-                    "plugins": [
-                        {**ch_manifest, "version": "0.1.4", "artifacts": art},
-                        {**conn_manifest, "version": "0.1.3", "artifacts": art},
-                    ],
+                    "plugins": [{**prov_manifest, "version": "0.3.0", "artifacts": art}],
                 }
             )
         )
-        assert "same version" in run(root, "check", ok=False)
-
-        (root / "steve-store.json").write_text(
-            json.dumps(
-                {
-                    "store": 1,
-                    "name": "Test",
-                    "plugins": [
-                        {**ch_manifest, "version": "0.1.4", "artifacts": art},
-                        {**conn_manifest, "version": "0.1.4", "artifacts": art},
-                    ],
-                }
-            )
-        )
-        assert "2 plugin(s), 2 released" in run(root, "check")
+        assert "1 plugin(s), 1 released" in run(root, "check")
 
 
 def test_lint() -> None:
@@ -386,37 +360,6 @@ def test_plan_git_semver_and_shared_cargo() -> None:
         # lint --range validates branch commits
         run(root, "lint", "--range", "echo-v0.1.1..echo-v0.2.0")
         run(root, "lint", "--range", "echo-v2.0.0..echo-v2.0.1", ok=False)
-
-        # shared Cargo package: openlark + openlark-connector stay on the exact same version
-        ol_dir = make_plugin("openlark", kind="channel", cargo=True)
-        conn_dir = make_plugin("openlark-connector", kind="connector", cargo=False)
-        git(root, "add", "-A")
-        git(root, "commit", "-m", "feat(openlark): add openlark pair (#10)")
-        mark_released("openlark", "0.1.3")
-        mark_released("openlark-connector", "0.1.3")
-        assert json.loads(run(root, "plan")) == []
-
-        # touching only plugins/openlark/ releases BOTH at 0.1.4
-        (ol_dir / "src.txt").write_text("fix\n")
-        git(root, "add", "-A")
-        git(root, "commit", "-m", "fix(openlark): fix shared parser (#11)")
-        plan = json.loads(run(root, "plan"))
-        assert [(p["id"], p["version"], p["bump"]) for p in plan] == [
-            ("openlark", "0.1.4", "patch"),
-            ("openlark-connector", "0.1.4", "patch"),
-        ], plan
-        mark_released("openlark", "0.1.4")
-        mark_released("openlark-connector", "0.1.4")
-
-        # touching only plugins/openlark-connector/ releases BOTH at 0.2.0
-        (conn_dir / "README.md").write_text("new feature\n")
-        git(root, "add", "-A")
-        git(root, "commit", "-m", "feat(openlark-connector): add domain ops (#12)")
-        plan = json.loads(run(root, "plan"))
-        assert [(p["id"], p["version"], p["bump"]) for p in plan] == [
-            ("openlark", "0.2.0", "minor"),
-            ("openlark-connector", "0.2.0", "minor"),
-        ], plan
 
         # shallow-clone guard: missing tag when steve-store.json already has a higher version fails loudly
         idx = json.loads((root / "steve-store.json").read_text())
@@ -606,42 +549,6 @@ def test_plan_resume_self_heal() -> None:
         set_index_version("echo", "0.3.1")
         assert json.loads(run(root, "plan")) == []
 
-        # 4. Shared Cargo pair half-published: openlark tagged 0.2.0, openlark-connector still at 0.1.3,
-        #    index still at 0.1.3, no commits after openlark-v0.2.0 -> both resume at 0.2.0 (not bumped to 0.3.0!).
-        ol_dir = make_plugin("openlark", kind="channel", cargo=True)
-        make_plugin("openlark-connector", kind="connector", cargo=False)
-        git(root, "add", "-A")
-        git(root, "commit", "-m", "feat(openlark): add pair (#10)")
-        git(root, "tag", "openlark-v0.1.3")
-        git(root, "tag", "openlark-connector-v0.1.3")
-        set_index_version("openlark", "0.1.3")
-        set_index_version("openlark-connector", "0.1.3")
-        assert json.loads(run(root, "plan")) == []
-
-        (ol_dir / "src.txt").write_text("v0.2.0\n")
-        git(root, "add", "-A")
-        git(root, "commit", "-m", "feat(openlark): add history window (#11)")
-        git(root, "tag", "openlark-v0.2.0")
-
-        plan = json.loads(run(root, "plan"))
-        assert [(p["id"], p["version"], p["previous"], p["bump"]) for p in plan] == [
-            ("openlark", "0.2.0", "0.1.3", "resume"),
-            ("openlark-connector", "0.2.0", "0.1.3", "resume"),
-        ], plan
-        assert all("add history window (#11)" in p["changelog"] for p in plan), plan
-
-        # Once sibling tag is also present while index is still 0.1.3, still resumes cleanly at 0.2.0.
-        git(root, "tag", "openlark-connector-v0.2.0")
-        plan = json.loads(run(root, "plan"))
-        assert [(p["id"], p["version"], p["previous"], p["bump"]) for p in plan] == [
-            ("openlark", "0.2.0", "0.1.3", "resume"),
-            ("openlark-connector", "0.2.0", "0.1.3", "resume"),
-        ], plan
-
-        set_index_version("openlark", "0.2.0")
-        set_index_version("openlark-connector", "0.2.0")
-        assert json.loads(run(root, "plan")) == []
-
 
 def test_plan_github_api_mock() -> None:
     prs: dict[int, dict] = {}
@@ -794,7 +701,7 @@ def test_plan_github_api_mock() -> None:
 
 def main() -> None:
     test_manifest_package_index_and_local()
-    test_cargo_placeholder_and_shared_version_check()
+    test_cargo_placeholder_and_provider_contract_check()
     test_lint()
     test_extract_release_note_and_trailers()
     test_plan_git_semver_and_shared_cargo()

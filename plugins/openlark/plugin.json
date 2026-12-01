@@ -2,11 +2,11 @@
   "id": "openlark",
   "name": {"en": "Feishu / Lark as you", "zh-CN": "飞书（以你的身份）"},
   "summary": {
-    "en": "Read and write Feishu / Lark as the signed-in person, not as a bot, through an openlark-gateway you run yourself.",
-    "zh-CN": "通过你自己运行的 openlark-gateway，以登录者本人而不是机器人的身份读写飞书。"
+    "en": "Unified Feishu / Lark provider (IM via channel.v2, Calendar via calendar.v1, and read-only multi-domain workplace ops) running as the signed-in person over a single openlark-gateway connection.",
+    "zh-CN": "统一飞书 Provider 插件（IM channel.v2、日历 calendar.v1 与只读多域办公能力），以登录者本人身份通过单条 openlark-gateway 连接运行。"
   },
-  "kind": "channel",
-  "contract": 1,
+  "kind": "provider",
+  "contract": 2,
   "entry": "bin/steve-plugin-openlark",
   "homepage": "https://github.com/Infranite/steve-extensions/tree/main/plugins/openlark",
   "config": [
@@ -23,8 +23,8 @@
       "key": "gateway_token",
       "label": {"en": "Gateway credential", "zh-CN": "网关凭据"},
       "hint": {
-        "en": "Create with `openlark-gateway cred create`. Credential scopes grant methods; the gateway's `[safety] writes` sets target restrictions (`open` removes them). Steve Hub permissions are separate.",
-        "zh-CN": "用 `openlark-gateway cred create` 创建。凭据的 scope 决定可调用的方法；网关的 `[safety] writes` 决定可写的目标（`open` 解除目标限制）。Steve Hub 权限单独管理。"
+        "en": "Create with `openlark-gateway cred create`. Grant IM (`messages.*`, `chats.read`, `reactions.write`), `calendar.read`, and optional read scopes. Steve Hub permissions are separate.",
+        "zh-CN": "用 `openlark-gateway cred create` 创建。授予 IM、calendar.read 及所需只读域权限；Steve Hub 权限单独管理。"
       },
       "secret": true,
       "required": true

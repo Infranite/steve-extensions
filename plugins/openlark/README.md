@@ -1,145 +1,43 @@
-# openlark: Feishu / Lark as you
+# openlark: Feishu / Lark unified provider (as you)
 
-`steve-plugin-openlark` lets a [Steve](https://github.com/Infranite/steve) Hub read and write Feishu / Lark as the person who is signed in, not as a bot. It is a bridge between two protocols:
+`steve-plugin-openlark` is a unified [Steve](https://github.com/Infranite/steve) `provider` plugin (`contract: 2`) that lets a Steve Hub interact with Feishu / Lark as the signed-in person (not a bot) through a single `openlark-gateway` connection.
 
-- towards the Hub it is a channel service: a server of Steve's external channel protocol v1 (WebSocket JSON-RPC, and attachments over HTTP on the same address);
-- towards Lark it is a client of an openlark-gateway (openlark-protocol v0), the program that holds the signed-in session.
+One process and one gateway connection serve all coexisting profiles:
 
-One process bridges one gateway credential, which is one signed-in user. The plugin keeps no Lark session and no message store of its own: it translates.
+- **IM (`channel.v2`)** — real-time messages, edits, recalls, reactions, system notices, rich text (`post`), cards, attachments, time-anchored history, and optional threads/forward expansion/search.
+- **Calendar (`calendar.v1`)** — `cal.calendars.list`, `cal.events.list`, `cal.events.get` over `profile.call`.
+- **Workspace ops (`workspace_ops.v1`)** — 57 read-only operations across search, docs/wiki/drive, tasks, meetings/minutes, approvals, mail, OKR, and org/teams over `profile.call`.
 
-## What it needs
+All Feishu-specific mapping (emoji keys, rich-text `post` / `@_user_N` mention resolution, card extraction, system notice classification, member counts, and gateway error taxonomy) lives inside this plugin so Steve Hub and the Web UI stay platform-agnostic.
 
-- An openlark-gateway that you run and have signed in to, reachable from the machine the plugin runs on. The plugin builds and is tested without one; it only needs one to do anything useful.
-- A credential of that gateway (`openlark-gateway cred create`). Its scopes control which operations Steve can request; the gateway's separate write policy controls which targets those requests may affect. See [What Steve gets](#what-steve-gets).
-- A Rust toolchain (1.99 or later) to build it.
+## Transport & Startup
 
-## Build
+The plugin supports two Hub transports:
 
-```
-cd plugins/openlark
-cargo build --release
-```
+1. **Managed Unix Domain Socket (`channel.v2` default)** — speaks NDJSON JSON-RPC 2.0 + `SMV2` binary media over `STEVE_PLUGIN_SOCK` (`0600` permissions), receiving configuration and secrets in memory over `stdin` (`StartupBootstrap`, zero plaintext secret files on disk) or via `STEVE_PLUGIN_CONFIG` (including fd pipes such as `/dev/fd/3`).
+2. **Loopback WebSocket + HTTP `/v2/media`** — serves `ws://127.0.0.1:<port>/ws` and `http://127.0.0.1:<port>/v2/media` using `STEVE_PLUGIN_LISTEN` and `STEVE_PLUGIN_TOKEN_FILE` (strictly loopback-only without TLS), suitable for standalone runs and `steve-channel-conformance --ws` smoke checks.
 
-The binary is `target/release/steve-plugin-openlark`. The plugin is its own Cargo workspace with exactly pinned dependencies; it depends on nothing outside this directory.
-
-## Run
-
-Every setting is an environment variable with an equivalent flag.
-
-| Variable | Flag | What it is |
+| Variable | Flag | Description |
 |---|---|---|
-| `STEVE_PLUGIN_LISTEN` | `--listen` | The address to serve the Hub on, `127.0.0.1:<port>` (or `[::1]:<port>`). Port `0` picks a free one. |
-| `STEVE_PLUGIN_TOKEN_FILE` | `--token-file` | A file holding the bearer token the Hub must present: 16 to 4096 printable ASCII characters. |
-| `STEVE_PLUGIN_CONFIG` | `--config` | A JSON file with the plugin's settings, below. |
-| `STEVE_PLUGIN_DATA` | `--data` | A directory the plugin may write its state to. It is created when missing. |
-| `STEVE_PLUGIN_SUPERVISED` | `--supervised` | Set to `1` by a Hub that starts the plugin itself, see [Under the Hub](#under-the-hub). |
+| `STEVE_PLUGIN_SOCK` | `--unix-sock` | Unix Domain Socket path for NDJSON + `SMV2` media. |
+| `STEVE_PLUGIN_LISTEN` | `--listen` | Loopback address `127.0.0.1:<port>` (or `[::1]:<port>`) for WS + `/v2/media`. |
+| `STEVE_PLUGIN_TOKEN_FILE` | `--token-file` | Bearer token file (16–4096 printable ASCII chars) when using `--listen`. |
+| `STEVE_PLUGIN_CONFIG` | `--config` | JSON file or pipe holding `gateway_url` and `gateway_token`. |
+| `STEVE_PLUGIN_DATA` | `--data` | Directory for durable plugin state (`state.json`, `idempotency-v2.json`). |
+| `STEVE_PLUGIN_BOOTSTRAP_STDIN` | `--bootstrap-stdin` | Read a single `StartupBootstrap` JSON line from stdin and exit on stdin EOF. |
+| `STEVE_PLUGIN_SUPERVISED` | `--supervised` | Exit cleanly when stdin reaches EOF (Hub process watchdog). |
 
-The config file is a flat JSON object of string values:
+## Capability Honesty
 
-```json
-{"gateway_url": "ws://127.0.0.1:<gateway port>", "gateway_token": "<the gateway credential>"}
+Every capability in `ChannelHello.capabilities` and every profile in `ChannelHello.profiles` is gated dynamically by `gateway.features ∩ credential.scopes ∩ write_mode ∩ enabled_capabilities`. Unsupported operations reject with typed `ChannelErrorCode::CapabilityUnsupported` or `WriteForbidden` without side effects.
+
+## Tests & Conformance
+
+```bash
+cd plugins/openlark
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
-`gateway_url` is the gateway's address; a path in front of the gateway's own routes (a reverse proxy) is kept. `ws://` and `http://` are accepted only for a gateway on the same machine, because the credential would cross the network in the clear otherwise; use `wss://` or `https://` for a gateway elsewhere.
-
-By hand:
-
-```
-umask 077
-mkdir -p ~/.local/state/steve-plugin-openlark
-head -c 32 /dev/urandom | base64 | tr -d '=+/' > ~/.local/state/steve-plugin-openlark/token
-$EDITOR ~/.local/state/steve-plugin-openlark/config.json
-
-steve-plugin-openlark \
-  --listen 127.0.0.1:7801 \
-  --token-file ~/.local/state/steve-plugin-openlark/token \
-  --config ~/.local/state/steve-plugin-openlark/config.json \
-  --data ~/.local/state/steve-plugin-openlark/data
-```
-
-The paths and the port are examples; any will do. Both files hold a secret, so keep them readable by you only.
-
-What to expect of the process:
-
-- **It serves the Hub at `ws://127.0.0.1:<port>/ws`**, and attachments at `http://127.0.0.1:<port>/v1/media/<key>`. On start it logs `serving the Hub on ws://127.0.0.1:<port>/ws`, which is how a caller that asked for port `0` learns the port.
-- **Loopback only.** The plugin serves without TLS, so it refuses to listen on anything but a loopback address. To reach it from a Hub on another machine, put it behind something that adds TLS; the plugin does not do that itself.
-- **Logs go to standard error** and never contain either token. `RUST_LOG` may name a level (`error`, `warn`, `info`, `debug`, `trace`) for the plugin's own lines; the libraries under it stay at `info`.
-- **It stops on SIGTERM or SIGINT** with exit code 0, after closing the Hub's connections.
-- **It exits with a non-zero code** when it cannot start: an address it may not or cannot listen on, a token or config file it cannot read or use, a data directory it cannot write to. The reason is the last line on standard error.
-- **A gateway that is away, or that refuses the credential, does not end it.** The plugin keeps trying, and tells the Hub through the protocol: the upstream is `down`, or the session is `expired` with the detail `gateway_credential_refused`. When the gateway returns or the credential is accepted again, it recovers on its own.
-
-### Under the Hub
-
-A Hub that starts the plugin itself sets `STEVE_PLUGIN_SUPERVISED=1` (or passes `--supervised`) and holds the plugin's standard input open. The plugin then exits, cleanly and with code 0, as soon as standard input reaches end of file: that is how it learns the Hub is gone, so it never outlives the Hub while holding the port.
-
-Without that setting standard input is ignored. A plugin started by hand, under `nohup` or under a service manager sees end of file at once and keeps running. An empty value, `0` or `false` leave the setting off.
-
-### State
-
-The data directory holds three small files, none with a secret:
-
-- `state.json`: who is signed in and what the credential offers, so that the plugin can answer the Hub's hello after a restart while the gateway is away. The gateway's write mode is never cached.
-- `chats.json`: the id each chat was first announced under, so that a chat keeps one id for good;
-- `idempotency.json`: the results of the writes of the last 48 hours, so that a write the Hub retries is not sent twice, also across a restart.
-
-Deleting the directory is safe while the plugin is stopped. The Hub then reads recent history again, and a group whose shared id the gateway did not know earlier may appear as a new chat.
-
-## Connect it in Steve
-
-Steve's plugin store starts the plugin and connects it for you. By hand, start the plugin as above, then in Steve open **Connect · External channel** and enter:
-
-- the address `ws://127.0.0.1:<port>/ws`;
-- the token from the token file.
-
-The Hub says hello, asks the plugin who is signed in, and the connection becomes yours. The plugin's hello names its platform (`feishu`), so a Hub that knows it lists the connection under 飞书 / Lark, as 代你处理 on your own account; it needs no Feishu bot there and works beside one. An older Hub lists it under 其他聊天工具. Steve's [deployment guide](https://github.com/Infranite/steve/blob/main/docs/deployment.md#an-external-channel-service) describes the Hub's side.
-
-## What Steve gets
-
-The plugin announces only what the gateway and the credential can really serve.
-
-| Credential scope | Steve can |
-|---|---|
-| `chats.read` | look up a chat's kind and name |
-| `messages.read` | receive new messages, edits and recalls as they happen; read a message by id; read a chat's history over a stretch of time; download attachments |
-| `messages.send` | send and reply as you, with mentions |
-| `messages.recall` | recall a message you sent |
-| `reactions.write` | add and remove the three reactions Steve uses for its own state: 👀, ✅ and ❌ |
-| `people.read` | look up a person's name, mail address and avatar |
-
-A write method is advertised only when the gateway advertises its supporting feature and the credential has the matching scope. The Hub sees `forbidden` when no write method is advertised, and `allowed` only when at least one is advertised and the connected gateway has a usable Lark session and explicitly reports `write_mode: "open"` in `hello`. With write methods but no such confirmation, the Hub sees `restricted`: this includes `self` (the gateway default), `allowlist`, a missing or unknown mode, a disconnected gateway, and an expired or locked session. If the gateway refuses a particular target, the plugin still reports `target_forbidden` to Steve.
-
-### Configure write targets at the gateway
-
-To deliberately remove the gateway's target restrictions, edit the configuration used by the **gateway** (by default `gateway.toml` in its data directory), not the plugin or the Steve Hub:
-
-```toml
-[safety]
-writes = "open"
-```
-
-If switching from `allowlist`, remove `chats` from the same section. Restart the gateway and reconnect so its new `hello` can report the effective mode. Prefer `self` (writes affecting only the signed-in user) or `allowlist` (which also permits writes in configured chats) when those modes suffice.
-
-This setting applies to every credential on that gateway, but does not grant any scopes: a read-only credential remains read-only. Lark's permissions and method-specific checks still apply. Steve Hub permissions and approvals are separate; Hub settings cannot override the gateway's scopes or target policy, and setting `open` does not bypass Hub checks.
-
-## What is not supported
-
-These are limits of gateway v0 or of this bridge, not settings.
-
-- **No list of chats and no member lists.** A chat becomes known to Steve when a message arrives in it.
-- **No platform message ids.** Messages are identified by the gateway's own ids. A reply names its parent by that id, which Steve can follow for messages that came through this plugin.
-- **Direct chats, and a group in its first minute, are known by the gateway's chat id**, not by the shared `oc_…` id. A chat keeps the id it was first announced under.
-- **Time-anchored history requires gateway `history_time.v1`.** Initial time-range queries anchor directly via the gateway's time-location capability and subsequent pages follow the gateway's cursors without bounded backward scans. Replies inside a thread are not part of a chat's history at the gateway.
-- **People are looked up by the gateway's user id only**, not by mail address. The organisation is the first department path of a person's profile card, when the card shows one; a job title is never known (Lark's profile card has none to give). Only the signed-in user carries a `union_id`.
-- **Cards are read as text:** the header title, then the body as Lark renders it for plain clients. Buttons and other controls are not part of it. Other message types the gateway cannot read yet (system notices, polls, shared events, forwarded bundles…) arrive with a short label such as `[poll]`.
-- **Text only when writing.** No editing, no attachments to upload, no cards; other emoji than the three above are refused.
-- **No read state.**
-- **What the gateway misses, the plugin cannot know.** When the gateway says it discarded changes, the plugin tells Steve which stretch of time to read again. Messages the gateway itself never saw are not reported by anyone.
-
-## Tests
-
-```
-cargo test
-cargo clippy --all-targets
-```
-
-The tests need no gateway and no network: they start the bridge against a fake gateway inside the test process (`tests/common/mod.rs`) and drive it the way the Hub does, through the conformance checklist and test vectors of the external channel protocol. `tests/process.rs` starts the real binary for the run contract above.
+Tests run hermetically against an in-process mock `openlark-gateway` (zero real Feishu traffic or private infrastructure) and execute the full `steve-channel-conformance` suite (in-process, over Unix socket / WS wire, and via the standalone `steve-channel-conformance` CLI).

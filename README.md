@@ -14,8 +14,7 @@ Installing a plugin runs its program as the Hub's user. What is installed is the
 
 | Plugin | Kind | What it does |
 |---|---|---|
-| [`openlark`](plugins/openlark) | channel | Feishu / Lark as you (IM messages and threads), through an openlark-gateway you run yourself. |
-| [`openlark-connector`](plugins/openlark-connector) | connector | Feishu / Lark Calendar (`calendar.v1`) and read-only multi-domain ops (search, docs, tasks, meetings, approval, mail, okr, org) as you, through the same openlark-gateway. |
+| [`openlark`](plugins/openlark) | provider | Unified Feishu / Lark provider (IM `channel.v2`, Calendar `calendar.v1`, and read-only multi-domain workplace ops) running as you through a single openlark-gateway connection. |
 
 ## Layout
 

@@ -1,1218 +1,1015 @@
-//! What the end-to-end tests run against: an in-process fake of the gateway (the part of
-//! openlark-protocol v0 the bridge calls), the bridge itself on a loopback port, and a small
-//! client that speaks the external channel protocol the way the Hub does.
+//! Hermetic in-process mock `openlark-gateway` (`openlark/0`) + `ConformanceHarness`
+//! using 100% synthetic mock data (zero network or real Feishu dependencies).
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::Router;
-use axum::body::Body;
-use axum::extract::ws::{CloseFrame, Message as AxMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::body::Bytes;
+use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use steve_plugin_openlark::config::{Mode, Settings, Timing, endpoints};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
-use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::{self, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use steve_channel_api::{
+    AuthState, ChannelError, ChannelErrorCode, ContentBlock, DeleteReason, EmojiRef, ErrorDetail, ForwardExpandRef,
+    ForwardedBundle, GapScope, InlineNode, MentionTarget, MessageContent, MessageLocator, ReactionOp, RemoteSpaceId,
+    StreamGapReason, SyncCursor, SystemNoticeEvent, SystemNoticeKind, ThreadId, TimestampMs, WritePolicy,
+};
+use steve_channel_conformance::ConformanceHarness;
+use steve_plugin_openlark::config::{Endpoints, Settings, Timing};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, mpsc};
+use zeroize::Zeroizing;
 
-pub const GW_TOKEN: &str = "olk_test_credential_0001";
-pub const HUB_TOKEN: &str = "hub-token-0123456789";
-pub const ME: &str = "100";
-pub const GRACE: &str = "9";
-pub const TENANT: &str = "t1";
-/// The group of the default world, by its gateway id and by its shared id.
-pub const GROUP: &str = "7";
-pub const GROUP_OC: &str = "oc_7design";
-/// The direct chat of the default world; the gateway has no shared id for it.
-pub const DM: &str = "8";
+pub const GW_TOKEN: &str = "olk_mock_gateway_token_0123456789";
+pub const HUB_TOKEN: &str = "hub_mock_channel_v2_token_0123456789";
+pub const ME: &str = "u_self_100";
+pub const PEER: &str = "u_peer_200";
+pub const TENANT_ID: &str = "acme";
+pub const TENANT_NAME: &str = "Acme Labs";
+pub const SPACE_ID: &str = "chat_eng_1";
 
-pub fn now_ms() -> i64 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
-    i64::try_from(since.as_millis()).unwrap()
+#[derive(Clone)]
+pub struct StoredMedia {
+    pub bytes: Vec<u8>,
+    pub mime: String,
 }
 
-// ---------------------------------------------------------------------------------------------
-// The fake gateway
-// ---------------------------------------------------------------------------------------------
-
-/// A gateway error: its `data.code` and, for `rate_limited`, the wait.
-pub type Fail = (String, Option<u64>);
-
-fn fail(code: &str) -> Fail {
-    (code.to_string(), None)
+#[derive(Clone)]
+pub struct GatewayFault {
+    pub code: String,
+    pub retry_after_ms: Option<u64>,
+    pub scope: Option<String>,
 }
 
-pub struct Media {
-    pub status: u16,
-    pub content_type: Option<&'static str>,
-    pub body: Vec<u8>,
-    /// Sent without a length.
-    pub chunked: bool,
-    pub location: Option<&'static str>,
-}
-
-impl Media {
-    pub fn file(content_type: &'static str, body: &[u8]) -> Media {
-        Media { status: 200, content_type: Some(content_type), body: body.to_vec(), chunked: false, location: None }
-    }
-
-    pub fn status(status: u16) -> Media {
-        Media { status, content_type: None, body: Vec::new(), chunked: false, location: None }
-    }
-}
-
-/// Everything the fake gateway knows; tests script it directly.
-pub struct World {
-    pub token: String,
-    pub revoked: bool,
-    /// `ok`, `expired` or `locked`.
-    pub session: String,
-    /// Whether hello names the signed-in user.
-    pub hello_user: bool,
-    pub me: String,
-    pub tenant: String,
-    pub scopes: Vec<String>,
+pub struct GatewayState {
     pub features: Vec<String>,
-    /// `None` models a gateway that omits the mode from hello.
+    pub scopes: Vec<String>,
     pub write_mode: Option<String>,
-    pub push_connected: bool,
-    pub users: BTreeMap<String, Value>,
-    pub chats: BTreeMap<String, Value>,
-    /// How many more `chats.get` answers leave a chat's shared id out.
-    pub oc_missing: HashMap<String, usize>,
-    /// Every message, in the order of creation.
-    pub messages: Vec<Value>,
-    /// Indices in a chat's message slice omitted from `messages.history` (simulating recalled/deleted holes).
-    pub history_holes: HashSet<usize>,
-    next_id: u64,
-    /// The changes still kept, oldest first.
-    pub journal: Vec<Value>,
-    pub head: u64,
-    /// How many changes one `changes.batch` carries at most.
-    pub batch_max: usize,
-    pub acks: Vec<u64>,
-    idem: HashMap<String, (String, Value)>,
-    /// Chats the write policy refuses.
-    pub forbidden_chats: HashSet<String>,
-    pub reactions: Vec<(String, String)>,
-    /// Methods that fail, and how.
-    pub fail: HashMap<String, Fail>,
-    /// Every request received, hello included.
-    pub calls: Vec<(String, Value)>,
-    pub media: HashMap<String, Media>,
-    pub calendars: Vec<Value>,
-    pub calendar_events: Vec<Value>,
-    pub calendar_event_details: HashMap<String, Value>,
-    pub failed_calendars: Vec<String>,
-    /// Scripted responses for multi-domain read RPCs (`method -> result JSON`).
-    pub rpc_results: HashMap<String, Value>,
-    /// Optional artificial RPC latency for testing concurrency.
-    pub delay: Duration,
+    pub session: String,
+    pub chats: HashMap<String, Value>,
+    pub members: HashMap<String, Vec<Value>>,
+    pub messages: HashMap<String, Value>,
+    pub forwards: HashMap<String, Value>,
+    pub media: HashMap<String, StoredMedia>,
+    pub custom_rpc: HashMap<String, Value>,
+    pub rpc_calls: Vec<(String, Value)>,
+    pub send_faults: VecDeque<GatewayFault>,
+    pub revoked_self: bool,
+    pub subscribers: Vec<mpsc::UnboundedSender<Value>>,
+    next_msg: u64,
+    next_seq: u64,
+    next_media: u64,
+    next_ts: i64,
 }
 
-impl World {
-    fn new() -> World {
-        let users = BTreeMap::from([
-            (
-                ME.to_string(),
-                json!({"id": ME, "name": "Ada", "email": "Ada@Example.com", "union_id": "on_ada", "tenant_id": TENANT}),
-            ),
-            (
-                GRACE.to_string(),
-                json!({"id": GRACE, "name": "Grace", "email": "grace@example.com", "tenant_id": TENANT}),
-            ),
-            ("50".to_string(), json!({"id": "50", "name": "Helper", "kind": "bot", "tenant_id": TENANT})),
-        ]);
-        let chats = BTreeMap::from([
-            (
-                GROUP.to_string(),
-                json!({"id": GROUP, "oc": GROUP_OC, "kind": "group", "name": "Design", "external": false}),
-            ),
-            (DM.to_string(), json!({"id": DM, "kind": "p2p", "name": "Grace"})),
-        ]);
-        let all = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        World {
-            token: GW_TOKEN.to_string(),
-            revoked: false,
-            session: "ok".into(),
-            hello_user: true,
-            me: ME.into(),
-            tenant: TENANT.into(),
-            scopes: all(&[
-                "chats.read",
-                "messages.read",
-                "messages.send",
-                "messages.recall",
-                "reactions.write",
-                "people.read",
-            ]),
-            features: all(&[
-                "changes.v1",
-                "im.v1",
-                "history_time.v1",
-                "recall.v1",
-                "media.v1",
-                "org.v1",
-                "push_status.v1",
-            ]),
-            write_mode: None,
-            push_connected: true,
-            users,
-            chats,
-            oc_missing: HashMap::new(),
-            messages: Vec::new(),
-            history_holes: HashSet::new(),
-            next_id: 500,
-            journal: Vec::new(),
-            head: 0,
-            batch_max: 100,
-            acks: Vec::new(),
-            idem: HashMap::new(),
-            forbidden_chats: HashSet::new(),
-            reactions: Vec::new(),
-            fail: HashMap::new(),
-            calls: Vec::new(),
-            media: HashMap::new(),
-            calendars: Vec::new(),
-            calendar_events: Vec::new(),
-            calendar_event_details: HashMap::new(),
-            failed_calendars: Vec::new(),
-            rpc_results: HashMap::new(),
-            delay: Duration::ZERO,
-        }
-    }
-
-    /// The sender as a message carries it: the gateway gives only the id, name and kind there.
-    fn sender(&self, id: &str) -> Value {
-        let mut s = json!({"id": id});
-        if let Some(u) = self.users.get(id) {
-            for key in ["name", "kind"] {
-                if let Some(v) = u.get(key) {
-                    s[key] = v.clone();
-                }
-            }
-        }
+impl GatewayState {
+    pub fn full() -> Self {
+        let mut s = Self::minimal();
+        s.features = vec![
+            "im.v1",
+            "changes.v1",
+            "history_time.v1",
+            "media.v1",
+            "media_upload.v1",
+            "recall.v1",
+            "edit.v1",
+            "threads.v1",
+            "forward_expand.v1",
+            "reaction_events.v1",
+            "chats_list.v1",
+            "chat_members.v1",
+            "cred.v1",
+            "calendar.v1",
+            "search.v1",
+            "docs.v1",
+            "tasks.v1",
+            "meetings.v1",
+            "approval.v1",
+            "mail.v1",
+            "okr.v1",
+            "org.v1",
+            "push_status.v1",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        s.scopes = vec![
+            "chats.read",
+            "messages.read",
+            "messages.send",
+            "messages.recall",
+            "reactions.write",
+            "calendar.read",
+            "search.read",
+            "docs.read",
+            "tasks.read",
+            "meetings.read",
+            "approvals.read",
+            "mail.read",
+            "okr.read",
+            "people.read",
+            "org.read",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        s.write_mode = Some("open".to_string());
         s
     }
 
-    /// Stores a text message without telling the journal.
-    pub fn store(&mut self, chat: &str, sender: &str, text: &str, created_ms: i64) -> Value {
-        self.next_id += 1;
-        let m = json!({"id": self.next_id.to_string(), "chat": chat, "sender": self.sender(sender),
-            "created_ms": created_ms, "content": {"type": "text", "text": text}, "mentions": []});
-        self.messages.push(m.clone());
-        m
-    }
-
-    pub fn message(&self, id: &str) -> Option<&Value> {
-        self.messages.iter().find(|m| m["id"] == id)
-    }
-
-    fn earliest(&self) -> u64 {
-        self.journal.first().and_then(|c| c["seq"].as_u64()).unwrap_or(0)
-    }
-
-    /// Discards every change up to and including `seq`.
-    pub fn prune_through(&mut self, seq: u64) {
-        self.journal.retain(|c| c["seq"].as_u64().unwrap() > seq);
-    }
-
-    pub fn called(&self, method: &str) -> Vec<Value> {
-        self.calls.iter().filter(|(m, _)| m == method).map(|(_, p)| p.clone()).collect()
-    }
-}
-
-pub struct Fake {
-    world: Mutex<World>,
-    head: watch::Sender<u64>,
-    kick: watch::Sender<u64>,
-}
-
-impl Fake {
-    pub fn w(&self) -> MutexGuard<'_, World> {
-        self.world.lock().unwrap()
-    }
-
-    /// Appends a change to the journal and tells every subscriber. Returns its position.
-    pub fn append(&self, mut change: Value) -> u64 {
-        let seq = {
-            let mut w = self.w();
-            w.head += 1;
-            change["seq"] = w.head.into();
-            let seq = w.head;
-            w.journal.push(change);
-            seq
-        };
-        self.head.send_replace(seq);
-        seq
-    }
-
-    pub fn notify(&self) {
-        let head = self.w().head;
-        self.head.send_replace(head);
-    }
-
-    /// A message somebody posts now: stored and journaled. Returns the message.
-    pub fn post(&self, chat: &str, sender: &str, text: &str) -> Value {
-        self.post_at(chat, sender, text, now_ms())
-    }
-
-    pub fn post_at(&self, chat: &str, sender: &str, text: &str, created_ms: i64) -> Value {
-        let (m, mine) = {
-            let mut w = self.w();
-            let m = w.store(chat, sender, text, created_ms);
-            (m, sender == w.me)
-        };
-        self.append(json!({"kind": "message", "op": "upsert", "message": m, "mine": mine, "at_ms": created_ms}));
-        m
-    }
-
-    /// Closes every open agent connection.
-    pub fn kick(&self) {
-        self.kick.send_modify(|n| *n += 1);
-    }
-
-    /// Withdraws the credential: open connections end with 4401 and new ones get 401.
-    pub fn revoke(&self) {
-        self.w().revoked = true;
-        self.kick();
-    }
-
-    fn handle(&self, conn: &mut ConnState, method: &str, p: &Value) -> Result<Value, Fail> {
-        let mut w = self.w();
-        w.calls.push((method.to_string(), p.clone()));
-        if let Some(f) = w.fail.get(method) {
-            return Err(f.clone());
-        }
-        let invalid = || fail("invalid");
-        // the real gateway refuses a field it does not know
-        let keys = |allowed: &[&str]| match p.as_object() {
-            Some(o) if o.keys().all(|k| allowed.contains(&k.as_str())) => Ok(()),
-            _ => Err(invalid()),
-        };
-        let text = |key: &str| p.get(key).and_then(Value::as_str).map(str::to_string).ok_or_else(invalid);
-        if method == "hello" {
-            keys(&["protocol", "client", "capabilities"])?;
-            if p["protocol"] != "openlark/0" {
-                return Err(invalid());
-            }
-            conn.hello = true;
-            conn.changes = p["capabilities"]["changes"] == true;
-            let mut account = json!({"tenant": {"id": w.tenant}, "session": w.session});
-            if w.hello_user {
-                account["user"] = w.sender(&w.me);
-            }
-            let mut hello = json!({"protocol": "openlark/0", "gateway": {"name": "fake-gateway", "version": "0"},
-                "account": account, "scopes": w.scopes, "features": w.features, "limits": {}});
-            if let Some(mode) = &w.write_mode {
-                hello["write_mode"] = json!(mode);
-            }
-            return Ok(hello);
-        }
-        if !conn.hello {
-            return Err(invalid());
-        }
-        let need =
-            |w: &World, scope: &str| if w.scopes.iter().any(|s| s == scope) { Ok(()) } else { Err(fail("scope")) };
-        match method {
-            "push.status" => {
-                keys(&[])?;
-                need(&w, "messages.read")?;
-                return Ok(json!({"connected": w.push_connected}));
-            }
-            "changes.subscribe" => {
-                keys(&["after", "from_head", "kinds"])?;
-                let kinds: Vec<String> = p
-                    .get("kinds")
-                    .and_then(Value::as_array)
-                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                    .unwrap_or_default();
-                if kinds.is_empty() || kinds.iter().any(|k| matches!(k.as_str(), "message" | "chat" | "reaction")) {
-                    need(&w, "messages.read")?;
-                }
-                if kinds.iter().any(|k| k == "calendar") {
-                    need(&w, "calendar.read")?;
-                }
-                if !conn.changes {
-                    return Err(invalid());
-                }
-                let after = if p["from_head"] == true { w.head } else { p["after"].as_u64().unwrap_or(0) };
-                if after > w.head {
-                    return Err(invalid());
-                }
-                conn.kinds = kinds;
-                conn.sent = Some(after);
-                return Ok(json!({"after": after, "head": w.head, "earliest": w.earliest()}));
-            }
-            "changes.ack" => {
-                keys(&["seq"])?;
-                w.acks.push(p["seq"].as_u64().ok_or_else(invalid)?);
-                return Ok(json!({}));
-            }
-            _ => {}
-        }
-        // everything else needs the Lark session
-        if w.session != "ok" {
-            return Err(fail("session"));
-        }
-        match method {
-            "me.get" => {
-                keys(&[])?;
-                Ok(json!({"user": w.users[&w.me], "tenant": {"id": w.tenant}}))
-            }
-            "chats.get" => {
-                keys(&["chat"])?;
-                need(&w, "chats.read")?;
-                let id = text("chat")?;
-                let mut chat = w.chats.get(&id).cloned().ok_or_else(|| fail("not_found"))?;
-                if let Some(left) = w.oc_missing.get_mut(&id).filter(|left| **left > 0) {
-                    *left -= 1;
-                    chat.as_object_mut().unwrap().remove("oc");
-                }
-                Ok(chat)
-            }
-            "chats.resolve" => {
-                keys(&["oc"])?;
-                need(&w, "chats.read")?;
-                let oc = text("oc")?;
-                w.chats.values().find(|c| c["oc"] == oc.as_str()).cloned().ok_or_else(|| fail("not_found"))
-            }
-            "messages.get" => {
-                keys(&["message"])?;
-                need(&w, "messages.read")?;
-                w.message(&text("message")?).cloned().ok_or_else(|| fail("not_found"))
-            }
-            "messages.history" => {
-                keys(&["chat", "before", "after", "at_ms", "at_direction", "limit"])?;
-                need(&w, "messages.read")?;
-                let chat = text("chat")?;
-                if !w.chats.contains_key(&chat) {
-                    return Err(fail("not_found"));
-                }
-                let has_param = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-                let modes = ["before", "after", "at_ms"].into_iter().filter(|k| has_param(k)).count();
-                if modes > 1 {
-                    return Err(invalid());
-                }
-                if has_param("at_direction") && !has_param("at_ms") {
-                    return Err(invalid());
-                }
-                let at_ms = match p.get("at_ms") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => {
-                        if !w.features.iter().any(|f| f == "history_time.v1") {
-                            return Err(invalid());
-                        }
-                        Some(v.as_i64().filter(|t| *t >= 0).ok_or_else(invalid)?)
-                    }
-                };
-                let at_direction = match p.get("at_direction") {
-                    None | Some(Value::Null) => "after",
-                    Some(v) => match v.as_str() {
-                        Some("after") => "after",
-                        Some("before") => "before",
-                        _ => return Err(invalid()),
-                    },
-                };
-                let all: Vec<&Value> = w.messages.iter().filter(|m| m["chat"] == chat.as_str()).collect();
-                let limit = usize::try_from(p["limit"].as_u64().unwrap_or(50)).unwrap().clamp(1, 100);
-                // a cursor is a position in the chat: `p<n>`
-                let position = |key: &str| match p.get(key) {
-                    None | Some(Value::Null) => Ok(None),
-                    Some(c) => {
-                        let n = c.as_str().and_then(|c| c.strip_prefix('p')).and_then(|n| n.parse::<usize>().ok());
-                        n.filter(|n| *n <= all.len()).map(Some).ok_or_else(invalid)
-                    }
-                };
-                let (start, end) = if let Some(at_ms) = at_ms {
-                    let split = all.partition_point(|m| m["created_ms"].as_i64().unwrap() < at_ms);
-                    if at_direction == "before" {
-                        (split.saturating_sub(limit), split)
-                    } else {
-                        (split, (split + limit).min(all.len()))
-                    }
-                } else {
-                    match (position("before")?, position("after")?) {
-                        (Some(_), Some(_)) => return Err(invalid()),
-                        (Some(before), None) => (before.saturating_sub(limit), before),
-                        (None, Some(after)) => (after, (after + limit).min(all.len())),
-                        (None, None) => (all.len().saturating_sub(limit), all.len()),
-                    }
-                };
-                let items: Vec<&Value> =
-                    (start..end).filter(|i| !w.history_holes.contains(i)).map(|i| all[i]).collect();
-                let mut page = json!({"items": items});
-                if start > 0 {
-                    page["prev"] = format!("p{start}").into();
-                }
-                if start < end && end < all.len() {
-                    page["next"] = format!("p{end}").into();
-                }
-                Ok(page)
-            }
-            "messages.send" | "messages.reply" => {
-                let reply = method == "messages.reply";
-                if reply {
-                    keys(&["message", "in_thread", "content", "mentions", "idempotency_key", "expected_sender"])?;
-                } else {
-                    keys(&["chat", "content", "mentions", "idempotency_key", "expected_sender"])?;
-                }
-                need(&w, "messages.send")?;
-                if p.get("expected_sender").and_then(Value::as_str).is_some_and(|e| e != w.me) {
-                    return Err(fail("sender_changed"));
-                }
-                let key = text("idempotency_key")?;
-                if key.is_empty() || key.len() > 64 || p["content"]["type"] != "text" {
-                    return Err(invalid());
-                }
-                let mut what = p.clone();
-                what.as_object_mut().unwrap().remove("idempotency_key");
-                let what = what.to_string();
-                match w.idem.get(&key) {
-                    Some((first, m)) if *first == what => return Ok(m.clone()),
-                    Some(_) => return Err(fail("conflict")),
-                    None => {}
-                }
-                let parent = if reply {
-                    Some(w.message(&text("message")?).cloned().ok_or_else(|| fail("not_found"))?)
-                } else {
-                    None
-                };
-                let chat = match &parent {
-                    Some(parent) => parent["chat"].as_str().unwrap().to_string(),
-                    None => text("chat")?,
-                };
-                if !w.chats.contains_key(&chat) {
-                    return Err(fail("not_found"));
-                }
-                if w.forbidden_chats.contains(&chat) {
-                    return Err(fail("forbidden"));
-                }
-                let me = w.me.clone();
-                let mut m = w.store(&chat, &me, p["content"]["text"].as_str().unwrap_or(""), now_ms());
-                if let Some(parent) = &parent {
-                    m["parent"] = parent["id"].clone();
-                    if p["in_thread"] == true {
-                        m["thread"] = parent.get("thread").filter(|t| !t.is_null()).unwrap_or(&parent["id"]).clone();
-                    }
-                }
-                if let Some(mentions) = p.get("mentions") {
-                    m["mentions"] = mentions.clone();
-                }
-                *w.messages.last_mut().unwrap() = m.clone();
-                w.idem.insert(key, (what, m.clone()));
-                w.head += 1;
-                let seq = w.head;
-                let created = m["created_ms"].clone();
-                w.journal.push(json!({"seq": seq, "kind": "message", "op": "upsert", "message": m, "mine": true, "at_ms": created}));
-                drop(w);
-                self.head.send_replace(seq);
-                Ok(m)
-            }
-            "messages.recall" => {
-                keys(&["message"])?;
-                need(&w, "messages.recall")?;
-                let id = text("message")?;
-                let m = w.messages.iter_mut().find(|m| m["id"] == id.as_str()).ok_or_else(|| fail("not_found"))?;
-                m["recalled"] = true.into();
-                Ok(json!({}))
-            }
-            "reactions.add" | "reactions.remove" => {
-                keys(&["message", "emoji"])?;
-                need(&w, "reactions.write")?;
-                let (message, emoji) = (text("message")?, text("emoji")?);
-                if w.message(&message).is_none() {
-                    return Err(fail("not_found"));
-                }
-                if method == "reactions.add" {
-                    w.reactions.push((message, emoji));
-                } else {
-                    w.reactions.retain(|r| *r != (message.clone(), emoji.clone()));
-                }
-                Ok(json!({}))
-            }
-            "people.batch" => {
-                keys(&["users"])?;
-                need(&w, "people.read")?;
-                if let Some(res) = w.rpc_results.get("people.batch") {
-                    return Ok(res.clone());
-                }
-                let ids: Vec<&str> =
-                    p["users"].as_array().ok_or_else(invalid)?.iter().filter_map(Value::as_str).collect();
-                let people: Vec<Value> = ids
-                    .iter()
-                    .filter_map(|id| w.users.get(*id))
-                    .map(|u| {
-                        // other people's open ids are not known to the gateway
-                        let mut person = u.clone();
-                        person.as_object_mut().unwrap().remove("union_id");
-                        person["avatar_url"] =
-                            format!("https://cdn.example.com/{}.png", u["id"].as_str().unwrap()).into();
-                        person
-                    })
-                    .collect();
-                let missing: Vec<&str> = ids.iter().copied().filter(|id| !w.users.contains_key(*id)).collect();
-                Ok(json!({"people": people, "missing": missing}))
-            }
-            // Grace's card names her departments; anyone else's lookup fails
-            "people.get" => {
-                keys(&["user", "chat"])?;
-                need(&w, "people.read")?;
-                if let Some(res) = w.rpc_results.get("people.get") {
-                    return Ok(res.clone());
-                }
-                match p["user"].as_str() {
-                    Some(GRACE) => Ok(json!({"person": w.users[GRACE], "profile": "ok", "departments": {"state": "ok",
-                        "paths": [{"accessible": true, "nodes": [{"id": "1", "name": "R&D"}, {"id": "2", "name": " Design "}]}]}})),
-                    _ => Err(fail("not_found")),
-                }
-            }
-            "calendar.calendars.list" => {
-                keys(&["fresh"])?;
-                need(&w, "calendar.read")?;
-                Ok(json!({"calendars": w.calendars}))
-            }
-            "calendar.events.list" => {
-                keys(&["start_ms", "end_ms", "calendars"])?;
-                need(&w, "calendar.read")?;
-                let start_ms = p["start_ms"].as_i64().ok_or_else(invalid)?;
-                let end_ms = p["end_ms"].as_i64().ok_or_else(invalid)?;
-                if end_ms < start_ms || end_ms - start_ms > 62 * 86_400_000 {
-                    return Err(invalid());
-                }
-                let wanted: Vec<String> = p
-                    .get("calendars")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                    .unwrap_or_default();
-                let events: Vec<Value> = w
-                    .calendar_events
-                    .iter()
-                    .filter(|ev| wanted.is_empty() || wanted.iter().any(|c| ev["calendar"] == c.as_str()))
-                    .filter(|ev| {
-                        let es = ev["start_ms"].as_i64().unwrap_or(0);
-                        let ee = ev["end_ms"].as_i64().unwrap_or(es);
-                        ee > start_ms && es < end_ms
-                    })
-                    .cloned()
-                    .collect();
-                Ok(json!({"events": events, "failed_calendars": w.failed_calendars}))
-            }
-            "calendar.events.get" => {
-                keys(&["event", "occurrence_start_ms"])?;
-                need(&w, "calendar.read")?;
-                let event_id = text("event")?;
-                let occ = p.get("occurrence_start_ms").and_then(Value::as_i64);
-                let found = occ
-                    .and_then(|ms| w.calendar_event_details.get(&format!("{event_id}@{ms}")))
-                    .or_else(|| w.calendar_event_details.get(&event_id))
-                    .cloned();
-                found.ok_or_else(|| fail("not_found"))
-            }
-            other => {
-                let required_scope = match other {
-                    m if m.starts_with("search.") => Some("search.read"),
-                    m if m.starts_with("docs.") || m.starts_with("wiki.") || m.starts_with("drive.") => {
-                        Some("docs.read")
-                    }
-                    m if m.starts_with("tasks.") || m.starts_with("task_lists.") => Some("tasks.read"),
-                    m if m.starts_with("meetings.") || m.starts_with("minutes.") => Some("meetings.read"),
-                    m if m.starts_with("approval.") => Some("approvals.read"),
-                    m if m.starts_with("mail.") => Some("mail.read"),
-                    m if m.starts_with("okr.") => Some("okr.read"),
-                    m if m.starts_with("people.") => Some("people.read"),
-                    m if m.starts_with("org.") || m.starts_with("teams.") => Some("org.read"),
-                    _ => None,
-                };
-                if let Some(scope) = required_scope {
-                    need(&w, scope)?;
-                    if let Some(res) = w.rpc_results.get(other) {
-                        return Ok(res.clone());
-                    }
-                }
-                Err(fail("unsupported"))
-            }
-        }
-    }
-
-    /// The `changes.batch` frames that bring a subscriber from `sent` to the head.
-    fn pending(&self, sent: &mut u64, kinds: &[String]) -> Vec<String> {
-        let w = self.w();
-        let mut items: Vec<Value> = Vec::new();
-        let first_kept = if w.journal.is_empty() { w.head + 1 } else { w.earliest() };
-        if *sent + 1 < first_kept {
-            // what was discarded is one gap, at the position of its last change
-            items.push(
-                json!({"seq": first_kept - 1, "kind": "gap", "from": *sent + 1, "to": first_kept - 1, "chats": []}),
-            );
-        }
-        items.extend(
-            w.journal
-                .iter()
-                .filter(|c| c["seq"].as_u64().unwrap() > *sent)
-                .filter(|c| {
-                    c["kind"] == "gap"
-                        || kinds.is_empty()
-                        || kinds.iter().any(|k| k == c["kind"].as_str().unwrap_or(""))
-                })
-                .cloned(),
+    /// Mimics a real baseline `openlark-gateway` without optional v2 extensions.
+    pub fn minimal() -> Self {
+        let mut chats = HashMap::new();
+        chats.insert(
+            SPACE_ID.to_string(),
+            json!({
+                "id": SPACE_ID,
+                "oc": "oc_eng_shared_1",
+                "kind": "group",
+                "name": "Engineering",
+                "external": false,
+                "member_count": 3,
+                "human_member_count": 2,
+                "bot_member_count": 1,
+            }),
         );
-        *sent = w.head;
-        let frame = |chunk: &[Value]| {
-            json!({"jsonrpc": "2.0", "method": "changes.batch", "params": {"items": chunk}}).to_string()
-        };
-        items.chunks(w.batch_max.max(1)).map(frame).collect()
-    }
-}
-
-#[derive(Default, Clone)]
-struct ConnState {
-    hello: bool,
-    changes: bool,
-    kinds: Vec<String>,
-    /// The last position sent, once subscribed.
-    sent: Option<u64>,
-}
-
-fn bearer_ok(headers: &HeaderMap, fake: &Fake) -> bool {
-    let w = fake.w();
-    let given = headers.get("authorization").and_then(|v| v.to_str().ok());
-    !w.revoked && given == Some(format!("Bearer {}", w.token).as_str())
-}
-
-async fn agent(State(fake): State<Arc<Fake>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
-    if !bearer_ok(&headers, &fake) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    ws.on_upgrade(move |socket| agent_conn(socket, fake))
-}
-
-async fn agent_conn(mut socket: WebSocket, fake: Arc<Fake>) {
-    let mut head = fake.head.subscribe();
-    let mut kick = fake.kick.subscribe();
-    let mut conn = ConnState::default();
-    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let format_reply = |id: Value, res: Result<Value, (String, Option<u64>)>| -> String {
-        match res {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
-            Err((code, retry_after_ms)) => {
-                let mut data = json!({"code": code});
-                if let Some(ms) = retry_after_ms {
-                    data["retry_after_ms"] = ms.into();
-                }
-                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "refused", "data": data}})
-                    .to_string()
-            }
-        }
-    };
-    loop {
-        tokio::select! {
-            _ = kick.changed() => {
-                let code = if fake.w().revoked { 4401 } else { 1001 };
-                let _ = socket.send(AxMessage::Close(Some(CloseFrame { code, reason: "".into() }))).await;
-                return;
-            }
-            Some(frame) = reply_rx.recv() => {
-                if socket.send(AxMessage::Text(frame.into())).await.is_err() {
-                    return;
-                }
-            }
-            _ = head.changed(), if conn.sent.is_some() => {}
-            frame = socket.recv() => {
-                let text = match frame {
-                    Some(Ok(AxMessage::Text(text))) => text,
-                    Some(Ok(AxMessage::Ping(_) | AxMessage::Pong(_))) => continue,
-                    _ => return,
-                };
-                let v: Value = serde_json::from_str(text.as_str()).expect("the bridge sends JSON");
-                let method = v["method"].as_str().expect("the bridge sends requests").to_string();
-                let delay = fake.w().delay;
-                let async_rpc = !delay.is_zero()
-                    && matches!(
-                        method.as_str(),
-                        "chats.get" | "chats.resolve" | "messages.get" | "messages.history" | "people.batch" | "people.get"
-                    );
-                if async_rpc {
-                    let fake_c = fake.clone();
-                    let mut conn_c = conn.clone();
-                    let tx = reply_tx.clone();
-                    let id = v["id"].clone();
-                    let params = v["params"].clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        let frame = format_reply(id, fake_c.handle(&mut conn_c, &method, &params));
-                        let _ = tx.send(frame);
-                    });
-                } else {
-                    let frame = format_reply(v["id"].clone(), fake.handle(&mut conn, &method, &v["params"]));
-                    if socket.send(AxMessage::Text(frame.into())).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-        if let Some(sent) = conn.sent.as_mut() {
-            for frame in fake.pending(sent, &conn.kinds) {
-                if socket.send(AxMessage::Text(frame.into())).await.is_err() {
-                    return;
-                }
-            }
+        let mut members = HashMap::new();
+        members.insert(
+            SPACE_ID.to_string(),
+            vec![
+                json!({"id": ME, "name": "Ada", "kind": "user", "role": "owner", "union_id": "on_self_100", "enterprise_email": "ada@acme.example"}),
+                json!({"id": PEER, "name": "Bob", "kind": "user", "role": "member"}),
+                json!({"id": "bot_ci", "name": "CI Bot", "kind": "bot", "role": "bot"}),
+            ],
+        );
+        Self {
+            features: vec!["im.v1", "changes.v1", "history_time.v1", "media.v1", "recall.v1"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            scopes: vec!["chats.read", "messages.read", "messages.send", "messages.recall", "reactions.write"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            write_mode: Some("self".to_string()),
+            session: "ok".to_string(),
+            chats,
+            members,
+            messages: HashMap::new(),
+            forwards: HashMap::new(),
+            media: HashMap::new(),
+            custom_rpc: HashMap::new(),
+            rpc_calls: Vec::new(),
+            send_faults: VecDeque::new(),
+            revoked_self: false,
+            subscribers: Vec::new(),
+            next_msg: 1,
+            next_seq: 1,
+            next_media: 1,
+            next_ts: TimestampMs::now_utc().as_i64(),
         }
     }
+
+    fn alloc_ts(&mut self) -> i64 {
+        let now = TimestampMs::now_utc().as_i64();
+        self.next_ts = self.next_ts.max(now) + 2;
+        self.next_ts
+    }
+
+    fn alloc_msg_id(&mut self) -> String {
+        let id = self.next_msg;
+        self.next_msg += 1;
+        format!("om_mock_{id}")
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let s = self.next_seq;
+        self.next_seq += 1;
+        s
+    }
+
+    pub fn broadcast_change(&mut self, mut item: Value) {
+        let seq = self.alloc_seq();
+        item["seq"] = json!(seq);
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": "changes.batch",
+            "params": { "items": [item] }
+        });
+        self.subscribers.retain(|tx| tx.send(frame.clone()).is_ok());
+    }
 }
 
-async fn media(State(fake): State<Arc<Fake>>, Path(key): Path<String>, headers: HeaderMap) -> Response {
-    if !bearer_ok(&headers, &fake) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let w = fake.w();
-    let Some(m) = w.media.get(&key) else { return StatusCode::NOT_FOUND.into_response() };
-    let mut response = Response::builder().status(m.status);
-    if let Some(content_type) = m.content_type {
-        response = response.header("content-type", content_type);
-    }
-    if let Some(location) = m.location {
-        response = response.header("location", location);
-    }
-    let body = if m.chunked {
-        let chunks: Vec<Result<Vec<u8>, std::io::Error>> = m.body.chunks(7).map(|c| Ok(c.to_vec())).collect();
-        Body::from_stream(futures::stream::iter(chunks))
-    } else {
-        Body::from(m.body.clone())
-    };
-    response.body(body).unwrap()
-}
-
-/// The fake gateway on a loopback port. It can be stopped and started again on the same port.
-pub struct Gateway {
-    pub fake: Arc<Fake>,
+pub struct MockGateway {
     pub addr: SocketAddr,
-    server: Option<JoinHandle<()>>,
+    pub state: Arc<Mutex<GatewayState>>,
+    connections: Arc<AtomicUsize>,
+    _task: tokio::task::JoinHandle<()>,
 }
 
-impl Gateway {
-    pub async fn start(edit: impl FnOnce(&mut World)) -> Gateway {
-        let mut world = World::new();
-        edit(&mut world);
-        let fake = Arc::new(Fake { world: Mutex::new(world), head: watch::channel(0).0, kick: watch::channel(0).0 });
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+impl MockGateway {
+    pub async fn start(initial: GatewayState) -> Arc<Self> {
+        let state = Arc::new(Mutex::new(initial));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let app_state = AppState { state: state.clone(), connections: connections.clone() };
+        let app = Router::new()
+            .route("/v0/agent", get(ws_agent))
+            .route("/v0/media/{key}", get(http_media_get))
+            .route("/v0/media/", post(http_media_post))
+            .route("/v0/media", post(http_media_post))
+            .with_state(app_state);
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut gateway = Gateway { fake, addr, server: None };
-        gateway.serve(listener);
-        gateway
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Arc::new(Self { addr, state, connections, _task: task })
     }
 
-    fn serve(&mut self, listener: TcpListener) {
-        let app = Router::new()
-            .route("/v0/agent", get(agent))
-            .route("/v0/media/{key}", get(media))
-            .with_state(self.fake.clone());
-        self.server = Some(tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+    pub fn endpoints(&self) -> Endpoints {
+        steve_plugin_openlark::config::endpoints(&format!("ws://{}", self.addr)).unwrap()
+    }
+
+    pub fn settings(&self, data_dir: &std::path::Path) -> Settings {
+        Settings {
+            gateway: self.endpoints(),
+            gateway_token: Zeroizing::new(GW_TOKEN.to_string()),
+            data: data_dir.to_path_buf(),
+            timing: Timing {
+                health_tick: Duration::from_secs(60),
+                call_timeout: Duration::from_secs(5),
+                reconnect_min: Duration::from_millis(50),
+                reconnect_max: Duration::from_millis(200),
+                hello_wait: Duration::from_secs(5),
+                gateway_idle: Duration::from_secs(60),
+            },
+            enabled_capabilities: None,
+        }
+    }
+
+    pub fn connection_count(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    pub fn harness(self: &Arc<Self>) -> GatewayHarness {
+        GatewayHarness { gw: self.clone() }
+    }
+}
+
+impl Drop for MockGateway {
+    fn drop(&mut self) {
+        self._task.abort();
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    state: Arc<Mutex<GatewayState>>,
+    connections: Arc<AtomicUsize>,
+}
+
+fn check_auth(headers: &HeaderMap) -> bool {
+    headers.get("authorization").and_then(|v| v.to_str().ok()).is_some_and(|v| v == format!("Bearer {GW_TOKEN}"))
+}
+
+async fn ws_agent(State(app): State<AppState>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    if !check_auth(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    app.connections.fetch_add(1, Ordering::SeqCst);
+    ws.on_upgrade(move |socket| serve_ws(socket, app.state))
+}
+
+async fn serve_ws(socket: WebSocket, state: Arc<Mutex<GatewayState>>) {
+    let (mut sink, mut stream) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let writer = tokio::spawn(async move {
+        while let Some(frame) = out_rx.recv().await {
+            if sink.send(WsMsg::Text(frame.to_string().into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = stream.next().await {
+        let WsMsg::Text(txt) = msg else { continue };
+        let Ok(req) = serde_json::from_str::<Value>(&txt) else { continue };
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let reply = handle_rpc(&state, method, params, &out_tx).await;
+        let frame = match reply {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err }),
+        };
+        if out_tx.send(frame).is_err() {
+            break;
+        }
+    }
+    writer.abort();
+}
+
+fn gw_rpc_err(code: &str, retry_after_ms: Option<u64>, scope: Option<&str>) -> Value {
+    let mut data = serde_json::Map::new();
+    data.insert("code".into(), json!(code));
+    if let Some(ms) = retry_after_ms {
+        data.insert("retry_after_ms".into(), json!(ms));
+    }
+    if let Some(sc) = scope {
+        data.insert("scope".into(), json!(sc));
+    }
+    json!({ "code": -32000, "message": code, "data": data })
+}
+
+async fn handle_rpc(
+    state: &Arc<Mutex<GatewayState>>,
+    method: &str,
+    params: Value,
+    out_tx: &mpsc::UnboundedSender<Value>,
+) -> Result<Value, Value> {
+    let mut st = state.lock().await;
+    st.rpc_calls.push((method.to_string(), params.clone()));
+
+    if let Some(custom) = st.custom_rpc.get(method).cloned() {
+        return Ok(custom);
+    }
+
+    match method {
+        "hello" => Ok(json!({
+            "protocol": "openlark/0",
+            "account": {
+                "user": {
+                    "id": ME,
+                    "name": "Ada",
+                    "union_id": "on_self_100",
+                    "enterprise_email": "ada@acme.example",
+                    "kind": "user",
+                },
+                "tenant": { "id": TENANT_ID, "name": TENANT_NAME },
+                "session": st.session,
+            },
+            "scopes": st.scopes,
+            "features": st.features,
+            "write_mode": st.write_mode,
+        })),
+        "me.get" => Ok(json!({
+            "user": {
+                "id": ME,
+                "name": "Ada",
+                "union_id": "on_self_100",
+                "enterprise_email": "ada@acme.example",
+                "kind": "user",
+            },
+            "tenant": { "id": TENANT_ID, "name": TENANT_NAME },
+        })),
+        "push.status" => Ok(json!({ "connected": true })),
+        "changes.subscribe" => {
+            st.subscribers.push(out_tx.clone());
+            let head = st.next_seq.saturating_sub(1);
+            Ok(json!({ "after": head, "head": head, "earliest": 1 }))
+        }
+        "chats.get" => {
+            let id = params.get("chat").and_then(Value::as_str).unwrap_or("");
+            st.chats.get(id).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None))
+        }
+        "chats.list" => {
+            let items: Vec<Value> = st.chats.values().cloned().collect();
+            Ok(json!({ "items": items }))
+        }
+        "chats.members" => {
+            let id = params.get("chat").and_then(Value::as_str).unwrap_or("");
+            let items = st.members.get(id).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None))?;
+            Ok(json!({ "items": items, "complete": true }))
+        }
+        "people.batch" => {
+            let mut people = Vec::new();
+            let requested: Vec<&str> = params
+                .get("users")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            for uid in requested {
+                let found =
+                    st.members.values().flatten().find(|m| m.get("id").and_then(Value::as_str) == Some(uid)).cloned();
+                if let Some(m) = found {
+                    people.push(m);
+                }
+            }
+            Ok(json!({ "people": people }))
+        }
+        "messages.get" => {
+            let id = params.get("message").and_then(Value::as_str).unwrap_or("");
+            st.messages.get(id).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None))
+        }
+        "messages.history" => {
+            let chat = params.get("chat").and_then(Value::as_str).unwrap_or("");
+            let after_ms = params.get("after_ms").and_then(Value::as_i64).unwrap_or(i64::MIN);
+            let before_ms = params.get("before_ms").and_then(Value::as_i64).unwrap_or(i64::MAX);
+            let mut items: Vec<Value> = st
+                .messages
+                .values()
+                .filter(|m| {
+                    m.get("chat").and_then(Value::as_str) == Some(chat)
+                        && m.get("created_ms").and_then(Value::as_i64).is_some_and(|t| t >= after_ms && t < before_ms)
+                })
+                .cloned()
+                .collect();
+            items.sort_by_key(|m| m.get("created_ms").and_then(Value::as_i64).unwrap_or(0));
+            Ok(json!({ "items": items }))
+        }
+        "messages.thread_history" => {
+            let chat = params.get("chat").and_then(Value::as_str).unwrap_or("");
+            let thread = params.get("thread").and_then(Value::as_str).unwrap_or("");
+            let mut items: Vec<Value> = st
+                .messages
+                .values()
+                .filter(|m| {
+                    m.get("chat").and_then(Value::as_str) == Some(chat)
+                        && m.get("thread").and_then(Value::as_str) == Some(thread)
+                })
+                .cloned()
+                .collect();
+            items.sort_by_key(|m| m.get("created_ms").and_then(Value::as_i64).unwrap_or(0));
+            Ok(json!({ "items": items }))
+        }
+        "messages.expand_forward" => {
+            let key = params.get("expand_ref").and_then(Value::as_str).unwrap_or("");
+            st.forwards.get(key).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None))
+        }
+        "search.messages" => {
+            let q = params.get("query").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+            let chat = params.get("chat").and_then(Value::as_str);
+            let items: Vec<Value> = st
+                .messages
+                .values()
+                .filter(|m| {
+                    chat.is_none_or(|c| m.get("chat").and_then(Value::as_str) == Some(c))
+                        && m.get("content")
+                            .and_then(|c| c.get("text").or_else(|| c.get("markdown")))
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| t.to_ascii_lowercase().contains(&q))
+                })
+                .map(|m| {
+                    json!({
+                        "message": m["id"],
+                        "chat": m["chat"],
+                        "sender": m["sender"]["id"],
+                        "snippet": m["content"]["text"],
+                        "created_ms": m["created_ms"],
+                    })
+                })
+                .collect();
+            Ok(json!({ "items": items }))
+        }
+        "messages.send" | "messages.reply" => {
+            if let Some(fault) = st.send_faults.pop_front() {
+                return Err(gw_rpc_err(&fault.code, fault.retry_after_ms, fault.scope.as_deref()));
+            }
+            let chat = params.get("chat").and_then(Value::as_str).unwrap_or(SPACE_ID).to_string();
+            let id = st.alloc_msg_id();
+            let ts = st.alloc_ts();
+            let reply_in_thread = params.get("reply_in_thread").and_then(Value::as_bool).unwrap_or(false);
+            let explicit_thread = params.get("thread").and_then(Value::as_str).map(str::to_string);
+            let reply_target = params.get("message").and_then(Value::as_str).map(str::to_string);
+            let thread = explicit_thread
+                .or_else(|| if reply_in_thread { reply_target.as_ref().map(|m| format!("th_{m}")) } else { None });
+            let parent = if method == "messages.reply" {
+                params.get("quote_message").and_then(Value::as_str).map(str::to_string).or_else(|| {
+                    // In Existing thread reply, `message` is either the quoted child or the thread_id.
+                    reply_target.clone().filter(|m| thread.as_deref() != Some(m.as_str()))
+                })
+            } else {
+                None
+            };
+            let text = params.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            let md = params.get("markdown").and_then(Value::as_str).map(str::to_string);
+            let content = if let Some(atts) = params.get("attachments").and_then(Value::as_array)
+                && let Some(first) = atts.first().and_then(Value::as_str)
+            {
+                json!({ "type": "image", "ref": first, "caption": if text.is_empty() { Value::Null } else { json!(text) } })
+            } else if let Some(markdown) = md {
+                json!({ "type": "post", "markdown": markdown, "text": text })
+            } else {
+                json!({ "type": "text", "text": text })
+            };
+            let msg = json!({
+                "id": id,
+                "chat": chat,
+                "thread": thread,
+                "parent": parent,
+                "sender": { "id": ME, "name": "Ada", "kind": "user" },
+                "created_ms": ts,
+                "content": content,
+            });
+            st.messages.insert(id.clone(), msg.clone());
+            // Echo sent message over the gateway push stream just like real openlark-gateway!
+            st.broadcast_change(json!({
+                "kind": "message",
+                "op": "upsert",
+                "chat": chat,
+                "mine": true,
+                "at_ms": ts,
+                "message": msg,
+            }));
+            Ok(json!({ "id": id, "thread": thread, "created_ms": ts }))
+        }
+        "messages.edit" => {
+            let id = params.get("message").and_then(Value::as_str).unwrap_or("");
+            let text = params.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            let edited_ms = st.alloc_ts();
+            let Some(msg) = st.messages.get_mut(id) else {
+                return Err(gw_rpc_err("message_not_found", None, None));
+            };
+            msg["content"] = json!({ "type": "text", "text": text });
+            msg["edited_ms"] = json!(edited_ms);
+            Ok(json!({ "edited_ms": edited_ms, "revision": 2 }))
+        }
+        "messages.recall" => {
+            let id = params.get("message").and_then(Value::as_str).unwrap_or("");
+            let deleted_ms = st.alloc_ts();
+            let Some(msg) = st.messages.get_mut(id) else {
+                return Err(gw_rpc_err("message_not_found", None, None));
+            };
+            msg["recalled"] = json!(true);
+            msg["deleted_ms"] = json!(deleted_ms);
+            Ok(json!({}))
+        }
+        "reactions.add" => {
+            let msg_id = params.get("message").and_then(Value::as_str).unwrap_or("");
+            let emoji = params.get("emoji").and_then(Value::as_str).unwrap_or("OnIt");
+            Ok(json!({ "reaction_id": format!("rx_{msg_id}_{emoji}") }))
+        }
+        "reactions.remove" => Ok(json!({})),
+        "cred.revoke_self" => {
+            st.revoked_self = true;
+            Ok(json!({ "revoked": true }))
+        }
+        _ => Err(gw_rpc_err("unsupported", None, None)),
+    }
+}
+
+async fn http_media_get(State(app): State<AppState>, AxumPath(key): AxumPath<String>, headers: HeaderMap) -> Response {
+    if !check_auth(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let st = app.state.lock().await;
+    match st.media.get(&key) {
+        Some(item) => (StatusCode::OK, [("content-type", item.mime.clone())], item.bytes.clone()).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn http_media_post(State(app): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if !check_auth(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mime =
+        headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
+    let mut st = app.state.lock().await;
+    let idx = st.next_media;
+    st.next_media += 1;
+    let key = format!("m_up_{idx}");
+    st.media.insert(key.clone(), StoredMedia { bytes: body.to_vec(), mime });
+    (StatusCode::OK, axum::Json(json!({ "asset_id": key }))).into_response()
+}
+
+/// Side-channel `ConformanceHarness` driving `MockGateway` with realistic Feishu payloads.
+pub struct GatewayHarness {
+    gw: Arc<MockGateway>,
+}
+
+fn content_to_gw_payload(content: &MessageContent) -> (Value, Vec<Value>) {
+    // Convert channel.v2 test stimuli into realistic Feishu gateway payloads to prove real translation!
+    if let Some(ContentBlock::Card { card }) = content.blocks.first() {
+        let header = card.header.as_ref().map(|h| {
+            json!({
+                "title": h.title,
+                "subtitle": h.subtitle,
+                "template": match h.tone {
+                    steve_channel_api::CardTone::Danger => "red",
+                    steve_channel_api::CardTone::Warn => "orange",
+                    steve_channel_api::CardTone::Success => "green",
+                    steve_channel_api::CardTone::Info => "blue",
+                    steve_channel_api::CardTone::Neutral => "grey",
+                }
+            })
+        });
+        let fields: Vec<Value> =
+            card.fields.iter().map(|f| json!({"label": f.label, "value": f.value, "short": f.short})).collect();
+        let md = card
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Paragraph { inlines } => Some(
+                    inlines
+                        .iter()
+                        .filter_map(|n| match n {
+                            InlineNode::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (
+            json!({
+                "type": "card",
+                "header": header,
+                "markdown": md,
+                "fields": fields,
+                "native_url": content.provenance.native_url,
+            }),
+            Vec::new(),
+        );
+    }
+
+    if let Some(ContentBlock::Unsupported { unsupported }) = content.blocks.first() {
+        return (
+            json!({
+                "type": "other",
+                "lark_type": unsupported.platform_type,
+                "title": unsupported.title,
+                "summary": unsupported.summary,
+                "native_url": unsupported.native_url,
+            }),
+            Vec::new(),
+        );
+    }
+
+    let atts = content.attachments();
+    if !atts.is_empty() {
+        let images: Vec<Value> = atts
+            .iter()
+            .map(|a| {
+                json!({
+                    "ref": a.asset_id.as_str(),
+                    "type": a.kind.code(),
+                    "name": a.name,
+                    "mime": a.mime,
+                    "size": a.size_bytes,
+                    "width": a.width,
+                    "height": a.height,
+                })
+            })
+            .collect();
+        return (
+            json!({
+                "type": "post",
+                "markdown": content.plain_fallback,
+                "images": images,
+            }),
+            Vec::new(),
+        );
+    }
+
+    // Check if any paragraph contains mentions -> emit authentic Feishu `@_user_1` + mentions array!
+    let mut mentions = Vec::new();
+    let mut text = String::new();
+    let mut has_mention = false;
+    for block in &content.blocks {
+        if let ContentBlock::Paragraph { inlines } = block {
+            for node in inlines {
+                match node {
+                    InlineNode::Text { text: t } => text.push_str(t),
+                    InlineNode::Mention { target: MentionTarget::User { principal, .. } } => {
+                        has_mention = true;
+                        let key = format!("@_user_{}", mentions.len() + 1);
+                        mentions.push(json!({
+                            "user": principal.id.as_str(),
+                            "name": principal.readable_label(),
+                            "key": key,
+                        }));
+                        text.push_str(&key);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if has_mention {
+        return (json!({ "type": "text", "text": text }), mentions);
+    }
+    (json!({ "type": "text", "text": content.plain_fallback }), Vec::new())
+}
+
+#[async_trait]
+impl ConformanceHarness for GatewayHarness {
+    async fn inject_peer_message(
+        &self,
+        space_id: &RemoteSpaceId,
+        content: MessageContent,
+        thread_id: Option<ThreadId>,
+        reply_to: Option<MessageLocator>,
+    ) -> MessageLocator {
+        let mut st = self.gw.state.lock().await;
+        let id = st.alloc_msg_id();
+        let ts = st.alloc_ts();
+        let (gw_content, mentions) = content_to_gw_payload(&content);
+        let parent = reply_to.and_then(|l| l.source_id.map(|s| s.as_str().to_string()));
+        let msg = json!({
+            "id": id,
+            "chat": space_id.as_str(),
+            "thread": thread_id.map(|t| t.as_str().to_string()),
+            "parent": parent,
+            "sender": { "id": PEER, "name": "Bob", "kind": "user" },
+            "created_ms": ts,
+            "content": gw_content,
+            "mentions": mentions,
+        });
+        st.messages.insert(id.clone(), msg.clone());
+        st.broadcast_change(json!({
+            "kind": "message",
+            "op": "upsert",
+            "chat": space_id.as_str(),
+            "mine": false,
+            "at_ms": ts,
+            "message": msg,
+        }));
+        MessageLocator::from_source(space_id.clone(), id)
+    }
+
+    async fn inject_self_manual_message(&self, space_id: &RemoteSpaceId, content: MessageContent) -> MessageLocator {
+        let mut st = self.gw.state.lock().await;
+        let id = st.alloc_msg_id();
+        let ts = st.alloc_ts();
+        let (gw_content, mentions) = content_to_gw_payload(&content);
+        let msg = json!({
+            "id": id,
+            "chat": space_id.as_str(),
+            "sender": { "id": ME, "name": "Ada", "kind": "user" },
+            "created_ms": ts,
+            "content": gw_content,
+            "mentions": mentions,
+        });
+        st.messages.insert(id.clone(), msg.clone());
+        st.broadcast_change(json!({
+            "kind": "message",
+            "op": "upsert",
+            "chat": space_id.as_str(),
+            "mine": true,
+            "at_ms": ts,
+            "message": msg,
+        }));
+        MessageLocator::from_source(space_id.clone(), id)
+    }
+
+    async fn inject_peer_edit(&self, target: MessageLocator, new_content: MessageContent) {
+        let mut st = self.gw.state.lock().await;
+        let ts = st.alloc_ts();
+        let id = target.source_id.as_ref().map(|s| s.as_str().to_string()).unwrap_or_default();
+        let msg = json!({
+            "id": id,
+            "chat": target.space_id.as_str(),
+            "sender": { "id": PEER, "name": "Bob", "kind": "user" },
+            "created_ms": ts - 10,
+            "edited_ms": ts,
+            "content": { "type": "text", "text": new_content.plain_fallback },
+        });
+        st.messages.insert(id, msg.clone());
+        st.broadcast_change(json!({
+            "kind": "message",
+            "op": "update",
+            "chat": target.space_id.as_str(),
+            "mine": false,
+            "at_ms": ts,
+            "edited_ms": ts,
+            "message": msg,
         }));
     }
 
-    /// Takes the gateway away: nothing listens and every connection ends.
-    pub async fn stop(&mut self) {
-        if let Some(server) = self.server.take() {
-            server.abort();
-            let _ = server.await;
-        }
-        self.fake.kick();
-    }
-
-    /// Brings it back on the same port, with the same world.
-    pub async fn restart(&mut self) {
-        let listener = loop {
-            match TcpListener::bind(self.addr).await {
-                Ok(listener) => break listener,
-                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-            }
+    async fn inject_peer_delete(&self, target: MessageLocator, reason: DeleteReason) {
+        let mut st = self.gw.state.lock().await;
+        let ts = st.alloc_ts();
+        let id = target.source_id.as_ref().map(|s| s.as_str().to_string()).unwrap_or_default();
+        let reason_str = match reason {
+            DeleteReason::RecalledBySender => "recalled_by_sender",
+            DeleteReason::RemovedByModerator => "removed_by_moderator",
+            DeleteReason::Expired => "expired",
+            DeleteReason::Unknown => "unknown",
         };
-        self.serve(listener);
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// The bridge under test
-// ---------------------------------------------------------------------------------------------
-
-/// The protocol's waits, shortened so that a test of a timeout takes a moment.
-pub fn fast() -> Timing {
-    Timing {
-        hello_deadline: Duration::from_millis(400),
-        idle: Duration::from_secs(5),
-        ack_timeout: Duration::from_millis(300),
-        health_tick: Duration::from_millis(100),
-        call_timeout: Duration::from_secs(2),
-        reconnect_min: Duration::from_millis(50),
-        reconnect_max: Duration::from_millis(200),
-        hello_wait: Duration::from_millis(600),
-        gateway_idle: Duration::from_secs(5),
-    }
-}
-
-/// A fake gateway and a bridge connected to it.
-pub struct Rig {
-    pub gw: Gateway,
-    pub addr: SocketAddr,
-    pub data: tempfile::TempDir,
-    pub timing: Timing,
-    pub mode: Mode,
-    stop: Option<oneshot::Sender<()>>,
-    task: Option<JoinHandle<std::io::Result<()>>>,
-}
-
-/// An additional bridge running alongside `Rig` against the same fake gateway.
-pub struct BridgePeer {
-    pub addr: SocketAddr,
-    pub data: tempfile::TempDir,
-    stop: Option<oneshot::Sender<()>>,
-    task: Option<JoinHandle<std::io::Result<()>>>,
-}
-
-impl BridgePeer {
-    pub async fn hub(&self) -> Hub {
-        let mut hub = Hub::connect(self.addr, "/ws", Some(HUB_TOKEN)).await.expect("the upgrade is accepted");
-        hub.hello().await.expect("hello is answered");
-        hub
+        st.broadcast_change(json!({
+            "kind": "message",
+            "op": "recall",
+            "chat": target.space_id.as_str(),
+            "message_id": id,
+            "mine": false,
+            "at_ms": ts,
+            "reason": reason_str,
+            "actor": { "id": PEER, "name": "Bob", "kind": "user" },
+        }));
     }
 
-    pub async fn stop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+    async fn inject_system_notice(&self, event: SystemNoticeEvent) -> bool {
+        let mut st = self.gw.state.lock().await;
+        let id = st.alloc_msg_id();
+        let ts = st.alloc_ts();
+        let notice_kind = match event.notice_kind {
+            SystemNoticeKind::MemberJoined => "member_joined",
+            SystemNoticeKind::MemberLeft => "member_left",
+            SystemNoticeKind::SpaceRenamed => "space_renamed",
+            SystemNoticeKind::PinNotice => "pin_notice",
+            SystemNoticeKind::Announcement => "announcement",
+            SystemNoticeKind::CallActivity => "call_activity",
+            SystemNoticeKind::Other => "other",
+        };
+        // Emit as an authentic Feishu system message (`sender.kind == "system"` & `content.type == "system"`).
+        let msg = json!({
+            "id": id,
+            "chat": event.space_id.as_str(),
+            "sender": { "id": "system", "kind": "system" },
+            "created_ms": ts,
+            "content": { "type": "system", "text": event.content.plain_fallback },
+        });
+        st.broadcast_change(json!({
+            "kind": "message",
+            "op": "upsert",
+            "chat": event.space_id.as_str(),
+            "at_ms": ts,
+            "notice_kind": notice_kind,
+            "message": msg,
+        }));
+        true
+    }
+
+    async fn inject_reaction(
+        &self,
+        target: MessageLocator,
+        emoji: EmojiRef,
+        op: ReactionOp,
+        self_manual: bool,
+    ) -> bool {
+        let lark_key =
+            steve_plugin_openlark::emoji::reaction_value_to_lark_key(&steve_channel_api::ReactionValue::Emoji {
+                emoji,
+            })
+            .unwrap_or_else(|_| "OnIt".to_string());
+        let mut st = self.gw.state.lock().await;
+        let ts = st.alloc_ts();
+        let actor = if self_manual {
+            json!({ "id": ME, "name": "Ada", "kind": "user" })
+        } else {
+            json!({ "id": PEER, "name": "Bob", "kind": "user" })
+        };
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": if op == ReactionOp::Add { "add" } else { "remove" },
+            "chat": target.space_id.as_str(),
+            "message_id": target.source_id.as_ref().map(|s| s.as_str()).unwrap_or(""),
+            "emoji": lark_key,
+            "mine": self_manual,
+            "actor": actor,
+            "at_ms": ts,
+        }));
+        true
+    }
+
+    async fn mark_cursor_too_old(&self, sync_token: SyncCursor) -> bool {
+        {
+            let mut st = self.gw.state.lock().await;
+            let ts = st.alloc_ts();
+            st.broadcast_change(json!({
+                "kind": "cursor_expired",
+                "message_id": sync_token.as_str(),
+                "at_ms": ts,
+            }));
         }
-        if let Some(task) = self.task.take() {
-            task.await.unwrap().unwrap();
-        }
-    }
-}
-
-async fn spawn_bridge_on(
-    gw_addr: SocketAddr,
-    bind_addr: SocketAddr,
-    data: &std::path::Path,
-    timing: &Timing,
-    mode: Mode,
-) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<std::io::Result<()>>) {
-    let listener = loop {
-        match TcpListener::bind(bind_addr).await {
-            Ok(listener) => break listener,
-            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    };
-    let local = listener.local_addr().unwrap();
-    let settings = Settings {
-        token: HUB_TOKEN.to_string(),
-        gateway: endpoints(&format!("ws://{gw_addr}")).unwrap(),
-        gateway_token: GW_TOKEN.to_string(),
-        data: data.to_path_buf(),
-        timing: timing.clone(),
-        mode,
-    };
-    let (stop, stopped) = oneshot::channel::<()>();
-    let task = tokio::spawn(steve_plugin_openlark::run(listener, settings, async move {
-        let _ = stopped.await;
-    }));
-    (local, stop, task)
-}
-
-impl Rig {
-    pub async fn start() -> Rig {
-        Rig::with(|_| {}).await
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        true
     }
 
-    /// A rig whose gateway world was edited before the bridge first connects.
-    pub async fn with(edit: impl FnOnce(&mut World)) -> Rig {
-        Rig::custom(edit, fast()).await
+    async fn inject_stream_gap(
+        &self,
+        reason: StreamGapReason,
+        affected_spaces: GapScope,
+        from_ms: TimestampMs,
+        to_ms: TimestampMs,
+    ) -> bool {
+        let mut st = self.gw.state.lock().await;
+        let reason_str = match reason {
+            StreamGapReason::UpstreamReconnect => "upstream_reconnect",
+            StreamGapReason::BufferOverflow => "buffer_overflow",
+            StreamGapReason::CursorExpired => "cursor_expired",
+            StreamGapReason::PermissionChanged => "permission_changed",
+        };
+        let chats: Vec<String> = match affected_spaces {
+            GapScope::All => Vec::new(),
+            GapScope::List { spaces } => spaces.into_iter().map(|s| s.as_str().to_string()).collect(),
+        };
+        st.broadcast_change(json!({
+            "kind": "gap",
+            "reason": reason_str,
+            "chats": chats,
+            "from_ms": from_ms.as_i64(),
+            "to_ms": to_ms.as_i64(),
+            "at_ms": to_ms.as_i64(),
+        }));
+        true
     }
 
-    /// A connector-mode rig connected to a fake gateway edited before startup.
-    pub async fn start_connector(edit: impl FnOnce(&mut World)) -> Rig {
-        let mut rig = Rig::parked(edit, fast()).await;
-        rig.mode = Mode::Connector;
-        rig.start_bridge().await;
-        rig
-    }
-
-    pub async fn custom(edit: impl FnOnce(&mut World), timing: Timing) -> Rig {
-        let mut rig = Rig::parked(edit, timing).await;
-        rig.start_bridge().await;
-        rig
-    }
-
-    /// A rig whose bridge is not started yet.
-    pub async fn parked(edit: impl FnOnce(&mut World), timing: Timing) -> Rig {
-        let gw = Gateway::start(edit).await;
-        let data = tempfile::tempdir().unwrap();
-        Rig { gw, addr: "127.0.0.1:0".parse().unwrap(), data, timing, mode: Mode::Channel, stop: None, task: None }
-    }
-
-    /// Starts the bridge: the first time on a free port, later on the same one, always on the
-    /// same data directory.
-    pub async fn start_bridge(&mut self) {
-        let (addr, stop, task) =
-            spawn_bridge_on(self.gw.addr, self.addr, self.data.path(), &self.timing, self.mode).await;
-        self.addr = addr;
-        self.stop = Some(stop);
-        self.task = Some(task);
-    }
-
-    /// Spawns a peer bridge on a separate port and data dir against the same gateway.
-    pub async fn spawn_peer(&self, mode: Mode) -> BridgePeer {
-        let data = tempfile::tempdir().unwrap();
-        let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let (addr, stop, task) = spawn_bridge_on(self.gw.addr, bind, data.path(), &self.timing, mode).await;
-        BridgePeer { addr, data, stop: Some(stop), task: Some(task) }
-    }
-
-    pub async fn stop_bridge(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(task) = self.task.take() {
-            task.await.unwrap().unwrap();
-        }
-    }
-
-    pub fn fake(&self) -> &Fake {
-        &self.gw.fake
-    }
-
-    /// A Hub connection that has said hello.
-    pub async fn hub(&self) -> Hub {
-        let mut hub = Hub::connect(self.addr, "/ws", Some(HUB_TOKEN)).await.expect("the upgrade is accepted");
-        hub.hello().await.expect("hello is answered");
-        hub
-    }
-
-    pub fn media_url(&self, key: &str) -> String {
-        format!("http://{}/v1/media/{key}", self.addr)
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// The Hub's side
-// ---------------------------------------------------------------------------------------------
-
-#[derive(Debug)]
-pub enum Frame {
-    Json(Value),
-    /// The socket ended, with the close code when one was sent.
-    Closed(Option<u16>),
-}
-
-/// A client of the external channel protocol, as the Hub is one.
-pub struct Hub {
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
-    next_id: i64,
-    /// Notifications that arrived while something else was awaited.
-    stash: VecDeque<Value>,
-}
-
-/// The reason of an error answer.
-pub fn reason(error: &Value) -> &str {
-    error["data"]["reason"].as_str().expect("an error carries data.reason")
-}
-
-pub fn id_handle(id: &str) -> Value {
-    json!({"kind": "id", "value": id})
-}
-
-impl Hub {
-    /// Upgrades, or returns the HTTP status that refused it.
-    pub async fn connect(addr: SocketAddr, path: &str, token: Option<&str>) -> Result<Hub, u16> {
-        let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
-        if let Some(token) = token {
-            request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
-        }
-        match tokio_tungstenite::connect_async(request).await {
-            Ok((ws, _)) => Ok(Hub { ws, next_id: 0, stash: VecDeque::new() }),
-            Err(tungstenite::Error::Http(response)) => Err(response.status().as_u16()),
-            Err(e) => panic!("the bridge is not reachable: {e}"),
-        }
-    }
-
-    pub async fn send_text(&mut self, text: &str) {
-        self.ws.send(Message::Text(text.into())).await.unwrap();
-    }
-
-    pub async fn send_binary(&mut self, bytes: &[u8]) {
-        self.ws.send(Message::Binary(bytes.to_vec().into())).await.unwrap();
-    }
-
-    async fn frame_within(&mut self, wait: Duration) -> Option<Frame> {
-        loop {
-            let next = tokio::time::timeout(wait, self.ws.next()).await.ok()?;
-            match next {
-                None | Some(Err(_)) => return Some(Frame::Closed(None)),
-                Some(Ok(Message::Text(text))) => {
-                    return Some(Frame::Json(serde_json::from_str(text.as_str()).unwrap()));
-                }
-                Some(Ok(Message::Close(frame))) => return Some(Frame::Closed(frame.map(|f| u16::from(f.code)))),
-                Some(Ok(_)) => {}
+    async fn fail_next_send_with(&self, error: ChannelError) -> bool {
+        let fault = match error.code {
+            ChannelErrorCode::RateLimited => {
+                let retry_after_ms = match error.detail {
+                    ErrorDetail::RateLimited { retry_after_ms } => retry_after_ms,
+                    _ => None,
+                };
+                GatewayFault { code: "rate_limited".into(), retry_after_ms, scope: None }
             }
-        }
-    }
-
-    /// The next frame, whatever it is.
-    pub async fn frame(&mut self) -> Frame {
-        self.frame_within(Duration::from_secs(5)).await.expect("a frame within 5 s")
-    }
-
-    /// Sends a request and returns its id.
-    pub async fn ask(&mut self, method: &str, params: Value) -> i64 {
-        self.next_id += 1;
-        let frame = json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params});
-        self.send_text(&frame.to_string()).await;
-        self.next_id
-    }
-
-    /// The answer to a request: its result, or its error object.
-    pub async fn answer(&mut self, id: i64) -> Result<Value, Value> {
-        loop {
-            match self.frame().await {
-                Frame::Json(v) if v.get("id") == Some(&json!(id)) => {
-                    assert_eq!(v["jsonrpc"], "2.0");
-                    return match v.get("error") {
-                        Some(e) => Err(e.clone()),
-                        None => Ok(v["result"].clone()),
-                    };
-                }
-                Frame::Json(v) => self.stash.push_back(v),
-                Frame::Closed(code) => panic!("the socket closed ({code:?}) before request {id} was answered"),
+            ChannelErrorCode::UpstreamUnavailable => {
+                GatewayFault { code: "upstream_unavailable".into(), retry_after_ms: None, scope: None }
             }
-        }
-    }
-
-    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
-        let id = self.ask(method, params).await;
-        self.answer(id).await
-    }
-
-    pub async fn hello(&mut self) -> Result<Value, Value> {
-        self.call(
-            "hello",
-            json!({"protocol": {"min": 1, "max": 1}, "client": {"name": "steve-hub", "version": "0.0.0"},
-                "time_ms": now_ms(), "capabilities": ["changes", "history", "media", "send", "a-later-thing"],
-                "a_later_field": true}),
-        )
-        .await
-    }
-
-    /// The params of the next notification of this method that `want` accepts. Others are kept.
-    pub async fn note_where(&mut self, method: &str, want: impl Fn(&Value) -> bool) -> Value {
-        if let Some(i) = self.stash.iter().position(|v| v["method"] == method && want(&v["params"])) {
-            return self.stash.remove(i).unwrap()["params"].clone();
-        }
-        loop {
-            match self.frame().await {
-                Frame::Json(v) if v["method"] == method && want(&v["params"]) => return v["params"].clone(),
-                Frame::Json(v) => self.stash.push_back(v),
-                Frame::Closed(code) => panic!("the socket closed ({code:?}) while waiting for {method}"),
+            ChannelErrorCode::PermissionDenied => {
+                let scope = match error.detail {
+                    ErrorDetail::MissingScope { scope_code } => Some(scope_code),
+                    _ => None,
+                };
+                GatewayFault { code: "missing_scope".into(), retry_after_ms: None, scope }
             }
-        }
-    }
-
-    pub async fn note(&mut self, method: &str) -> Value {
-        self.note_where(method, |_| true).await
-    }
-
-    /// The next batch of the feed.
-    pub async fn batch(&mut self) -> Value {
-        self.note("changes.batch").await
-    }
-
-    /// Batches until one carries an item, acking each. Returns that batch.
-    pub async fn batch_with_items(&mut self) -> Value {
-        loop {
-            let batch = self.batch().await;
-            self.ack(&batch).await.unwrap();
-            if !batch["items"].as_array().unwrap().is_empty() {
-                return batch;
+            ChannelErrorCode::TargetForbidden => {
+                GatewayFault { code: "target_forbidden".into(), retry_after_ms: None, scope: None }
             }
-        }
+            _ => return false,
+        };
+        self.gw.state.lock().await.send_faults.push_back(fault);
+        true
     }
 
-    /// The next `n` items of the feed, across batches, acking each batch.
-    pub async fn items(&mut self, n: usize) -> Vec<Value> {
-        let mut items = Vec::new();
-        while items.len() < n {
-            let batch = self.batch_with_items().await;
-            items.extend(batch["items"].as_array().unwrap().iter().cloned());
+    async fn set_auth_and_write_policy(
+        &self,
+        auth_state: AuthState,
+        write_policy: WritePolicy,
+        reason_code: Option<String>,
+    ) -> bool {
+        {
+            let mut st = self.gw.state.lock().await;
+            let ts = st.alloc_ts();
+            let auth_str = match auth_state {
+                AuthState::Ready => "ready",
+                AuthState::AuthRequired => "auth_required",
+                AuthState::Locked => "locked",
+                AuthState::Degraded => "degraded",
+            };
+            let wp_str = match write_policy {
+                WritePolicy::Allowed => "allowed",
+                WritePolicy::Restricted => "restricted",
+                WritePolicy::Forbidden => "forbidden",
+            };
+            st.broadcast_change(json!({
+                "kind": "auth_state",
+                "auth_state": auth_str,
+                "write_mode": wp_str,
+                "reason_code": reason_code,
+                "at_ms": ts,
+            }));
         }
-        assert_eq!(items.len(), n, "more items than expected: {items:?}");
-        items
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        true
     }
 
-    /// Every batch that arrives within `wait`, unacked.
-    pub async fn batches_for(&mut self, wait: Duration) -> Vec<Value> {
-        let until = tokio::time::Instant::now() + wait;
-        let mut batches = Vec::new();
-        loop {
-            let at = self.stash.iter().position(|v| v["method"] == "changes.batch");
-            if let Some(i) = at {
-                batches.push(self.stash.remove(i).unwrap()["params"].clone());
-                continue;
-            }
-            let left = until.saturating_duration_since(tokio::time::Instant::now());
-            match self.frame_within(left).await {
-                None => return batches,
-                Some(Frame::Json(v)) => self.stash.push_back(v),
-                Some(Frame::Closed(code)) => panic!("the socket closed ({code:?})"),
-            }
-        }
+    async fn seed_forward(&self, expand_ref: ForwardExpandRef, bundle: ForwardedBundle) -> bool {
+        let items: Vec<Value> = bundle
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                json!({
+                    "id": format!("fwd_item_{i}"),
+                    "chat": SPACE_ID,
+                    "sender": { "id": item.sender.id.as_str(), "name": item.sender.readable_label(), "kind": "user" },
+                    "created_ms": item.created_at.as_i64(),
+                    "content": { "type": "text", "text": item.content.plain_fallback },
+                })
+            })
+            .collect();
+        self.gw.state.lock().await.forwards.insert(
+            expand_ref.as_str().to_string(),
+            json!({
+                "title": bundle.title,
+                "item_count": bundle.item_count,
+                "items": items,
+                "native_url": bundle.native_url,
+            }),
+        );
+        true
     }
+}
 
-    pub async fn ack(&mut self, batch: &Value) -> Result<Value, Value> {
-        self.call("changes.ack", json!({"subscription": batch["subscription"], "seq": batch["seq"]})).await
-    }
+static COUNTER: AtomicU64 = AtomicU64::new(1);
 
-    pub async fn subscribe_now(&mut self) -> Value {
-        self.call("changes.subscribe", json!({"from": "now"})).await.expect("the subscription is accepted")
-    }
-
-    /// Whether a notification of this method arrives within `wait`. One that does stays kept.
-    pub async fn gets(&mut self, method: &str, wait: Duration) -> bool {
-        if self.stash.iter().any(|v| v["method"] == method) {
-            return true;
-        }
-        let until = tokio::time::Instant::now() + wait;
-        loop {
-            let left = until.saturating_duration_since(tokio::time::Instant::now());
-            match self.frame_within(left).await {
-                None => return false,
-                Some(Frame::Json(v)) => {
-                    let hit = v["method"] == method;
-                    self.stash.push_back(v);
-                    if hit {
-                        return true;
-                    }
-                }
-                Some(Frame::Closed(code)) => panic!("the socket closed ({code:?})"),
-            }
-        }
-    }
-
-    /// Reads until the socket ends. Returns the close code and every frame before it.
-    pub async fn until_closed(&mut self) -> (Option<u16>, Vec<Value>) {
-        let mut before: Vec<Value> = self.stash.drain(..).collect();
-        loop {
-            match self.frame().await {
-                Frame::Json(v) => before.push(v),
-                Frame::Closed(code) => return (code, before),
-            }
-        }
-    }
+pub fn unique_socket_path(dir: &std::path::Path) -> std::path::PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("openlark-{n}.sock"))
 }
