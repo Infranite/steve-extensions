@@ -98,7 +98,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
+          fetch-depth: 0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-plan
@@ -113,6 +114,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p notes sums
+          git fetch origin +refs/heads/main:refs/remotes/origin/main
+          git show origin/main:steve-store.json > steve-store.json
+
           summary="$(python3 -c '
           import json
           from pathlib import Path
@@ -125,43 +129,66 @@ jobs:
               parts.append(f"{pid} {ver}")
           print(", ".join(parts))
           ')"
-          while IFS=$'\t' read -r plugin version; do
-            tag="$plugin-v$version"
-            sums="sums/$plugin/SHA256SUMS"
-            mkdir -p "sums/$plugin"
-            (cd dist && sha256sum "$plugin-$version"-*.tar.gz) > "$sums"
-            if ! gh release view "$tag" >/dev/null 2>&1; then
-              gh release create "$tag" --target "$GITHUB_SHA" --draft \
-                --title "$plugin $version" --notes-file "notes/$plugin.md"
-            fi
-            gh release upload "$tag" dist/"$plugin-$version"-*.tar.gz "$sums" --clobber
-            gh release edit "$tag" --draft=false --title "$plugin $version" --notes-file "notes/$plugin.md"
-            python3 tools/store.py index "$plugin" \
-              --version "$version" \
-              --dist dist \
-              --base "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag" \
-              --changelog-file "notes/$plugin.md"
-          done < <(python3 -c '
+          mapfile -t releases < <(python3 -c '
           import json
           for item in json.load(open("plan/plan.json")):
               pid = item["id"]
               ver = item["version"]
               print(f"{pid}\t{ver}")
           ')
+
+          # Phase 1: build and validate steve-store.json, then create draft releases and upload assets.
+          for line in "${releases[@]}"; do
+            IFS=$'\t' read -r plugin version <<< "$line"
+            tag="$plugin-v$version"
+            python3 tools/store.py index "$plugin" \
+              --version "$version" \
+              --dist dist \
+              --base "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag" \
+              --changelog-file "notes/$plugin.md"
+          done
           python3 tools/store.py check
+
+          for line in "${releases[@]}"; do
+            IFS=$'\t' read -r plugin version <<< "$line"
+            tag="$plugin-v$version"
+            sums="sums/$plugin/SHA256SUMS"
+            mkdir -p "sums/$plugin"
+            (cd dist && LC_ALL=C sha256sum "$plugin-$version"-*.tar.gz) > "$sums"
+            if ! gh release view "$tag" >/dev/null 2>&1; then
+              gh release create "$tag" --target "$GITHUB_SHA" --draft \
+                --title "$plugin $version" --notes-file "notes/$plugin.md"
+            fi
+            gh release upload "$tag" dist/"$plugin-$version"-*.tar.gz "$sums" --clobber
+          done
+
+          # Phase 2: publish all releases only after every archive, draft release, and index check succeeded.
+          for line in "${releases[@]}"; do
+            IFS=$'\t' read -r plugin version <<< "$line"
+            tag="$plugin-v$version"
+            gh release edit "$tag" --draft=false --target "$GITHUB_SHA" \
+              --title "$plugin $version" --notes-file "notes/$plugin.md"
+          done
+
+          # Phase 3: commit only steve-store.json onto latest origin/main and push with retry.
+          cp steve-store.json plan/steve-store.json
+          git checkout HEAD -- steve-store.json
+          git checkout --detach origin/main
+          cp plan/steve-store.json steve-store.json
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add steve-store.json
           if ! git diff --cached --quiet; then
             git commit -m "chore(index): release $summary [skip ci]"
             for attempt in 1 2 3; do
+              git fetch origin +refs/heads/main:refs/remotes/origin/main
+              git rebase origin/main
               if git push origin HEAD:main; then
                 break
               fi
               if [ "$attempt" -eq 3 ]; then
                 exit 1
               fi
-              git fetch origin main
-              git rebase origin/main
             done
           fi

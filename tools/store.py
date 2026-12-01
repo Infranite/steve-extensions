@@ -73,12 +73,13 @@ SQUASH_PR_RE = re.compile(r"^(.*?)\s*\(#([1-9]\d*)\)$")
 UPGRADE_RE = re.compile(r"^Upgrade:\s*(.*)$")
 BREAKING_RE = re.compile(r"^BREAKING[ -]CHANGE:\s*(.*)$")
 TRAILER_STOP_RE = re.compile(
-    r"^(?:#{1,6}\s|---|===|```|~~~|Upgrade:\s*$|BREAKING[ -]CHANGE:\s*$"
+    r"^(?:#{1,6}\s|---|===|```|~~~|Upgrade:|BREAKING[ -]CHANGE:"
     r"|[A-Za-z][A-Za-z0-9-]*:\s|(?i:Closes|Fixes|Resolves|Refs)\s+#\d+)"
 )
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 RELEASE_NOTE_HEADING_RE = re.compile(r"^##\s+Release notes?\s*$", re.I)
 NEXT_HEADING_RE = re.compile(r"^#{1,6}\s+")
+HORIZONTAL_RULE_RE = re.compile(r"^\s*-{3,}\s*$")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 
 
@@ -398,13 +399,41 @@ def parse_trailers(text: str, *, validate: bool = False) -> tuple[list[str], lis
     return upgrades, breaking
 
 
+def _strip_html_comments(text: str) -> str:
+    """Remove HTML comments outside fenced code blocks."""
+    out: list[str] = []
+    buf: list[str] = []
+    fence: tuple[str, int] | None = None
+
+    def flush() -> None:
+        if buf:
+            out.extend(HTML_COMMENT_RE.sub("", "\n".join(buf)).split("\n"))
+            buf.clear()
+
+    for line in text.splitlines():
+        fence, toggled = _fence_toggle(line, fence)
+        if toggled or fence is not None:
+            flush()
+            out.append(line)
+        else:
+            buf.append(line)
+    flush()
+    return "\n".join(out)
+
+
 def extract_release_note(pr_body: str) -> str | None:
-    """Return optional `## Release note` section from a PR description, stripping trailers and HTML comments."""
+    """Return optional `## Release note` section from a PR description.
+
+    Stops at the next Markdown heading or `---` separator outside fenced code blocks,
+    strips HTML comments and `Upgrade:` / `BREAKING CHANGE:` trailers outside fences,
+    and collapses excess blank lines outside fences.
+    """
     if not pr_body:
         return None
+    cleaned = _strip_html_comments(pr_body)
     collected: list[str] = []
     in_section, fence = False, None
-    for line in pr_body.splitlines():
+    for line in cleaned.splitlines():
         fence, toggled = _fence_toggle(line, fence)
         if toggled or fence is not None:
             if in_section:
@@ -414,20 +443,21 @@ def extract_release_note(pr_body: str) -> str | None:
             if RELEASE_NOTE_HEADING_RE.match(line.strip()):
                 in_section = True
             continue
-        if NEXT_HEADING_RE.match(line.strip()):
+        if NEXT_HEADING_RE.match(line.strip()) or HORIZONTAL_RULE_RE.match(line):
             break
         collected.append(line)
     if not collected:
         return None
 
-    # Strip trailers and HTML comments outside fences.
-    stripped: list[str] = []
-    i, fence = 0, None
+    # Strip trailers and collapse consecutive blank lines outside fences.
+    out: list[str] = []
+    i, fence, blank_run = 0, None, 0
     while i < len(collected):
         line = collected[i]
         fence, toggled = _fence_toggle(line, fence)
         if toggled or fence is not None:
-            stripped.append(line)
+            out.append(line)
+            blank_run = 0
             i += 1
             continue
         if UPGRADE_RE.match(line) or BREAKING_RE.match(line):
@@ -435,26 +465,15 @@ def extract_release_note(pr_body: str) -> str | None:
             while i < len(collected) and collected[i].strip() and not TRAILER_STOP_RE.match(collected[i]):
                 i += 1
             continue
-        stripped.append(line)
+        if not line.strip():
+            if blank_run == 0:
+                out.append("")
+                blank_run = 1
+        else:
+            out.append(line)
+            blank_run = 0
         i += 1
 
-    out: list[str] = []
-    buf: list[str] = []
-    fence = None
-
-    def flush() -> None:
-        if buf:
-            out.extend(HTML_COMMENT_RE.sub("", "\n".join(buf)).split("\n"))
-            buf.clear()
-
-    for line in stripped:
-        fence, toggled = _fence_toggle(line, fence)
-        if toggled or fence is not None:
-            flush()
-            out.append(line)
-        else:
-            buf.append(line)
-    flush()
     result = "\n".join(out).strip()
     return result or None
 
@@ -613,7 +632,12 @@ def lint_commits(base: str | None, head: str, range_spec: str | None) -> None:
         raise Wrong("\n".join(errors))
 
 
-def latest_plugin_tag(plugin: str, ref: str) -> tuple[tuple[int, int, int], str] | None:
+def latest_plugin_tag(
+    plugin: str,
+    ref: str,
+    *,
+    below: tuple[int, int, int] | None = None,
+) -> tuple[tuple[int, int, int], str] | None:
     pattern = re.compile(rf"^{re.escape(plugin)}-v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\Z")
     r = git("tag", "--merged", ref, "--list", f"{plugin}-v[0-9]*")
     best: tuple[tuple[int, int, int], str] | None = None
@@ -623,6 +647,8 @@ def latest_plugin_tag(plugin: str, ref: str) -> tuple[tuple[int, int, int], str]
         if not m:
             continue
         ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if below is not None and ver >= below:
+            continue
         if best is None or ver > best[0]:
             best = (ver, tag)
     return best
@@ -868,6 +894,17 @@ def read_index_at(ref: str) -> dict:
     return index if isinstance(index, dict) and isinstance(index.get("plugins"), list) else {"store": 1, "name": "", "plugins": []}
 
 
+def _dedupe_entries(entries: list[ChangeEntry]) -> list[ChangeEntry]:
+    out: list[ChangeEntry] = []
+    seen: set[tuple[str, int | None]] = set()
+    for e in entries:
+        key = (e.sha, e.pr_number)
+        if key not in seen:
+            seen.add(key)
+            out.append(e)
+    return out
+
+
 def plan_releases(ref: str = "HEAD", *, use_github: bool = False) -> list[dict]:
     index = read_index_at(ref)
     ids = plugin_ids()
@@ -881,8 +918,8 @@ def plan_releases(ref: str = "HEAD", *, use_github: bool = False) -> list[dict]:
     for group in cargo_groups(ids):
         prefixes = tuple(f"plugins/{m}/" for m in group)
         member_tags: dict[str, tuple[tuple[int, int, int], str] | None] = {}
+        member_idx: dict[str, tuple[int, int, int] | None] = {}
         member_entries: dict[str, list[ChangeEntry]] = {}
-        any_pending = False
 
         for plugin in group:
             tag_info = latest_plugin_tag(plugin, ref)
@@ -894,27 +931,66 @@ def plan_releases(ref: str = "HEAD", *, use_github: bool = False) -> list[dict]:
                     f"{plugin}-v{format_version(idx_ver)} (shallow clone? run with fetch-depth: 0 and fetch-tags: true)"
                 )
             member_tags[plugin] = tag_info
+            member_idx[plugin] = idx_ver
             from_tag = tag_info[1] if tag_info else None
-            entries = _collect_plugin_entries(from_tag, ref, prefixes, use_github=use_github, pr_cache=pr_cache)
-            member_entries[plugin] = entries
-            if entries or tag_info is None:
-                any_pending = True
+            member_entries[plugin] = _collect_plugin_entries(
+                from_tag, ref, prefixes, use_github=use_github, pr_cache=pr_cache
+            )
 
-        if not any_pending:
+        tagged = [(p, t) for p, t in member_tags.items() if t is not None]
+        if not tagged:
+            group_base = None
+            source_members = group
+            has_new_commits = True
+        else:
+            group_base = max(t[0] for _, t in tagged)
+            source_members = [p for p, t in tagged if t[0] == group_base]
+            has_new_commits = any(member_entries[p] for p in source_members)
+
+        if not has_new_commits:
+            assert group_base is not None
+            needs_resume = any(
+                member_tags[p] is None
+                or member_tags[p][0] < group_base
+                or member_idx[p] is None
+                or member_tags[p][0] > member_idx[p]
+                for p in group
+            )
+            if not needs_resume:
+                continue
+
+            version_str = format_version(group_base)
+            resume_entries: dict[str, list[ChangeEntry]] = {}
+            resume_prev: dict[str, tuple[tuple[int, int, int], str] | None] = {}
+            for plugin in group:
+                prev_tag = latest_plugin_tag(plugin, ref, below=group_base)
+                resume_prev[plugin] = prev_tag
+                tag_info = member_tags[plugin]
+                to_ref = tag_info[1] if (tag_info is not None and tag_info[0] == group_base) else ref
+                resume_entries[plugin] = _collect_plugin_entries(
+                    prev_tag[1] if prev_tag else None,
+                    to_ref,
+                    prefixes,
+                    use_github=use_github,
+                    pr_cache=pr_cache,
+                )
+            group_resume_entries = _dedupe_entries([e for p in group for e in resume_entries[p]])
+            for plugin in group:
+                entries = resume_entries[plugin] or group_resume_entries
+                prev_tag = resume_prev[plugin]
+                planned.append(
+                    {
+                        "id": plugin,
+                        "version": version_str,
+                        "previous": format_version(prev_tag[0]) if prev_tag else None,
+                        "bump": "resume",
+                        "changelog": render_changelog(entries),
+                        "commits": [e.sha[:7] for e in entries],
+                    }
+                )
             continue
 
-        bases = [t[0] for t in member_tags.values() if t is not None]
-        group_base = max(bases) if bases else None
-        # Deduplicate group entries by (sha, pr_number) while keeping chronological order.
-        group_entries: list[ChangeEntry] = []
-        seen_keys: set[tuple[str, int | None]] = set()
-        for plugin in group:
-            for e in member_entries[plugin]:
-                key = (e.sha, e.pr_number)
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    group_entries.append(e)
-
+        group_entries = _dedupe_entries([e for p in source_members for e in member_entries[p]])
         next_version, bump = compute_next_version(group_base, group_entries)
 
         for plugin in group:
