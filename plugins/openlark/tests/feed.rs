@@ -506,3 +506,58 @@ async fn gap_for_announced_chat_uses_announced_ext_id_instead_of_wildcard() {
     assert_eq!(item["type"], "gap");
     assert_eq!(item["chats"], json!([GROUP_OC]));
 }
+
+#[tokio::test]
+async fn concurrent_new_chat_announcements_persist_all_chats_to_chats_json() {
+    let rig = Rig::with(|w| {
+        w.delay = Duration::from_millis(30);
+        for i in 10..26_u32 {
+            let cid = i.to_string();
+            w.chats.insert(
+                cid.clone(),
+                json!({"id": cid, "oc": format!("oc_chat_{i}"), "kind": "group", "name": format!("Chat {i}"), "external": false}),
+            );
+        }
+    })
+    .await;
+    let mut hub = rig.hub().await;
+    hub.subscribe_now().await;
+    {
+        let mut w = rig.fake().w();
+        let ts = now_ms() + 100;
+        for i in 10..26_u32 {
+            let cid = i.to_string();
+            let msg = json!({
+                "id": format!("cmsg_{i}"),
+                "chat": cid,
+                "sender": {"id": GRACE, "name": "Grace", "kind": "user"},
+                "created_ms": ts + i64::from(i),
+                "recalled": false,
+                "content": {"type": "text", "text": format!("hi {i}")},
+                "mentions": [],
+            });
+            w.messages.push(msg.clone());
+            w.head += 1;
+            let seq = w.head;
+            w.journal.push(json!({
+                "seq": seq,
+                "kind": "message",
+                "op": "upsert",
+                "chat": cid,
+                "message_id": format!("cmsg_{i}"),
+                "mine": false,
+                "message": msg,
+            }));
+        }
+    }
+    rig.fake().notify();
+    let items = hub.items(16).await;
+    assert_eq!(items.len(), 16);
+
+    let saved: serde_json::Map<String, Value> =
+        serde_json::from_str(&std::fs::read_to_string(rig.data.path().join("chats.json")).unwrap()).unwrap();
+    for i in 10..26_u32 {
+        let cid = i.to_string();
+        assert_eq!(saved.get(&cid).and_then(Value::as_str), Some(format!("oc_chat_{i}").as_str()), "missing {cid}");
+    }
+}
