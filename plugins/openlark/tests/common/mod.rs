@@ -93,6 +93,8 @@ pub struct World {
     pub oc_missing: HashMap<String, usize>,
     /// Every message, in the order of creation.
     pub messages: Vec<Value>,
+    /// Indices in a chat's message slice omitted from `messages.history` (simulating recalled/deleted holes).
+    pub history_holes: HashSet<usize>,
     next_id: u64,
     /// The changes still kept, oldest first.
     pub journal: Vec<Value>,
@@ -155,13 +157,22 @@ impl World {
                 "reactions.write",
                 "people.read",
             ]),
-            features: all(&["changes.v1", "im.v1", "recall.v1", "media.v1", "org.v1", "push_status.v1"]),
+            features: all(&[
+                "changes.v1",
+                "im.v1",
+                "history_time.v1",
+                "recall.v1",
+                "media.v1",
+                "org.v1",
+                "push_status.v1",
+            ]),
             write_mode: None,
             push_connected: true,
             users,
             chats,
             oc_missing: HashMap::new(),
             messages: Vec::new(),
+            history_holes: HashSet::new(),
             next_id: 500,
             journal: Vec::new(),
             head: 0,
@@ -383,12 +394,37 @@ impl Fake {
                 w.message(&text("message")?).cloned().ok_or_else(|| fail("not_found"))
             }
             "messages.history" => {
-                keys(&["chat", "before", "after", "limit"])?;
+                keys(&["chat", "before", "after", "at_ms", "at_direction", "limit"])?;
                 need(&w, "messages.read")?;
                 let chat = text("chat")?;
                 if !w.chats.contains_key(&chat) {
                     return Err(fail("not_found"));
                 }
+                let has_param = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+                let modes = ["before", "after", "at_ms"].into_iter().filter(|k| has_param(k)).count();
+                if modes > 1 {
+                    return Err(invalid());
+                }
+                if has_param("at_direction") && !has_param("at_ms") {
+                    return Err(invalid());
+                }
+                let at_ms = match p.get("at_ms") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        if !w.features.iter().any(|f| f == "history_time.v1") {
+                            return Err(invalid());
+                        }
+                        Some(v.as_i64().filter(|t| *t >= 0).ok_or_else(invalid)?)
+                    }
+                };
+                let at_direction = match p.get("at_direction") {
+                    None | Some(Value::Null) => "after",
+                    Some(v) => match v.as_str() {
+                        Some("after") => "after",
+                        Some("before") => "before",
+                        _ => return Err(invalid()),
+                    },
+                };
                 let all: Vec<&Value> = w.messages.iter().filter(|m| m["chat"] == chat.as_str()).collect();
                 let limit = usize::try_from(p["limit"].as_u64().unwrap_or(50)).unwrap().clamp(1, 100);
                 // a cursor is a position in the chat: `p<n>`
@@ -399,18 +435,28 @@ impl Fake {
                         n.filter(|n| *n <= all.len()).map(Some).ok_or_else(invalid)
                     }
                 };
-                let (start, end) = match (position("before")?, position("after")?) {
-                    (Some(_), Some(_)) => return Err(invalid()),
-                    (Some(before), None) => (before.saturating_sub(limit), before),
-                    (None, Some(after)) => (after, (after + limit).min(all.len())),
-                    (None, None) => (all.len().saturating_sub(limit), all.len()),
+                let (start, end) = if let Some(at_ms) = at_ms {
+                    let split = all.partition_point(|m| m["created_ms"].as_i64().unwrap() < at_ms);
+                    if at_direction == "before" {
+                        (split.saturating_sub(limit), split)
+                    } else {
+                        (split, (split + limit).min(all.len()))
+                    }
+                } else {
+                    match (position("before")?, position("after")?) {
+                        (Some(_), Some(_)) => return Err(invalid()),
+                        (Some(before), None) => (before.saturating_sub(limit), before),
+                        (None, Some(after)) => (after, (after + limit).min(all.len())),
+                        (None, None) => (all.len().saturating_sub(limit), all.len()),
+                    }
                 };
-                let mut page = json!({"items": all[start..end]});
+                let items: Vec<&Value> =
+                    (start..end).filter(|i| !w.history_holes.contains(i)).map(|i| all[i]).collect();
+                let mut page = json!({"items": items});
                 if start > 0 {
                     page["prev"] = format!("p{start}").into();
                 }
-                // the newest page has a `next` too: new messages may follow it
-                if end > start {
+                if start < end && end < all.len() {
                     page["next"] = format!("p{end}").into();
                 }
                 Ok(page)

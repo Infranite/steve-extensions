@@ -191,17 +191,17 @@ impl Bridge {
 
     /// Records a chat the gateway returned and settles the id the Hub sees for it.
     pub async fn remember(&self, chat: &Chat) -> Arc<ChatInfo> {
-        let (info, snapshot) = {
+        let (info, changed) = {
             let mut chats = self.chats.lock().await;
-            let (ext_id, snapshot) = match chats.announced.get(&chat.id) {
-                Some(ext_id) => (ext_id.clone(), None),
+            let (ext_id, changed) = match chats.announced.get(&chat.id) {
+                Some(ext_id) => (ext_id.clone(), false),
                 None => {
                     let ext_id = map::shared_chat_id(chat).unwrap_or(&chat.id).to_string();
                     if ext_id == chat.id && chat.kind != "p2p" {
                         tracing::info!("a group without a shared chat id keeps the gateway's id");
                     }
                     chats.announced.insert(chat.id.clone(), ext_id.clone());
-                    (ext_id, Some(chats.announced.clone()))
+                    (ext_id, true)
                 }
             };
             if chats.by_internal.len() >= CHAT_CACHE {
@@ -212,11 +212,14 @@ impl Bridge {
                 chats.by_shared.insert(info.ext_id.clone(), info.internal.clone());
             }
             chats.by_internal.insert(info.internal.clone(), (info.clone(), Instant::now()));
-            (info, snapshot)
+            (info, changed)
         };
-        if let Some(snapshot) = snapshot {
+        if changed {
             let path = self.announced_path.clone();
             let _io = self.announced_io.lock().await;
+            // Read the latest map after acquiring `announced_io` so concurrent `remember`
+            // calls cannot overwrite a later newcomer with an older snapshot.
+            let snapshot = self.chats.lock().await.announced.clone();
             match tokio::task::spawn_blocking(move || store::write_json(&path, &snapshot)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => tracing::warn!("the chat ids could not be saved: {e}"),
@@ -271,7 +274,10 @@ pub fn features(st: &LinkState) -> Vec<&'static str> {
         out.push("chats.get");
     }
     if has("im.v1", "messages.read") {
-        out.extend(["messages.get", "messages.history"]);
+        out.push("messages.get");
+        if st.has_feature("history_time.v1") {
+            out.push("messages.history");
+        }
     }
     if has("changes.v1", "messages.read") {
         out.extend(["changes", "changes.inline_body"]);

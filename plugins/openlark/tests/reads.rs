@@ -257,7 +257,7 @@ async fn a_page_token_belongs_to_its_read() {
         with(&|p| p["page_token"] = "eyJub3QiOiJvdXJzIn0".into()),
         with(&|p| p["page_token"] = 7.into()),
         // a token of the right read whose place the gateway does not know
-        with(&|p| p["page_token"] = format!("h1:a:{}:{}:{GROUP}:0:p999", base + 5_000, base + 20_000).into()),
+        with(&|p| p["page_token"] = format!("h1:a:{}:{}:{GROUP}:p999", base + 5_000, base + 20_000).into()),
     ];
     for params in stale {
         let refused = hub.call("messages.history", params.clone()).await.unwrap_err();
@@ -286,29 +286,66 @@ async fn a_page_token_belongs_to_its_read() {
     assert_eq!(rig.fake().w().called("messages.history").last().unwrap()["limit"], 100);
 }
 
-/// §4.3: a range whose start cannot be reached is said to be incomplete, never passed off as
-/// whole.
 #[tokio::test]
-async fn a_range_too_deep_to_reach_is_incomplete() {
-    let rig = Rig::start().await;
-    let base = now_ms() - 3_600_000;
-    fill(&rig, 45, base);
+async fn deep_history_locates_7_day_window_on_10k_chat_under_1500ms() {
+    let rig = Rig::with(|w| {
+        w.delay = Duration::from_millis(40);
+    })
+    .await;
+    // 10,000 messages across ~14 days (120s apart).
+    let base = 1_730_000_000_000_i64;
+    let step = 120_000_i64;
+    fill(&rig, 10_000, base);
+    // Overwrite default 1s timestamps from fill with 120s spacing for 14-day span.
+    {
+        let mut w = rig.fake().w();
+        for (i, m) in w.messages.iter_mut().enumerate() {
+            m["created_ms"] = (base + i64::try_from(i).unwrap() * step).into();
+        }
+    }
     let mut hub = rig.hub().await;
-    let params = json!({"chat_id": GROUP_OC, "from_ms": base - 1_000, "to_ms": base + 100_000, "limit": 1});
-    let page = hub.call("messages.history", params.clone()).await.unwrap();
-    assert_eq!(page["complete"], false);
-    // what it did reach is given, and every later page says the same
-    assert_eq!(texts(&page), ["m5"]);
-    let mut next = params.clone();
-    next["page_token"] = page["next_page_token"].clone();
-    let page = hub.call("messages.history", next).await.unwrap();
-    assert_eq!((texts(&page), page["complete"].as_bool()), (vec!["m6".to_string()], Some(false)));
-    // with pages of the Hub's usual size the same range is whole
-    let mut wide = params;
-    wide["limit"] = 50.into();
-    let pages = read_all(&mut hub, wide).await;
-    assert_eq!(pages.iter().flat_map(texts).count(), 45);
-    assert!(pages.iter().all(|p| p["complete"] == true));
+    // Warm chats.get first so timing measures pure history time-anchor call.
+    hub.call("chats.get", json!({"chat_id": GROUP_OC})).await.unwrap();
+
+    // 7 days ago: index 5000..5050 in asc order.
+    let from_ms = base + 5_000 * step;
+    let to_ms = base + 5_050 * step;
+    let t0 = std::time::Instant::now();
+    let asc_page = hub
+        .call(
+            "messages.history",
+            json!({"chat_id": GROUP_OC, "from_ms": from_ms, "to_ms": to_ms, "limit": 50, "order": "asc"}),
+        )
+        .await
+        .unwrap();
+    let elapsed_asc = t0.elapsed();
+    assert_eq!(asc_page["complete"], true);
+    assert_eq!(texts(&asc_page), (5000..5050).map(|i| format!("m{i}")).collect::<Vec<_>>());
+    assert!(elapsed_asc < Duration::from_millis(1500), "asc locate took {elapsed_asc:?}");
+
+    let calls_after_asc = rig.fake().w().called("messages.history");
+    assert_eq!(calls_after_asc.len(), 1);
+    assert_eq!(calls_after_asc[0]["at_ms"], from_ms);
+    assert_eq!(calls_after_asc[0]["at_direction"], "after");
+
+    // 7 days ago: desc order starts from to_ms with at_direction="before".
+    let t1 = std::time::Instant::now();
+    let desc_page = hub
+        .call(
+            "messages.history",
+            json!({"chat_id": GROUP_OC, "from_ms": from_ms, "to_ms": to_ms, "limit": 50, "order": "desc"}),
+        )
+        .await
+        .unwrap();
+    let elapsed_desc = t1.elapsed();
+    assert_eq!(desc_page["complete"], true);
+    assert_eq!(texts(&desc_page), (5000..5050).rev().map(|i| format!("m{i}")).collect::<Vec<_>>());
+    assert!(elapsed_desc < Duration::from_millis(1500), "desc locate took {elapsed_desc:?}");
+
+    let calls_after_desc = rig.fake().w().called("messages.history");
+    assert_eq!(calls_after_desc.len(), 2);
+    assert_eq!(calls_after_desc[1]["at_ms"], to_ms);
+    assert_eq!(calls_after_desc[1]["at_direction"], "before");
 }
 
 #[tokio::test]
@@ -386,57 +423,62 @@ async fn a_gateway_error_keeps_its_meaning() {
 }
 
 #[tokio::test]
-async fn deep_walk_runs_in_bounded_concurrent_waves() {
-    let rig = Rig::with(|w| {
-        w.delay = Duration::from_millis(40);
-    })
-    .await;
+async fn history_handles_duplicate_timestamps_exact_edges_and_mid_range_holes() {
+    let rig = Rig::start().await;
     let base = now_ms() - 3_600_000;
-    fill(&rig, 40, base);
+    {
+        let mut w = rig.fake().w();
+        // 0..3 at base, 3..6 at base+5s, 6..10 hole, 10..15 at base+10s..base+14s.
+        for i in 0..15_i64 {
+            let ts = match i {
+                0..=2 => base,
+                3..=5 => base + 5_000,
+                _ => base + i * 1_000,
+            };
+            w.store(GROUP, GRACE, &format!("d{i}"), ts);
+        }
+        w.history_holes.extend(6..10);
+    }
     let mut hub = rig.hub().await;
-    // Warm chats.get first so timing measures pure walk_back concurrency.
-    hub.call("chats.get", json!({"chat_id": GROUP_OC})).await.unwrap();
 
-    let params = json!({"chat_id": GROUP_OC, "from_ms": base, "to_ms": base + 50_000, "limit": 1});
-    let t0 = std::time::Instant::now();
-    let page = hub.call("messages.history", params).await.unwrap();
-    let elapsed = t0.elapsed();
-    assert_eq!(page["complete"], true);
-    assert_eq!(texts(&page), ["m0"]);
-    // Serial 40 pages * 40ms would take >= 1600ms; 1 + wave1 + wave2 <= ~3 waves (< 600ms).
-    assert!(elapsed < Duration::from_millis(600), "deep walk took {elapsed:?}");
+    // `[from_ms, to_ms)` = `[base + 5_000, base + 13_000)` includes d3..=d5, skips hole 6..10 across
+    // an empty middle page (limit=3 -> [0..3) then [3..6), hole [6..9) is empty page!), and returns d10..=d12.
+    let asc_pages = read_all(
+        &mut hub,
+        json!({"chat_id": GROUP_OC, "from_ms": base + 5_000, "to_ms": base + 13_000, "limit": 3, "order": "asc"}),
+    )
+    .await;
+    assert!(asc_pages.iter().any(|p| texts(p).is_empty()), "expected an empty hole page that still continued");
+    let asc_texts: Vec<String> = asc_pages.iter().flat_map(texts).collect();
+    assert_eq!(asc_texts, ["d3", "d4", "d5", "d10", "d11", "d12"]);
+
+    let desc_pages = read_all(
+        &mut hub,
+        json!({"chat_id": GROUP_OC, "from_ms": base + 5_000, "to_ms": base + 13_000, "limit": 3, "order": "desc"}),
+    )
+    .await;
+    let desc_texts: Vec<String> = desc_pages.iter().flat_map(texts).collect();
+    assert_eq!(desc_texts, ["d12", "d11", "d10", "d5", "d4", "d3"]);
 }
 
 #[tokio::test]
-async fn bracket_probe_matches_exact_boundaries_across_depths() {
-    let rig = Rig::start().await;
-    let base = now_ms() - 3_600_000;
-    fill(&rig, 125, base);
-    let mut hub = rig.hub().await;
+async fn history_reports_unsupported_when_gateway_lacks_history_time_v1() {
+    let rig = Rig::with(|w| {
+        w.features.retain(|f| f != "history_time.v1");
+    })
+    .await;
+    let mut hub = Hub::connect(rig.addr, "/ws", Some(HUB_TOKEN)).await.unwrap();
+    let hello = hub.hello().await.unwrap();
+    let features: Vec<&str> = hello["features"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(!features.contains(&"messages.history"));
+    assert!(features.contains(&"messages.get"));
 
-    // 125 messages at limit=3 (42 pages total): test bounded windows across depths 0, 2, 5, 18, 35, and >40.
-    for (start_idx, end_idx, expected_from, expected_complete) in [
-        (122usize, 125usize, 122usize, true),
-        (116, 120, 116, true),
-        (107, 111, 107, true),
-        (68, 73, 68, true),
-        (17, 22, 17, true),
-        (0, 12, 5, false),
-    ] {
-        let from_ms = if expected_complete { base + i64::try_from(start_idx).unwrap() * 1_000 } else { base - 500 };
-        let to_ms = base + i64::try_from(end_idx).unwrap() * 1_000;
-        let params = json!({"chat_id": GROUP_OC, "from_ms": from_ms, "to_ms": to_ms, "limit": 3, "order": "asc"});
-        let pages = read_all(&mut hub, params).await;
-        assert!(pages.iter().all(|p| p["complete"] == expected_complete), "idx={start_idx}");
-        let got: Vec<String> = pages.iter().flat_map(texts).collect();
-        let expected: Vec<String> = (expected_from..end_idx).map(|i| format!("m{i}")).collect();
-        assert_eq!(got, expected, "idx={start_idx}");
-    }
-
-    // Desc order targeting mid-depth stops accurately too.
-    let desc_params =
-        json!({"chat_id": GROUP_OC, "from_ms": base + 17_000, "to_ms": base + 22_000, "limit": 3, "order": "desc"});
-    let desc_pages = read_all(&mut hub, desc_params).await;
-    let desc_got: Vec<String> = desc_pages.iter().flat_map(texts).collect();
-    assert_eq!(desc_got, ["m21", "m20", "m19", "m18", "m17"]);
+    let now = now_ms();
+    let err = hub
+        .call("messages.history", json!({"chat_id": GROUP_OC, "from_ms": now - 10_000, "to_ms": now}))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&err), "unsupported");
+    assert!(err["message"].as_str().unwrap().contains("history_time.v1"), "{err}");
+    assert!(rig.fake().w().called("messages.history").is_empty());
 }
