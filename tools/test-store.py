@@ -82,6 +82,12 @@ def main() -> None:
         assert artifact["url"] == "dist/echo-0.2.0-x86_64-unknown-linux-gnu.tar.gz"
         assert hashlib.sha256((out / artifact["url"]).read_bytes()).hexdigest() == artifact["sha256"]
 
+        # a connector manifest with contract 1 is valid; other contracts are refused
+        (plugin / "plugin.json").write_text(json.dumps({**manifest, "kind": "connector", "contract": 1}))
+        run(root, "check")
+        (plugin / "plugin.json").write_text(json.dumps({**manifest, "kind": "connector", "contract": 2}))
+        assert "contract" in run(root, "check", ok=False)
+
         # refused: an id that is not the directory, artifacts in a manifest, a package without its entry, a link
         for change, said in [
             ({"id": "other"}, "the directory is"),

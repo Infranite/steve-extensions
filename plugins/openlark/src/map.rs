@@ -27,10 +27,28 @@ pub fn sha256_hex(parts: &[&str]) -> String {
 
 /// The realm of an account: its tenant. `[a-z0-9._-]`, at most 64 bytes.
 pub fn realm(tenant_id: &str) -> String {
+    prefixed_realm("lark-", tenant_id)
+}
+
+/// Separate realm for the connector connection so Hub `{realm}:id:{user}` deduplication never
+/// collides with the pure IM channel connection on the same tenant/user.
+pub fn connector_realm(tenant_id: &str) -> String {
+    prefixed_realm("lark-conn-", tenant_id)
+}
+
+/// Selects the channel or connector realm for `mode`.
+pub fn realm_for(tenant_id: &str, mode: crate::config::Mode) -> String {
+    match mode {
+        crate::config::Mode::Channel => realm(tenant_id),
+        crate::config::Mode::Connector => connector_realm(tenant_id),
+    }
+}
+
+fn prefixed_realm(prefix: &str, tenant_id: &str) -> String {
     let plain = !tenant_id.is_empty()
         && tenant_id.len() <= 48
         && tenant_id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
-    if plain { format!("lark-{tenant_id}") } else { format!("lark-h{}", &sha256_hex(&[tenant_id])[..32]) }
+    if plain { format!("{prefix}{tenant_id}") } else { format!("{prefix}h{}", &sha256_hex(&[tenant_id])[..32]) }
 }
 
 pub fn id_handle(id: &str) -> Value {
@@ -507,5 +525,20 @@ mod tests {
         assert_eq!((v["title"].clone(), v["org"].clone()), (Value::Null, Value::Null));
         let p: Person = serde_json::from_value(json!({"id": "9", "tenant_id": "t2", "external": true})).unwrap();
         assert_eq!(person(&p, Some(&me()), None)["directory"], false);
+    }
+
+    #[test]
+    fn channel_and_connector_realms_are_isolated() {
+        assert_eq!(realm("acme_1"), "lark-acme_1");
+        assert_eq!(connector_realm("acme_1"), "lark-conn-acme_1");
+        assert_ne!(
+            realm_for("acme_1", crate::config::Mode::Channel),
+            realm_for("acme_1", crate::config::Mode::Connector)
+        );
+        let long_id = "Org-With-Uppercase-And-Over-48-Chars-0123456789abcdef";
+        let conn_hashed = connector_realm(long_id);
+        assert!(conn_hashed.starts_with("lark-conn-h"));
+        assert!(conn_hashed.len() <= 64);
+        assert_ne!(realm(long_id), conn_hashed);
     }
 }

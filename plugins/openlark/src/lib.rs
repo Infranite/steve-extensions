@@ -7,7 +7,9 @@
 //! of the external channel protocol.
 
 pub mod bridge;
+pub mod cli;
 pub mod config;
+pub mod connector;
 pub mod ext;
 pub mod feed;
 pub mod gateway;

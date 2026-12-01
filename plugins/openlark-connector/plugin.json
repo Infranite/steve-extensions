@@ -1,0 +1,34 @@
+{
+  "id": "openlark-connector",
+  "name": {"en": "Feishu / Lark (Connector)", "zh-CN": "飞书（以你的身份 · 连接器）"},
+  "summary": {
+    "en": "Read your Feishu / Lark Calendar (`calendar.v1`) as the signed-in person, side by side with the OpenLark IM channel, through an openlark-gateway you run yourself.",
+    "zh-CN": "通过你自己运行的 openlark-gateway 以登录者本人身份接入飞书日历（calendar.v1）与多域能力，与 openlark 纯 IM 通道并存。"
+  },
+  "kind": "connector",
+  "version": "0.1.3",
+  "contract": 1,
+  "entry": "bin/steve-plugin-openlark-connector",
+  "homepage": "https://github.com/Infranite/steve-extensions/tree/main/plugins/openlark-connector",
+  "config": [
+    {
+      "key": "gateway_url",
+      "label": {"en": "Gateway address", "zh-CN": "网关地址"},
+      "hint": {
+        "en": "wss://… or https://…; ws:// and http:// only for a gateway on this machine",
+        "zh-CN": "wss://… 或 https://…；ws:// 和 http:// 只用于本机上的网关"
+      },
+      "required": true
+    },
+    {
+      "key": "gateway_token",
+      "label": {"en": "Gateway credential", "zh-CN": "网关凭据"},
+      "hint": {
+        "en": "Create with `openlark-gateway cred create`. Grant `calendar.read` on the credential to expose `calendar.v1` and calendar events; Steve Hub permissions are separate.",
+        "zh-CN": "用 `openlark-gateway cred create` 创建。凭据包含 `calendar.read` 时开放 `calendar.v1` 日历同步与日历事件流；Steve Hub 权限单独管理。"
+      },
+      "secret": true,
+      "required": true
+    }
+  ]
+}

@@ -45,7 +45,7 @@ TARGETS = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
 
 ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}\Z")
 SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?\Z")
-KINDS = {"channel": {1}}
+KINDS = {"channel": {1}, "connector": {1}}
 MANIFEST_KEYS = ["id", "name", "summary", "kind", "version", "contract", "entry", "homepage", "config"]
 MAX_PLUGINS, MAX_FIELDS = 200, 20
 

@@ -226,6 +226,12 @@ pub struct Change {
     /// A `gap` covers the positions `from..=to` of `chats` (all chats when empty).
     #[serde(default)]
     pub chats: Vec<String>,
+    /// Calendar / non-IM object identifier (e.g. `event/<id>`, `calendar/<id>`, `reminder/<id>`).
+    #[serde(default)]
+    pub object_id: Option<String>,
+    /// Optional non-IM event payload if carried inline by the gateway.
+    #[serde(default)]
+    pub event: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]

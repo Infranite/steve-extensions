@@ -49,14 +49,24 @@ pub enum From {
 /// A running subscription. Dropping it ends it.
 pub struct Feed {
     pub events: mpsc::Receiver<Event>,
-    conn: Arc<Mutex<Arc<GwConn>>>,
+    conn: Option<Arc<Mutex<Arc<GwConn>>>>,
     task: JoinHandle<()>,
 }
 
 impl Feed {
+    pub(crate) fn new(
+        events: mpsc::Receiver<Event>,
+        conn: Option<Arc<Mutex<Arc<GwConn>>>>,
+        task: JoinHandle<()>,
+    ) -> Self {
+        Self { events, conn, task }
+    }
+
     /// Tells the gateway how far the Hub has processed. Nothing depends on it arriving.
     pub fn ack(&self, seq: u64) {
-        self.conn.lock().unwrap_or_else(|e| e.into_inner()).post("changes.ack", json!({"seq": seq}));
+        if let Some(conn) = &self.conn {
+            conn.lock().unwrap_or_else(|e| e.into_inner()).post("changes.ack", json!({"seq": seq}));
+        }
     }
 }
 
@@ -153,7 +163,7 @@ pub async fn open(bridge: &Arc<Bridge>, from: From, subscription: String) -> Rpc
         conn: conn.clone(),
     };
     let task = tokio::spawn(pump.run(changes, events_tx));
-    Ok((Feed { events, conn, task }, Started { watermark_ms, resumed: resume.is_some(), after }))
+    Ok((Feed::new(events, Some(conn), task), Started { watermark_ms, resumed: resume.is_some(), after }))
 }
 
 struct Pump {

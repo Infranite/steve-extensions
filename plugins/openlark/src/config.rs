@@ -6,9 +6,20 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use serde_json::Value;
 use url::Url;
+
+/// Which Steve plugin contract this server exposes.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[value(rename_all = "kebab-case")]
+pub enum Mode {
+    /// IM channel entry (`kind: "channel"`, preserves automatic gap repair).
+    #[default]
+    Channel,
+    /// Multi-domain connector entry (`kind: "connector"`, Connector v2 + profiles).
+    Connector,
+}
 
 #[derive(Parser, Debug, Clone)]
 #[command(name = "steve-plugin-openlark", version, about = "Steve channel plugin: Feishu / Lark as you")]
@@ -29,6 +40,9 @@ pub struct Args {
     /// As an environment variable, `1` turns it on; empty, `0` or `false` leave it off.
     #[arg(long, env = "STEVE_PLUGIN_SUPERVISED", value_parser = clap::builder::FalseyValueParser::new())]
     pub supervised: bool,
+    /// Override which plugin mode this binary serves (`channel` or `connector`).
+    #[arg(long, env = "STEVE_PLUGIN_MODE", value_enum)]
+    pub mode: Option<Mode>,
 }
 
 /// Why the plugin cannot start. No message carries the content of a secret.
@@ -110,16 +124,24 @@ pub struct Settings {
     pub gateway_token: String,
     pub data: PathBuf,
     pub timing: Timing,
+    /// Whether this server acts as an IM channel or as a multi-domain connector.
+    pub mode: Mode,
 }
 
 impl Settings {
-    /// Reads the files the arguments name. The listen address is checked here too.
+    /// Reads the files the arguments name in `Mode::Channel`. The listen address is checked here too.
     pub fn load(args: &Args) -> Result<(SocketAddr, Settings), ConfigError> {
+        Self::load_with_mode(args, Mode::Channel)
+    }
+
+    /// Reads the files the arguments name with `default_mode` when `--mode` is omitted.
+    pub fn load_with_mode(args: &Args, default_mode: Mode) -> Result<(SocketAddr, Settings), ConfigError> {
         let addr = listen_addr(&args.listen)?;
         let token = read_token(&args.token_file)?;
         let (gateway, gateway_token) = read_gateway(&args.config)?;
         prepare_data(&args.data)?;
-        Ok((addr, Settings { token, gateway, gateway_token, data: args.data.clone(), timing: Timing::default() }))
+        let mode = args.mode.unwrap_or(default_mode);
+        Ok((addr, Settings { token, gateway, gateway_token, data: args.data.clone(), timing: Timing::default(), mode }))
     }
 }
 
