@@ -20,4 +20,11 @@ pub mod reads;
 pub mod store;
 pub mod writes;
 
+/// Plugin version injected at release time (`STEVE_PLUGIN_VERSION`), falling back to Cargo's
+/// placeholder version during local development.
+pub const PLUGIN_VERSION: &str = match option_env!("STEVE_PLUGIN_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 pub use bridge::run;

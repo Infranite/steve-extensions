@@ -92,7 +92,7 @@ pub async fn connect(
             "hello",
             json!({
                 "protocol": PROTOCOL,
-                "client": {"name": env!("CARGO_PKG_NAME"), "version": env!("CARGO_PKG_VERSION")},
+                "client": {"name": env!("CARGO_PKG_NAME"), "version": crate::PLUGIN_VERSION},
                 "capabilities": {"changes": wants_changes},
             }),
         )

@@ -1,11 +1,14 @@
-# Releases every plugin whose `plugin.json` names a version the index does not: builds its archive
-# for each target, publishes them as the GitHub release `<id>-v<version>`, and only then points
-# `steve-store.json` at them, so the index never names an archive that is not there.
+# Releases every plugin whose directory changed on `main` since its last `<id>-v<version>` tag:
+# derives the next SemVer version and changelog from Conventional Commits (keeping plugins from a
+# shared Cargo package at the same version), tests and builds archives for each target, publishes
+# GitHub Releases (`<id>-v<version>`) with SHA256SUMS and release notes, and only then updates
+# `steve-store.json` on `main`.
 name: Release
 on:
   push:
     branches: [main]
-    paths: ['plugins/*/plugin.json']
+    paths:
+      - 'plugins/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,24 +16,46 @@ concurrency:
   group: release
   cancel-in-progress: false
 jobs:
-  pending:
+  plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
-      plugins: ${{ steps.pending.outputs.plugins }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - id: pending
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 tools/store.py check
-          echo "plugins=$(python3 tools/store.py pending)" >> "$GITHUB_OUTPUT"
+          python3 tools/store.py plan --github --out plan.json
+          matrix="$(python3 -c '
+          import json
+          plan = json.load(open("plan.json"))
+          items = [{"id": p["id"], "version": p["version"]} for p in plan]
+          print(json.dumps(items, separators=(",", ":")))
+          ')"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.plan.outputs.matrix != '[]'
+        with:
+          name: release-plan
+          path: plan.json
+          if-no-files-found: error
+          retention-days: 2
   build:
-    needs: pending
-    if: needs.pending.outputs.plugins != '[]'
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
     strategy:
       fail-fast: false
       matrix:
-        plugin: ${{ fromJSON(needs.pending.outputs.plugins) }}
+        item: ${{ fromJSON(needs.plan.outputs.matrix) }}
         platform:
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -49,51 +74,94 @@ jobs:
           components: clippy, rustfmt
       - name: Test
         shell: bash
-        run: if [ -x "plugins/${{ matrix.plugin }}/test.sh" ]; then cd "plugins/${{ matrix.plugin }}" && ./test.sh; fi
+        run: if [ -x "plugins/${{ matrix.item.id }}/test.sh" ]; then cd "plugins/${{ matrix.item.id }}" && ./test.sh; fi
       - name: Package
-        run: python3 tools/store.py package "${{ matrix.plugin }}" --target "${{ matrix.platform.target }}" --out dist
+        run: |
+          python3 tools/store.py package "${{ matrix.item.id }}" \
+            --version "${{ matrix.item.version }}" \
+            --target "${{ matrix.platform.target }}" \
+            --out dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: archive-${{ matrix.plugin }}-${{ matrix.platform.target }}
+          name: archive-${{ matrix.item.id }}-${{ matrix.platform.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
           retention-days: 2
   publish:
-    needs: [pending, build]
+    needs: [plan, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      PLUGINS: ${{ needs.pending.outputs.plugins }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          name: release-plan
+          path: plan
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
           pattern: archive-*
           path: dist
           merge-multiple: true
-      - name: Publish the archives, then the index
+      - name: Publish releases and update index
         shell: bash
         run: |
           set -euo pipefail
-          for plugin in $(python3 -c 'import json, os; print(" ".join(json.loads(os.environ["PLUGINS"])))'); do
-            version="$(python3 tools/store.py version "$plugin")"
+          mkdir -p notes sums
+          summary="$(python3 -c '
+          import json
+          from pathlib import Path
+          plan = json.load(open("plan/plan.json"))
+          parts = []
+          for item in plan:
+              pid = item["id"]
+              ver = item["version"]
+              Path(f"notes/{pid}.md").write_text(item["changelog"].strip() + "\n", encoding="utf-8")
+              parts.append(f"{pid} {ver}")
+          print(", ".join(parts))
+          ')"
+          while IFS=$'\t' read -r plugin version; do
             tag="$plugin-v$version"
+            sums="sums/$plugin/SHA256SUMS"
+            mkdir -p "sums/$plugin"
+            (cd dist && sha256sum "$plugin-$version"-*.tar.gz) > "$sums"
             if ! gh release view "$tag" >/dev/null 2>&1; then
-              gh release create "$tag" --target "$GITHUB_SHA" --title "$plugin $version" \
-                --notes "The \`$plugin\` plugin, version $version. Install it from Steve's Plugins page; these archives are what the library's index names."
+              gh release create "$tag" --target "$GITHUB_SHA" --draft \
+                --title "$plugin $version" --notes-file "notes/$plugin.md"
             fi
-            gh release upload "$tag" dist/"$plugin-$version"-*.tar.gz --clobber
-            python3 tools/store.py index "$plugin" --dist dist \
-              --base "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
-          done
+            gh release upload "$tag" dist/"$plugin-$version"-*.tar.gz "$sums" --clobber
+            gh release edit "$tag" --draft=false --title "$plugin $version" --notes-file "notes/$plugin.md"
+            python3 tools/store.py index "$plugin" \
+              --version "$version" \
+              --dist dist \
+              --base "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag" \
+              --changelog-file "notes/$plugin.md"
+          done < <(python3 -c '
+          import json
+          for item in json.load(open("plan/plan.json")):
+              pid = item["id"]
+              ver = item["version"]
+              print(f"{pid}\t{ver}")
+          ')
           python3 tools/store.py check
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add steve-store.json
-          git diff --cached --quiet || git commit -m "Index: $(python3 -c 'import json, os; print(", ".join(json.loads(os.environ["PLUGINS"])))')"
-          git push origin HEAD:main
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(index): release $summary [skip ci]"
+            for attempt in 1 2 3; do
+              if git push origin HEAD:main; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                exit 1
+              fi
+              git fetch origin main
+              git rebase origin/main
+            done
+          fi

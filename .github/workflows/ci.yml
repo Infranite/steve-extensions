@@ -1,6 +1,7 @@
 name: CI
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 permissions:
@@ -12,12 +13,20 @@ jobs:
   library:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Manifests and index
         run: |
           python3 tools/store.py check
           python3 tools/test-store.py
+      - name: Conventional Commits check
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/store.py lint --github-event "$GITHUB_EVENT_PATH"
   plugins:
     strategy:
       fail-fast: false

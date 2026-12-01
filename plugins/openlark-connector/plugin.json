@@ -6,7 +6,6 @@
     "zh-CN": "通过你自己运行的 openlark-gateway 以登录者本人身份接入飞书日历（calendar.v1）及只读多域能力（搜索、文档、任务、会议、审批、邮件、OKR、组织架构），与 openlark 纯 IM 通道并存。"
   },
   "kind": "connector",
-  "version": "0.1.3",
   "contract": 1,
   "entry": "bin/steve-plugin-openlark-connector",
   "homepage": "https://github.com/Infranite/steve-extensions/tree/main/plugins/openlark-connector",
