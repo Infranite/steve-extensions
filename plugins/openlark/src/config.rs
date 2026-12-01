@@ -22,7 +22,7 @@ pub enum Mode {
 }
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "steve-plugin-openlark", version, about = "Steve channel plugin: Feishu / Lark as you")]
+#[command(name = "steve-plugin-openlark", version = crate::PLUGIN_VERSION, about = "Steve channel plugin: Feishu / Lark as you")]
 pub struct Args {
     /// The address to serve the Hub on, `127.0.0.1:<port>`. Only a loopback address is accepted.
     #[arg(long, env = "STEVE_PLUGIN_LISTEN")]

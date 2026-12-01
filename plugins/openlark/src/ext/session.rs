@@ -268,7 +268,7 @@ impl Conn {
         };
         let mut result = json!({
             "protocol": 1,
-            "server": {"name": server_name, "version": env!("CARGO_PKG_VERSION")},
+            "server": {"name": server_name, "version": crate::PLUGIN_VERSION},
             "realm": map::realm_for(&me.tenant_id, mode),
             // the Hub lists the connection under 飞书 / Lark, beside and independent of any bot (§16)
             "platform": map::FEISHU_SYSTEM,

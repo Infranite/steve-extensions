@@ -36,7 +36,7 @@ async fn hello_says_what_this_server_is_and_can_do() {
     let hello = hub.hello().await.unwrap();
     assert_eq!(hello["protocol"], 1);
     assert_eq!(hello["server"]["name"], "steve-plugin-openlark");
-    assert!(hello["server"]["version"].is_string());
+    assert_eq!(hello["server"]["version"], steve_plugin_openlark::PLUGIN_VERSION);
     assert_eq!(hello["realm"], "lark-t1");
     assert_eq!(hello["platform"], "feishu", "listed under 飞书 / Lark at the Hub");
     assert_eq!(hello["time_precision_ms"], 1);

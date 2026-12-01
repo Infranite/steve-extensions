@@ -20,19 +20,19 @@ Installing a plugin runs its program as the Hub's user. What is installed is the
 ## Layout
 
 ```
-steve-store.json           the index Steve reads: every released plugin and its archives
+steve-store.json           the index Steve reads: every released plugin, its changelog and archives
 plugins/<id>/              one plugin
-  plugin.json              its entry in the index, without the archives
-  package.sh               builds it for $TARGET and puts its archive's files under $STAGE
+  plugin.json              static metadata for the index (no version or artifacts)
+  package.sh               builds it for $TARGET with $VERSION/$STEVE_PLUGIN_VERSION under $STAGE
   test.sh                  optional: its tests, run by CI
-tools/store.py             checks manifests, packs archives, writes the index
+tools/store.py             checks manifests, lints commits, plans releases, packs archives, writes the index
 ```
 
 The index format and what a plugin of each kind has to implement are specified in Steve's [deployment guide](https://github.com/Infranite/steve/blob/main/docs/deployment.md#plugins).
 
 ## Adding or changing a plugin
 
-1. Put the plugin in `plugins/<id>/` with a `plugin.json`:
+1. Put the plugin in `plugins/<id>/` with a `plugin.json` (do not set `version`; it is derived automatically at release time):
 
    ```json
    {
@@ -40,7 +40,6 @@ The index format and what a plugin of each kind has to implement are specified i
      "name": "Example",
      "summary": {"en": "What it does", "zh-CN": "它做什么"},
      "kind": "channel",
-     "version": "0.1.0",
      "contract": 1,
      "entry": "bin/example",
      "homepage": "https://github.com/Infranite/steve-extensions/tree/main/plugins/example",
@@ -51,7 +50,9 @@ The index format and what a plugin of each kind has to implement are specified i
    }
    ```
 
-2. Add a `package.sh` that builds for `$TARGET` (a Rust target triple) and leaves the archive's files, the `entry` among them, under `$STAGE`. `$VERSION` is the manifest's version. Only regular files and directories go into an archive.
+   For Rust plugins, keep `version = "0.0.0-dev"` in `Cargo.toml` and read the injected release version from `option_env!("STEVE_PLUGIN_VERSION")`.
+
+2. Add a `package.sh` that builds for `$TARGET` (a Rust target triple) with `$VERSION` / `$STEVE_PLUGIN_VERSION` and leaves the archive's files, the `entry` among them, under `$STAGE`. Only regular files and directories go into an archive.
 3. Check it and try it in a Steve of your own:
 
    ```sh
@@ -63,7 +64,14 @@ The index format and what a plugin of each kind has to implement are specified i
 
 ## Releasing
 
-A plugin is released by changing `version` in its `plugin.json` on `main`. The release workflow builds the archive for each target Steve is released for (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`), publishes them as the GitHub release `<id>-v<version>`, and then commits the new entry to `steve-store.json`. Hubs offer the update the next time their owner reads the library.
+Merging any change under `plugins/**` to `main` releases the affected plugin automatically. Versions and changelogs are derived from [Conventional Commits](https://www.conventionalcommits.org/) since the plugin's last `<id>-v<version>` tag (never hand-edited in `plugin.json` or `Cargo.toml`):
+
+- `!` or `BREAKING CHANGE:` — bumps **MINOR** while on `0.x`, **MAJOR** from `1.0` onward
+- `feat` or an `Upgrade:` trailer — bumps **MINOR**
+- `fix`, `perf`, or other changes under the plugin directory — bumps **PATCH**
+- Plugins produced from the same Cargo package are released together at the same version
+
+The release workflow runs tests, builds the archive for each target Steve is released for (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`), publishes them with `SHA256SUMS` and generated release notes as the GitHub release `<id>-v<version>`, and then commits the updated entry and changelog to `steve-store.json`. Hubs offer the update the next time their owner reads the library.
 
 `steve-store.json` is written by that workflow; do not edit a plugin's entry by hand.
 
