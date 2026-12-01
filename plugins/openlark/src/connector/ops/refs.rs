@@ -152,10 +152,10 @@ pub fn decode_doc_target(s: &str) -> Result<DocTarget, RpcError> {
     if let Some(rest) = s.strip_prefix("doc:kt:") {
         let (kind, token) =
             rest.split_once(':').ok_or_else(|| RpcError::invalid("invalid document token reference"))?;
-        if !component_ok(kind) || !component_ok(token) || doc_link_kind(kind).is_none() {
+        let Some(canonical) = doc_link_kind(kind).filter(|_| component_ok(kind) && component_ok(token)) else {
             return Err(RpcError::invalid("invalid document kind or token reference"));
-        }
-        return Ok(DocTarget::KindToken { kind: kind.to_string(), token: token.to_string() });
+        };
+        return Ok(DocTarget::KindToken { kind: canonical.to_string(), token: token.to_string() });
     }
     if let Ok((_, token)) = decode_pair(s, "wiki_node", "wiki node") {
         return Ok(DocTarget::KindToken { kind: "wiki".to_string(), token: token.to_string() });
@@ -1010,4 +1010,28 @@ pub fn extract_references(op_name: &str, result: &Value, me: Option<&Identity>) 
         _ => {}
     }
     c.into_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DocTarget, decode_doc_target};
+
+    #[test]
+    fn decode_doc_target_normalizes_alias_kinds() {
+        assert_eq!(
+            decode_doc_target("doc:kt:sheet:shtcn1").unwrap(),
+            DocTarget::KindToken { kind: "sheets".into(), token: "shtcn1".into() }
+        );
+        assert_eq!(
+            decode_doc_target("doc:kt:doc:doccn1").unwrap(),
+            DocTarget::KindToken { kind: "docs".into(), token: "doccn1".into() }
+        );
+        assert_eq!(
+            decode_doc_target("doc:kt:bitable:bascn1").unwrap(),
+            DocTarget::KindToken { kind: "base".into(), token: "bascn1".into() }
+        );
+        assert!(decode_doc_target("doc:kt:unknown:tok1").is_err());
+        assert!(decode_doc_target("doc:kt:sheet:tok:extra").is_err());
+        assert!(decode_doc_target("doc:kt:sheet:").is_err());
+    }
 }

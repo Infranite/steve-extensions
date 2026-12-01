@@ -670,7 +670,7 @@ mod tests {
     }
 
     fn op_name_ok(s: &str) -> bool {
-        !s.is_empty() && s.len() <= 40 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        !s.is_empty() && s.len() <= 40 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     }
 
     #[test]
@@ -683,6 +683,8 @@ mod tests {
         let ops = manifest["operations"].as_array().unwrap();
         assert_eq!(ops.len(), 57);
         assert!(ops.len() <= 64);
+        assert!(!op_name_ok("People_Get"));
+        assert!(!op_name_ok("people-get"));
 
         let mut names = HashSet::new();
         for op in ops {
