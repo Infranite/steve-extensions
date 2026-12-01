@@ -32,7 +32,14 @@ impl Bridge {
             _ => return Err(RpcError::new(Reason::Unsupported, "this server does not have that method")),
         };
         // a method whose feature is not announced is not there (§3.2)
-        if !bridge::features(&self.link.state()).contains(&feature) {
+        let st = self.link.state();
+        if !bridge::features(&st).contains(&feature) {
+            if method == "messages.history" && st.has_feature("im.v1") && st.has_scope("messages.read") {
+                return Err(RpcError::new(
+                    Reason::Unsupported,
+                    "the openlark gateway does not support time-anchored history (history_time.v1); upgrade openlark-gateway",
+                ));
+            }
             return Err(RpcError::new(Reason::Unsupported, "the gateway or its credential does not offer this"));
         }
         match method {

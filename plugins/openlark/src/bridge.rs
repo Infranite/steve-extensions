@@ -271,7 +271,10 @@ pub fn features(st: &LinkState) -> Vec<&'static str> {
         out.push("chats.get");
     }
     if has("im.v1", "messages.read") {
-        out.extend(["messages.get", "messages.history"]);
+        out.push("messages.get");
+        if st.has_feature("history_time.v1") {
+            out.push("messages.history");
+        }
     }
     if has("changes.v1", "messages.read") {
         out.extend(["changes", "changes.inline_body"]);
