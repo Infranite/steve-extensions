@@ -25,8 +25,6 @@ use crate::writes::IdemStore;
 const CHAT_FRESH: std::time::Duration = std::time::Duration::from_secs(600);
 /// The chats remembered at once.
 const CHAT_CACHE: usize = 4096;
-/// How often a group without a shared chat id is looked up again before its own id is used.
-const OC_RETRIES: usize = 2;
 
 struct Chats {
     by_internal: HashMap<String, (Arc<ChatInfo>, Instant)>,
@@ -45,6 +43,8 @@ pub struct Bridge {
     pub write_lock: Mutex<()>,
     pub http: reqwest::Client,
     chats: Mutex<Chats>,
+    chat_inflight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    announced_io: Mutex<()>,
     announced_path: PathBuf,
     /// Becomes true when the bridge shuts down.
     pub stop: watch::Receiver<bool>,
@@ -70,6 +70,8 @@ impl Bridge {
             write_lock: Mutex::new(()),
             http,
             chats: Mutex::new(Chats { by_internal: HashMap::new(), by_shared, announced }),
+            chat_inflight: Mutex::new(HashMap::new()),
+            announced_io: Mutex::new(()),
             announced_path,
             stop,
             alive,
@@ -141,8 +143,29 @@ impl Bridge {
         }
     }
 
-    /// The chat with this gateway id, from memory or from the gateway.
+    /// The previously announced external id for `internal_id`, if this chat was ever settled.
+    pub async fn announced_ext_id(&self, internal_id: &str) -> Option<String> {
+        self.chats.lock().await.announced.get(internal_id).cloned()
+    }
+
+    /// The chat with this gateway id, from memory or from the gateway (singleflight per chat).
     pub async fn chat_by_internal(&self, id: &str) -> Result<Arc<ChatInfo>, GwError> {
+        {
+            let chats = self.chats.lock().await;
+            if let Some((info, at)) = chats.by_internal.get(id)
+                && at.elapsed() < CHAT_FRESH
+            {
+                return Ok(info.clone());
+            }
+        }
+        let flight_lock = {
+            let mut inflight = self.chat_inflight.lock().await;
+            if inflight.len() >= CHAT_CACHE {
+                inflight.retain(|_, v| Arc::strong_count(v) > 1);
+            }
+            inflight.entry(id.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+        };
+        let _guard = flight_lock.lock().await;
         let stale = {
             let chats = self.chats.lock().await;
             match chats.by_internal.get(id) {
@@ -151,7 +174,7 @@ impl Bridge {
                 None => None,
             }
         };
-        let fetched = self.fetch_chat(id, stale.is_some()).await;
+        let fetched = self.fetch_chat(id).await;
         match (fetched, stale) {
             (Ok(chat), _) => Ok(self.remember(&chat).await),
             // the name may be old, the id is not
@@ -160,49 +183,46 @@ impl Bridge {
         }
     }
 
-    /// Reads a chat. A group can lack its shared id for a short while after the gateway failed
-    /// to translate it, so a first sight without one is asked again before it is settled.
-    async fn fetch_chat(&self, id: &str, known: bool) -> Result<Chat, GwError> {
-        let mut tries = 0;
-        loop {
-            let chat: Chat = self.link.call("chats.get", json!({"chat": id})).await?;
-            let settled = known
-                || map::shared_chat_id(&chat).is_some()
-                || chat.kind == "p2p"
-                || self.chats.lock().await.announced.contains_key(id);
-            if settled || tries >= OC_RETRIES {
-                return Ok(chat);
-            }
-            tries += 1;
-            tokio::time::sleep(self.settings.timing.oc_retry).await;
-        }
+    /// Reads a chat once and settles immediately without retrying missing `oc_` ids
+    /// (gateway caches misses negatively for 60 s).
+    async fn fetch_chat(&self, id: &str) -> Result<Chat, GwError> {
+        self.link.call("chats.get", json!({"chat": id})).await
     }
 
     /// Records a chat the gateway returned and settles the id the Hub sees for it.
     pub async fn remember(&self, chat: &Chat) -> Arc<ChatInfo> {
-        let mut chats = self.chats.lock().await;
-        let ext_id = match chats.announced.get(&chat.id) {
-            Some(ext_id) => ext_id.clone(),
-            None => {
-                let ext_id = map::shared_chat_id(chat).unwrap_or(&chat.id).to_string();
-                if ext_id == chat.id && chat.kind != "p2p" {
-                    tracing::info!("a group without a shared chat id keeps the gateway's id");
+        let (info, snapshot) = {
+            let mut chats = self.chats.lock().await;
+            let (ext_id, snapshot) = match chats.announced.get(&chat.id) {
+                Some(ext_id) => (ext_id.clone(), None),
+                None => {
+                    let ext_id = map::shared_chat_id(chat).unwrap_or(&chat.id).to_string();
+                    if ext_id == chat.id && chat.kind != "p2p" {
+                        tracing::info!("a group without a shared chat id keeps the gateway's id");
+                    }
+                    chats.announced.insert(chat.id.clone(), ext_id.clone());
+                    (ext_id, Some(chats.announced.clone()))
                 }
-                chats.announced.insert(chat.id.clone(), ext_id.clone());
-                if let Err(e) = store::write_json(&self.announced_path, &chats.announced) {
-                    tracing::warn!("the chat ids could not be saved: {e}");
-                }
-                ext_id
+            };
+            if chats.by_internal.len() >= CHAT_CACHE {
+                chats.by_internal.clear();
             }
+            let info = Arc::new(ChatInfo::new(chat, ext_id));
+            if info.ext_id != info.internal {
+                chats.by_shared.insert(info.ext_id.clone(), info.internal.clone());
+            }
+            chats.by_internal.insert(info.internal.clone(), (info.clone(), Instant::now()));
+            (info, snapshot)
         };
-        if chats.by_internal.len() >= CHAT_CACHE {
-            chats.by_internal.clear();
+        if let Some(snapshot) = snapshot {
+            let path = self.announced_path.clone();
+            let _io = self.announced_io.lock().await;
+            match tokio::task::spawn_blocking(move || store::write_json(&path, &snapshot)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!("the chat ids could not be saved: {e}"),
+                Err(e) => tracing::warn!("the chat ids save task failed: {e}"),
+            }
         }
-        let info = Arc::new(ChatInfo::new(chat, ext_id));
-        if info.ext_id != info.internal {
-            chats.by_shared.insert(info.ext_id.clone(), info.internal.clone());
-        }
-        chats.by_internal.insert(info.internal.clone(), (info.clone(), Instant::now()));
         info
     }
 

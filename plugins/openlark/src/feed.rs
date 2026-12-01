@@ -8,6 +8,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -19,6 +20,8 @@ use crate::gateway::link::Identity;
 use crate::gateway::wire::{Change, Message, Subscribed};
 use crate::map::{self, Ctx, sha256_hex};
 
+/// Bounded concurrency when digesting a `changes.batch` into Hub items.
+const FEED_PARALLEL: usize = 8;
 /// The bytes of items one batch may carry, well inside the 1 MiB frame.
 const BATCH_BYTES: usize = 400 * 1024;
 /// An inlined message above this is left for the Hub to fetch with `messages.get`.
@@ -230,17 +233,34 @@ impl Pump {
         }
     }
 
-    /// Turns one gateway batch into one or more of the Hub's, in order.
+    /// Turns one gateway batch into one or more of the Hub's, concurrently while preserving `seq` order.
     async fn convert(&mut self, changes: Vec<Change>) -> Vec<Batch> {
+        let mut eligible = Vec::with_capacity(changes.len());
+        let mut high_seq = self.last_seq;
+        for change in changes {
+            if change.seq <= high_seq {
+                continue;
+            }
+            high_seq = change.seq;
+            eligible.push(change);
+        }
+        let this: &Self = self;
+        let resolved: Vec<(u64, Option<Value>)> = futures::stream::iter(eligible)
+            .map(|change| async move {
+                let seq = change.seq;
+                let item = this.item(&change).await;
+                (seq, item)
+            })
+            .buffered(FEED_PARALLEL)
+            .collect()
+            .await;
+
         let mut out = Vec::new();
         let mut items: Vec<Value> = Vec::new();
         let mut bytes = 0;
         let mut moved = false;
-        for change in changes {
-            if change.seq <= self.last_seq {
-                continue;
-            }
-            if let Some(item) = self.item(&change).await {
+        for (seq, item) in resolved {
+            if let Some(item) = item {
                 let size = item.to_string().len();
                 if !items.is_empty() && (items.len() >= MAX_BATCH_ITEMS || bytes + size > BATCH_BYTES) {
                     out.push(self.batch(std::mem::take(&mut items)));
@@ -249,7 +269,7 @@ impl Pump {
                 bytes += size;
                 items.push(item);
             }
-            self.last_seq = change.seq;
+            self.last_seq = seq;
             moved = true;
         }
         // a batch whose changes were all left out still moves the cursor
@@ -274,10 +294,17 @@ impl Pump {
         json!({"type": "gap", "chats": chats, "from_ms": from_ms, "to_ms": to_ms, "reason": reason})
     }
 
+    async fn resolve_ext_id_or_announced(&self, internal_id: &str) -> Option<String> {
+        if let Ok(info) = self.bridge.chat_by_internal(internal_id).await {
+            return Some(info.ext_id.clone());
+        }
+        self.bridge.announced_ext_id(internal_id).await
+    }
+
     /// A gap for one chat by its gateway id, or for every chat when it cannot be named.
     async fn chat_gap(&self, chat: Option<&str>, reason: &str) -> Value {
         let known = match chat {
-            Some(chat) => self.bridge.chat_by_internal(chat).await.ok().map(|c| c.ext_id.clone()),
+            Some(chat) => self.resolve_ext_id_or_announced(chat).await,
             None => None,
         };
         self.gap(known.into_iter().collect(), reason)
@@ -288,10 +315,10 @@ impl Pump {
             "gap" => {
                 let mut chats = Vec::new();
                 for chat in &change.chats {
-                    match self.bridge.chat_by_internal(chat).await {
-                        Ok(info) => chats.push(info.ext_id.clone()),
+                    match self.resolve_ext_id_or_announced(chat).await {
+                        Some(ext_id) => chats.push(ext_id),
                         // one chat that cannot be named makes it a gap of all
-                        Err(_) => {
+                        None => {
                             chats.clear();
                             break;
                         }
@@ -343,7 +370,8 @@ impl Pump {
             return None;
         }
         let Ok(chat) = self.bridge.chat_by_internal(&message.chat).await else {
-            return Some(self.gap(Vec::new(), "a message in a chat the gateway could not describe"));
+            let fallback: Vec<String> = self.bridge.announced_ext_id(&message.chat).await.into_iter().collect();
+            return Some(self.gap(fallback, "a message in a chat the gateway could not describe"));
         };
         if message.recalled {
             return Some(json!({"type": "message_recalled", "chat_id": chat.ext_id, "source_id": message.id}));

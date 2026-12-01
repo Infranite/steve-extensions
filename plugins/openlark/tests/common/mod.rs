@@ -115,6 +115,8 @@ pub struct World {
     pub failed_calendars: Vec<String>,
     /// Scripted responses for multi-domain read RPCs (`method -> result JSON`).
     pub rpc_results: HashMap<String, Value>,
+    /// Optional artificial RPC latency for testing concurrency.
+    pub delay: Duration,
 }
 
 impl World {
@@ -176,6 +178,7 @@ impl World {
             calendar_event_details: HashMap::new(),
             failed_calendars: Vec::new(),
             rpc_results: HashMap::new(),
+            delay: Duration::ZERO,
         }
     }
 
@@ -242,6 +245,11 @@ impl Fake {
         };
         self.head.send_replace(seq);
         seq
+    }
+
+    pub fn notify(&self) {
+        let head = self.w().head;
+        self.head.send_replace(head);
     }
 
     /// A message somebody posts now: stored and journaled. Returns the message.
@@ -622,7 +630,7 @@ impl Fake {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ConnState {
     hello: bool,
     changes: bool,
@@ -648,12 +656,31 @@ async fn agent_conn(mut socket: WebSocket, fake: Arc<Fake>) {
     let mut head = fake.head.subscribe();
     let mut kick = fake.kick.subscribe();
     let mut conn = ConnState::default();
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let format_reply = |id: Value, res: Result<Value, (String, Option<u64>)>| -> String {
+        match res {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+            Err((code, retry_after_ms)) => {
+                let mut data = json!({"code": code});
+                if let Some(ms) = retry_after_ms {
+                    data["retry_after_ms"] = ms.into();
+                }
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "refused", "data": data}})
+                    .to_string()
+            }
+        }
+    };
     loop {
         tokio::select! {
             _ = kick.changed() => {
                 let code = if fake.w().revoked { 4401 } else { 1001 };
                 let _ = socket.send(AxMessage::Close(Some(CloseFrame { code, reason: "".into() }))).await;
                 return;
+            }
+            Some(frame) = reply_rx.recv() => {
+                if socket.send(AxMessage::Text(frame.into())).await.is_err() {
+                    return;
+                }
             }
             _ = head.changed(), if conn.sent.is_some() => {}
             frame = socket.recv() => {
@@ -664,18 +691,28 @@ async fn agent_conn(mut socket: WebSocket, fake: Arc<Fake>) {
                 };
                 let v: Value = serde_json::from_str(text.as_str()).expect("the bridge sends JSON");
                 let method = v["method"].as_str().expect("the bridge sends requests").to_string();
-                let answer = match fake.handle(&mut conn, &method, &v["params"]) {
-                    Ok(result) => json!({"jsonrpc": "2.0", "id": v["id"], "result": result}),
-                    Err((code, retry_after_ms)) => {
-                        let mut data = json!({"code": code});
-                        if let Some(ms) = retry_after_ms {
-                            data["retry_after_ms"] = ms.into();
-                        }
-                        json!({"jsonrpc": "2.0", "id": v["id"], "error": {"code": -32000, "message": "refused", "data": data}})
+                let delay = fake.w().delay;
+                let async_rpc = !delay.is_zero()
+                    && matches!(
+                        method.as_str(),
+                        "chats.get" | "chats.resolve" | "messages.get" | "messages.history" | "people.batch" | "people.get"
+                    );
+                if async_rpc {
+                    let fake_c = fake.clone();
+                    let mut conn_c = conn.clone();
+                    let tx = reply_tx.clone();
+                    let id = v["id"].clone();
+                    let params = v["params"].clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let frame = format_reply(id, fake_c.handle(&mut conn_c, &method, &params));
+                        let _ = tx.send(frame);
+                    });
+                } else {
+                    let frame = format_reply(v["id"].clone(), fake.handle(&mut conn, &method, &v["params"]));
+                    if socket.send(AxMessage::Text(frame.into())).await.is_err() {
+                        return;
                     }
-                };
-                if socket.send(AxMessage::Text(answer.to_string().into())).await.is_err() {
-                    return;
                 }
             }
         }
@@ -777,7 +814,6 @@ pub fn fast() -> Timing {
         reconnect_max: Duration::from_millis(200),
         hello_wait: Duration::from_millis(600),
         gateway_idle: Duration::from_secs(5),
-        oc_retry: Duration::from_millis(20),
     }
 }
 
