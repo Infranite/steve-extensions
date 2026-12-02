@@ -1554,7 +1554,7 @@ pub fn map_gw_error(err: GwError, not_found: NotFoundKind) -> ChannelError {
         }
         GwError::Rpc { code, retry_after_ms, scope } => {
             let mapped = match code.as_str() {
-                "rate_limited" | "429" => ChannelError::rate_limited(retry_after_ms),
+                "rate_limited" | "429" | "230049" | "230020" | "99991400" => ChannelError::rate_limited(retry_after_ms),
                 "session" | "auth_expired" => {
                     ChannelError::simple(ChannelErrorCode::AuthExpired, RetryDirective::Never, ErrorScope::Connection)
                 }
@@ -1582,8 +1582,14 @@ pub fn map_gw_error(err: GwError, not_found: NotFoundKind) -> ChannelError {
                     RetryDirective::Never,
                     ErrorScope::TargetSpace,
                 ),
-                "message_not_found" => ChannelError::simple(
+                // Feishu 230011 = parent/root message withdrawn or deleted (fail-closed in botmux/Steve).
+                "message_not_found" | "230011" => ChannelError::simple(
                     ChannelErrorCode::MessageNotFound,
+                    RetryDirective::Never,
+                    ErrorScope::Operation,
+                ),
+                "callback_deadline_missed" => ChannelError::simple(
+                    ChannelErrorCode::CallbackDeadlineMissed,
                     RetryDirective::Never,
                     ErrorScope::Operation,
                 ),

@@ -5,13 +5,16 @@
 //! (`workspace_ops.v1`) in one process over either Unix Domain Socket (`NDJSON` + `SMV2` binary
 //! media) or loopback WebSocket (`/ws` + `/v2/media`).
 
+pub mod cards;
 pub mod cli;
 pub mod config;
 pub mod connector;
+pub mod dedup;
 pub mod driver;
 pub mod emoji;
 pub mod gateway;
 pub mod idem;
+pub mod live_turn;
 pub mod map;
 pub mod name_book;
 pub mod store;

@@ -418,6 +418,17 @@ pub struct Change {
     pub object_id: Option<String>,
     #[serde(default)]
     pub event: Option<Value>,
+    /// Interactive card callback (`kind = "interaction"` / `"interaction_expired"`).
+    #[serde(default)]
+    pub interaction_id: Option<String>,
+    #[serde(default)]
+    pub deadline_ms: Option<u32>,
+    #[serde(default)]
+    pub action_id: Option<String>,
+    #[serde(default)]
+    pub values: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub thread: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]

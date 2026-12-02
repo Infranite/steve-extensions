@@ -55,7 +55,7 @@ pub async fn main() -> ExitCode {
 
     let result = match target {
         #[cfg(unix)]
-        BindTarget::Unix(path) => serve_unix_until(&path, driver, shutdown_signal(watch_stdin)).await,
+        BindTarget::Unix(path) => serve_unix_until(&path, driver.clone(), shutdown_signal(watch_stdin)).await,
         BindTarget::Ws { addr, token } => {
             let listener = match TcpListener::bind(addr).await {
                 Ok(l) => l,
@@ -65,10 +65,11 @@ pub async fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            serve_ws_until(listener, token.as_str().to_string(), driver, shutdown_signal(watch_stdin)).await
+            serve_ws_until(listener, token.as_str().to_string(), driver.clone(), shutdown_signal(watch_stdin)).await
         }
     };
 
+    driver.shutdown_live_turns().await;
     let _ = stop_tx.send(true);
     if let Err(e) = result {
         tracing::error!("server error: {e}");

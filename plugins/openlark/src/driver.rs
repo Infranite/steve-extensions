@@ -17,31 +17,35 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use steve_channel_api::{
-    AccountMode, AckBatchReq, ActorOrigin, AssetId, AttachmentSpec, AudienceSpec, AuthState, AuthStateEvent,
+    AccountMode, AckBatchReq, ActionId, ActorOrigin, AssetId, AttachmentSpec, AudienceSpec, AuthState, AuthStateEvent,
     CHANNEL_PROFILE_ID, CHANNEL_PROTOCOL_VERSION, CapabilityGapReason, CapabilityKey, CapabilityState, CardSpec,
-    ChannelCapabilities, ChannelDriver, ChannelError, ChannelErrorCode, ChannelHello, ChannelLimits,
+    ChannelCapabilities, ChannelDriver, ChannelError, ChannelErrorCode, ChannelHello, ChannelLimits, CloseTurnReq,
     ConfigureCapabilitiesReq, DEFAULT_DIRECTORY_PAGE_LIMIT, DEFAULT_MAX_ATTACHMENT_BYTES, DEFAULT_MAX_UNACKED_BATCHES,
     DEFAULT_SPEC_VERSION, DeleteMessageReq, DeleteSpec, DepartmentListPage, DepartmentListReq, DepartmentMembersReq,
     DepartmentRef, DirectoryLookupReq, DirectoryLookupRes, DirectorySearchReq, DirectorySelfContext, DirectorySpec,
     DisconnectReq, DisconnectRes, DriverHealth, EditMessageReq, EditReceipt, EditSpec, ErrorScope, EventId,
     ExpandForwardReq, ForwardedBundle, GapScope, GetMessagesReq, HistoryOrder, HistoryPage, HistoryReq, HistorySpec,
-    IdentityKeyKind, InboundBatch, InboundEnvelope, InboundEvent, InteractionAck, InteractionId,
-    MAX_DIRECT_REPORTS_SEED, MAX_DIRECTORY_PAGE_LIMIT, MAX_REPORTING_CHAIN_HOPS, MEMBER_SCAN_MAX_PAGES_PER_ROUND,
-    MENTION_SCAN_WINDOW_PAGES, MarkReadReq, MediaDownloadReq, MediaKind, MediaPayload, MediaUploadReq, MediaUploadRes,
-    MemberListPage, MemberListReq, MessageCreatedEvent, MessageDeletedEvent, MessageEditedEvent, MessageLocator,
-    MessageReceipt, MessageSourceId, MissingScopeNotice, NameResolutionSource, OpenDirectSpaceReq, OrgMemberProfile,
-    OrgPersonPage, OrgPersonRecord, OutboundTarget, PlatformCode, PlatformMessageId, PluginId, PrincipalId,
-    PrincipalKind, PrincipalRef, ProfileCallReq, ProfileCallRes, ProfileDecl, ProfileLookupReq, ProfileLookupRes,
-    RawJson, ReactionChangedEvent, ReactionId, ReactionOp, ReactionReceipt, ReactionReq, ReactionSpec, RemoteSpaceId,
-    ReplyQuoteSpec, RetryDirective, RevokeStatus, RichTextSpec, SearchReq, SendMessageReq, SpaceListPage, SpaceListReq,
-    SpaceMetadata, StreamGapEvent, StreamGapReason, SubscribeFrom, SubscribeReq, SubscribeRes, SubscriptionId,
-    SyncCursor, TenantInfo, TenantKind, TextStyleFlags, ThreadHistoryReq, ThreadId, ThreadModel, ThreadSpec,
-    ThreadTarget, TimestampMs, TypingReq, UpstreamState, WritePolicy, is_valid_idempotency_key, is_valid_opaque_id,
+    IdentityKeyKind, InboundBatch, InboundEnvelope, InboundEvent, InteractionAck, InteractionEvent, InteractionId,
+    InteractivitySpec, LiveTurnSpec, MAX_DIRECT_REPORTS_SEED, MAX_DIRECTORY_PAGE_LIMIT, MAX_REPORTING_CHAIN_HOPS,
+    MEMBER_SCAN_MAX_PAGES_PER_ROUND, MENTION_SCAN_WINDOW_PAGES, MarkReadReq, MediaDownloadReq, MediaKind, MediaPayload,
+    MediaUploadReq, MediaUploadRes, MemberListPage, MemberListReq, MessageCreatedEvent, MessageDeletedEvent,
+    MessageEditedEvent, MessageLocator, MessageReceipt, MessageSourceId, MissingScopeNotice, NameResolutionSource,
+    OpenDirectSpaceReq, OpenTurnReq, OrgMemberProfile, OrgPersonPage, OrgPersonRecord, OutboundTarget, PlatformCode,
+    PlatformMessageId, PluginId, PrincipalId, PrincipalKind, PrincipalRef, ProactiveNotifyReq, ProfileCallReq,
+    ProfileCallRes, ProfileDecl, ProfileLookupReq, ProfileLookupRes, PromptApprovalReq, PromptHumanInputReq, RawJson,
+    ReactionChangedEvent, ReactionId, ReactionOp, ReactionReceipt, ReactionReq, ReactionSpec, RemoteSpaceId,
+    ReplyQuoteSpec, RetryDirective, RevokeStatus, RichTextSpec, SearchReq, SendMessageReq, SettleApprovalReq,
+    SettleHumanInputReq, SpaceListPage, SpaceListReq, SpaceMetadata, StreamGapEvent, StreamGapReason, SubscribeFrom,
+    SubscribeReq, SubscribeRes, SubscriptionId, SyncCursor, TenantInfo, TenantKind, TextStyleFlags, ThreadHistoryReq,
+    ThreadId, ThreadModel, ThreadSpec, ThreadTarget, TimestampMs, TurnEventReq, TurnHandle, TurnReceipt, TypingReq,
+    UpstreamState, WritePolicy, is_valid_idempotency_key, is_valid_opaque_id,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 
+use crate::cards::MAX_ANSWER_RUNES;
 use crate::config::Settings;
 use crate::connector;
+use crate::dedup::{AccountPacer, InboundDedupStore, feishu_dedupe_uuid};
 use crate::emoji;
 use crate::gateway::client::GwError;
 use crate::gateway::link::{Identity, Link, LinkState, LinkStatus, Session};
@@ -51,6 +55,9 @@ use crate::gateway::wire::{
     Subscribed,
 };
 use crate::idem::{IdemCheck, IdemStore, StoredReceipt};
+use crate::live_turn::{
+    DEFAULT_STREAM_UPDATE_INTERVAL_MS, INTERACTION_ACK_DEADLINE_MS, LiveTurnManager, PrevalidationVerdict,
+};
 use crate::map::{self, NotFoundKind};
 use crate::name_book::NameBook;
 
@@ -161,6 +168,9 @@ pub struct OpenLarkDriver {
     pub(crate) link: Arc<Link>,
     http: reqwest::Client,
     idem: Arc<Mutex<IdemStore>>,
+    inbound_dedup: Arc<Mutex<InboundDedupStore>>,
+    pacer: Arc<Mutex<AccountPacer>>,
+    live_turns: Arc<LiveTurnManager>,
     name_book: Arc<Mutex<NameBook>>,
     self_org_cache: Arc<Mutex<Option<OrgMemberProfile>>>,
     stream_hub: Arc<Mutex<StreamHub>>,
@@ -190,12 +200,24 @@ impl OpenLarkDriver {
 
         let initial_enabled = settings.enabled_capabilities.as_ref().map(|list| list.iter().copied().collect());
         let idem = Arc::new(Mutex::new(IdemStore::open(&settings.data)));
+        let inbound_dedup = Arc::new(Mutex::new(InboundDedupStore::open(&settings.data)));
+        let pacer = Arc::new(Mutex::new(AccountPacer::default()));
+        let live_turns = LiveTurnManager::new(
+            Arc::clone(&link),
+            http.clone(),
+            settings.gateway.media.clone(),
+            settings.gateway_token.as_str().to_string(),
+            DEFAULT_STREAM_UPDATE_INTERVAL_MS,
+        );
         let name_book = Arc::new(Mutex::new(NameBook::open(&settings.data)));
         let driver = Arc::new(Self {
             settings,
             link,
             http,
             idem,
+            inbound_dedup,
+            pacer,
+            live_turns,
             name_book,
             self_org_cache: Arc::new(Mutex::new(None)),
             stream_hub: Arc::new(Mutex::new(StreamHub::default())),
@@ -212,6 +234,12 @@ impl OpenLarkDriver {
 
         tokio::spawn(driver.clone().run_feeder(changes_rx, barrier_rx, stop));
         driver
+    }
+
+    /// Graceful shutdown hook terminalizing all still-running Bot live execution cards to
+    /// `Cancelled` so no spinning ghost cards remain after process exit.
+    pub async fn shutdown_live_turns(&self) -> usize {
+        self.live_turns.terminalize_all_for_shutdown().await
     }
 
     /// Returns the currently signed-in Feishu account identity, or `NotReady` before first hello.
@@ -302,12 +330,22 @@ impl OpenLarkDriver {
         map::classify_tenant(identity, has_org_dir)
     }
 
-    /// Computes the dynamic capability matrix gated strictly by `tenant ∩ features ∩ scopes ∩ write_policy ∩ user config`.
+    /// Determines whether the signed-in Feishu account is a Bot (`AccountMode::Bot`) or a
+    /// delegated personal user account (`AccountMode::DelegatedUser`).
+    fn account_mode_of(identity: &Identity) -> AccountMode {
+        match identity.user.kind.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("bot") | Some("app") => AccountMode::Bot,
+            _ => AccountMode::DelegatedUser,
+        }
+    }
+
+    /// Computes the dynamic capability matrix gated strictly by `account_mode ∩ tenant ∩ features ∩ scopes ∩ write_policy ∩ user config`.
     async fn compute_capabilities(&self, st: &LinkState, write_policy: WritePolicy) -> ChannelCapabilities {
+        let account_mode = st.identity.as_ref().map(Self::account_mode_of).unwrap_or(AccountMode::DelegatedUser);
         let tenant_kind =
             st.identity.as_ref().map(|id| self.classify_tenant(id, st).kind).unwrap_or(TenantKind::Unknown);
         let enabled = self.enabled_caps.lock().await.clone();
-        build_capabilities(st, write_policy, tenant_kind, enabled.as_ref())
+        build_capabilities(st, account_mode, write_policy, tenant_kind, enabled.as_ref())
     }
 
     /// Fetches (and caches) `self_org_profile` for enterprise accounts when `people.get` is available.
@@ -530,8 +568,9 @@ impl OpenLarkDriver {
             return Err(ChannelError::write_forbidden());
         }
         let id = self.identity()?;
-        if expected_mode != AccountMode::DelegatedUser || expected_sender.as_str() != id.user.id {
-            return Err(ChannelError::account_changed(expected_mode, AccountMode::DelegatedUser));
+        let actual_mode = Self::account_mode_of(&id);
+        if expected_mode != actual_mode || expected_sender.as_str() != id.user.id {
+            return Err(ChannelError::account_changed(expected_mode, actual_mode));
         }
         Ok((id, st, write_policy))
     }
@@ -788,6 +827,58 @@ impl OpenLarkDriver {
                         self.stream_hub.lock().await.mark_expired(pos);
                     }
                 }
+                "interaction" => {
+                    let Some(space_id) = ch.chat.as_ref().map(|c| c.id().to_string()).filter(|s| is_valid_opaque_id(s))
+                    else {
+                        continue;
+                    };
+                    let Some(interaction_id) =
+                        ch.interaction_id.as_deref().filter(|s| is_valid_opaque_id(s)).map(InteractionId::from)
+                    else {
+                        continue;
+                    };
+                    let Some(action_id) = ch.action_id.as_deref().filter(|s| !s.trim().is_empty()).map(ActionId::from)
+                    else {
+                        continue;
+                    };
+                    let target = match ch.message_id.as_deref().filter(|s| is_valid_opaque_id(s)) {
+                        Some(mid) => MessageLocator::from_source(space_id.clone(), mid),
+                        None => MessageLocator::from_source(space_id.clone(), "src_card"),
+                    };
+                    let actor_user = ch.actor.clone().unwrap_or_default();
+                    let actor = map::principal_ref(&actor_user, None);
+                    let ev = InteractionEvent {
+                        interaction_id: interaction_id.clone(),
+                        deadline_ms: ch.deadline_ms.unwrap_or(INTERACTION_ACK_DEADLINE_MS),
+                        space_id: RemoteSpaceId::from(space_id),
+                        thread_id: ch.thread.as_deref().filter(|s| is_valid_opaque_id(s)).map(ThreadId::from),
+                        target,
+                        actor,
+                        action_id,
+                        values: ch.values,
+                    };
+                    match self.live_turns.prevalidate_and_track_interaction(&ev).await {
+                        PrevalidationVerdict::ForwardToHub => {
+                            self.push_inbound_event(InboundEvent::InteractionTriggered(ev), occurred_at).await;
+                        }
+                        PrevalidationVerdict::RejectLocally { code, reason } => {
+                            tracing::debug!(
+                                interaction_id = %interaction_id,
+                                reason,
+                                "rejected card callback locally at plugin pre-validation"
+                            );
+                            self.live_turns.send_local_reject_toast(&interaction_id, code).await;
+                        }
+                    }
+                }
+                "interaction_expired" => {
+                    if let Some(interaction_id) =
+                        ch.interaction_id.as_deref().filter(|s| is_valid_opaque_id(s)).map(InteractionId::from)
+                    {
+                        let deadline = ch.deadline_ms.unwrap_or(INTERACTION_ACK_DEADLINE_MS);
+                        self.live_turns.mark_interaction_expired(interaction_id, deadline).await;
+                    }
+                }
                 _ => {}
             }
         }
@@ -863,7 +954,13 @@ impl OpenLarkDriver {
             return;
         }
 
-        // Standard new message (`upsert`): resolve G4 echo attribution via IdemStore + 4-tier sender name fallback.
+        // Standard new message (`upsert`): suppress WebSocket redeliveries via 1,024-entry
+        // persistent SHA-256 receipt window (`dsh-plugin-lark/src/inbound-dedup.ts`), then
+        // resolve G4 echo attribution via IdemStore + 4-tier sender name fallback.
+        let dedup_key = format!("{}\0{}", msg.chat, msg.id);
+        if self.inbound_dedup.lock().await.begin_or_is_duplicate("msg", &dedup_key) {
+            return;
+        }
         self.record_inline_names(&msg).await;
         let (preview_content, _) = map::message_content(&msg, self_id);
         let is_self = ch.mine || msg.sender.id == self_id;
@@ -882,6 +979,7 @@ impl OpenLarkDriver {
         let mut created = map::message_created(&msg, self_id, actor_origin, false);
         self.resolve_sender_name(&msg.chat, &mut created.sender, &msg.mentions, msg.created_ms).await;
         self.push_inbound_event(InboundEvent::MessageCreated(created), TimestampMs::new(msg.created_ms)).await;
+        self.inbound_dedup.lock().await.complete("msg", &dedup_key);
     }
 
     async fn fetch_space_uncached(&self, space_id: &RemoteSpaceId) -> Result<SpaceMetadata, ChannelError> {
@@ -909,8 +1007,9 @@ impl ChannelDriver for OpenLarkDriver {
         let (auth_state, write_policy, _, _) = self.compute_runtime_state(&st).await;
         let tenant = self.classify_tenant(&identity, &st);
         let self_org_profile = self.fetch_self_org_profile(&identity, &st, &tenant).await;
+        let account_mode = Self::account_mode_of(&identity);
         let enabled = self.enabled_caps.lock().await.clone();
-        let capabilities = build_capabilities(&st, write_policy, tenant.kind, enabled.as_ref());
+        let capabilities = build_capabilities(&st, account_mode, write_policy, tenant.kind, enabled.as_ref());
 
         let mut profiles = vec![ProfileDecl {
             id: CHANNEL_PROFILE_ID.to_string(),
@@ -935,7 +1034,7 @@ impl ChannelDriver for OpenLarkDriver {
             plugin_version: crate::PLUGIN_VERSION.to_string(),
             platform_code: PlatformCode::from(PLATFORM_CODE),
             profiles,
-            account_mode: AccountMode::DelegatedUser,
+            account_mode,
             realm: map::realm(&identity.tenant_id),
             tenant,
             self_org_profile,
@@ -962,6 +1061,7 @@ impl ChannelDriver for OpenLarkDriver {
     }
 
     async fn disconnect(&self, req: DisconnectReq) -> Result<DisconnectRes, ChannelError> {
+        let _ = self.shutdown_live_turns().await;
         self.name_book.lock().await.flush();
         if !req.revoke_upstream {
             return Ok(DisconnectRes { revoke_status: RevokeStatus::Skipped, reason_code: None, manual_command: None });
@@ -1677,8 +1777,17 @@ impl ChannelDriver for OpenLarkDriver {
         }
 
         let (method, mut params) = build_send_rpc(&req.target)?;
-        map::attach_outbound_body(&mut params, &rendered);
+        if caps.cards.spec().is_some_and(|c| c.can_send_outbound)
+            && let Some(steve_channel_api::ContentBlock::Card { card }) = req.content.blocks.first()
+        {
+            params.insert("card".to_string(), crate::cards::render_semantic_card(card));
+            params.insert("msg_type".to_string(), json!("interactive"));
+            params.insert("text".to_string(), json!(rendered.text));
+        } else {
+            map::attach_outbound_body(&mut params, &rendered);
+        }
         params.insert("idempotency_key".to_string(), json!(req.idempotency_key.as_str()));
+        params.insert("uuid".to_string(), json!(feishu_dedupe_uuid(req.idempotency_key.as_str())));
 
         #[derive(Deserialize)]
         struct GwSendRes {
@@ -1695,14 +1804,20 @@ impl ChannelDriver for OpenLarkDriver {
 
         let space_str = req.target.space_id.as_str().to_string();
         let plain_sig = req.content.plain_fallback.clone();
+        self.pacer.lock().await.check_ready(Instant::now())?;
         self.idem.lock().await.begin_inflight_send(&space_str, &plain_sig, req.idempotency_key.clone());
 
         let gw_res = self.link.call::<GwSendRes>(method, Value::Object(params)).await;
         let res = match gw_res {
-            Ok(v) => v,
+            Ok(v) => {
+                self.pacer.lock().await.record_success();
+                v
+            }
             Err(e) => {
                 self.idem.lock().await.end_inflight_send(&space_str, &plain_sig, &req.idempotency_key);
-                return Err(self.gw_err_with(e, NotFoundKind::Space).await);
+                let mapped = self.gw_err_with(e, NotFoundKind::Space).await;
+                self.pacer.lock().await.record_error(&mapped, Instant::now());
+                return Err(mapped);
             }
         };
 
@@ -1898,8 +2013,220 @@ impl ChannelDriver for OpenLarkDriver {
         Err(ChannelError::capability_unsupported(CapabilityKey::Signals, CapabilityGapReason::PlatformUnsupported))
     }
 
-    async fn ack_interaction(&self, _interaction_id: &InteractionId, _ack: InteractionAck) -> Result<(), ChannelError> {
-        Err(ChannelError::capability_unsupported(CapabilityKey::Interactivity, CapabilityGapReason::ModeUnsupported))
+    async fn ack_interaction(&self, interaction_id: &InteractionId, ack: InteractionAck) -> Result<(), ChannelError> {
+        let st = self.link.state();
+        let (_, wp, _, _) = self.compute_runtime_state(&st).await;
+        let caps = self.compute_capabilities(&st, wp).await;
+        if !caps.interactivity.is_usable() {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::Interactivity,
+                caps.interactivity.gap_reason().cloned().unwrap_or(CapabilityGapReason::ModeUnsupported),
+            ));
+        }
+        self.live_turns.ack_interaction(interaction_id, ack).await
+    }
+
+    async fn open_turn(&self, req: OpenTurnReq) -> Result<TurnHandle, ChannelError> {
+        let (_, st, wp) = self.check_write_guard(&req.expected_sender, req.expected_mode).await?;
+        let caps = self.compute_capabilities(&st, wp).await;
+        if !caps.live_turn.is_usable() {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::LiveTurn,
+                caps.live_turn.gap_reason().cloned().unwrap_or(CapabilityGapReason::ModeUnsupported),
+            ));
+        }
+        req.validate()?;
+        let payload_hash = IdemStore::hash_payload("turn_open", &(&req.turn_id, &req.target, req.can_stop));
+        if let IdemCheck::Replay(StoredReceipt::TurnOpen(handle)) =
+            self.idem.lock().await.check(&req.idempotency_key, "turn_open", &payload_hash)?
+        {
+            return Ok(handle);
+        }
+        let handle = self.live_turns.open_turn(&req).await?;
+        self.idem.lock().await.record(
+            &req.idempotency_key,
+            "turn_open",
+            payload_hash,
+            StoredReceipt::TurnOpen(handle.clone()),
+        );
+        Ok(handle)
+    }
+
+    async fn push_turn_event(&self, req: TurnEventReq) -> Result<(), ChannelError> {
+        let st = self.link.state();
+        let (_, wp, _, _) = self.compute_runtime_state(&st).await;
+        let caps = self.compute_capabilities(&st, wp).await;
+        if !caps.live_turn.is_usable() {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::LiveTurn,
+                caps.live_turn.gap_reason().cloned().unwrap_or(CapabilityGapReason::ModeUnsupported),
+            ));
+        }
+        self.live_turns.push_turn_event(&req).await
+    }
+
+    async fn close_turn(&self, req: CloseTurnReq) -> Result<TurnReceipt, ChannelError> {
+        let (_, st, wp) = self.check_write_guard(&req.expected_sender, req.expected_mode).await?;
+        let caps = self.compute_capabilities(&st, wp).await;
+        if !caps.live_turn.is_usable() {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::LiveTurn,
+                caps.live_turn.gap_reason().cloned().unwrap_or(CapabilityGapReason::ModeUnsupported),
+            ));
+        }
+        if !is_valid_idempotency_key(req.idempotency_key.as_str()) {
+            return Err(ChannelError::invalid_field("idempotency_key", "invalid_format"));
+        }
+        let payload_hash = IdemStore::hash_payload("turn_close", &(&req.turn_id, req.status, &req.final_markdown));
+        if let IdemCheck::Replay(StoredReceipt::TurnClose(receipt)) =
+            self.idem.lock().await.check(&req.idempotency_key, "turn_close", &payload_hash)?
+        {
+            return Ok(receipt);
+        }
+        let receipt = self.live_turns.close_turn(&req).await?;
+        self.idem.lock().await.record(
+            &req.idempotency_key,
+            "turn_close",
+            payload_hash,
+            StoredReceipt::TurnClose(receipt.clone()),
+        );
+        Ok(receipt)
+    }
+
+    async fn prompt_approval(&self, req: PromptApprovalReq) -> Result<MessageReceipt, ChannelError> {
+        let (_, st, wp) = self.check_write_guard(&req.expected_sender, req.expected_mode).await?;
+        let caps = self.compute_capabilities(&st, wp).await;
+        if !caps.live_turn.spec().is_some_and(|lt| lt.supports_approval_prompt) {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::LiveTurn,
+                caps.live_turn.gap_reason().cloned().unwrap_or(CapabilityGapReason::ModeUnsupported),
+            ));
+        }
+        if !is_valid_idempotency_key(req.idempotency_key.as_str()) {
+            return Err(ChannelError::invalid_field("idempotency_key", "invalid_format"));
+        }
+        let payload_hash = IdemStore::hash_payload("prompt_approval", &(&req.request_id, &req.tool_name, &req.reason));
+        if let IdemCheck::Replay(StoredReceipt::Prompt(receipt)) =
+            self.idem.lock().await.check(&req.idempotency_key, "prompt_approval", &payload_hash)?
+        {
+            return Ok(receipt);
+        }
+        let receipt = self.live_turns.prompt_approval(&req).await?;
+        self.idem.lock().await.record(
+            &req.idempotency_key,
+            "prompt_approval",
+            payload_hash,
+            StoredReceipt::Prompt(receipt.clone()),
+        );
+        Ok(receipt)
+    }
+
+    async fn settle_approval(&self, req: SettleApprovalReq) -> Result<EditReceipt, ChannelError> {
+        let (_, st, wp) = self.check_write_guard(&req.expected_sender, req.expected_mode).await?;
+        let caps = self.compute_capabilities(&st, wp).await;
+        if !caps.live_turn.spec().is_some_and(|lt| lt.supports_approval_prompt) {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::LiveTurn,
+                caps.live_turn.gap_reason().cloned().unwrap_or(CapabilityGapReason::ModeUnsupported),
+            ));
+        }
+        if !is_valid_idempotency_key(req.idempotency_key.as_str()) {
+            return Err(ChannelError::invalid_field("idempotency_key", "invalid_format"));
+        }
+        let payload_hash = IdemStore::hash_payload("settle_approval", &(&req.request_id, req.outcome, &req.target));
+        if let IdemCheck::Replay(StoredReceipt::Settle(receipt)) =
+            self.idem.lock().await.check(&req.idempotency_key, "settle_approval", &payload_hash)?
+        {
+            return Ok(receipt);
+        }
+        let receipt = self.live_turns.settle_approval(&req).await?;
+        self.idem.lock().await.record(
+            &req.idempotency_key,
+            "settle_approval",
+            payload_hash,
+            StoredReceipt::Settle(receipt.clone()),
+        );
+        Ok(receipt)
+    }
+
+    async fn prompt_human_input(&self, req: PromptHumanInputReq) -> Result<MessageReceipt, ChannelError> {
+        let (_, st, wp) = self.check_write_guard(&req.expected_sender, req.expected_mode).await?;
+        let caps = self.compute_capabilities(&st, wp).await;
+        if !caps.live_turn.spec().is_some_and(|lt| lt.supports_human_input_form) {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::LiveTurn,
+                caps.live_turn.gap_reason().cloned().unwrap_or(CapabilityGapReason::ModeUnsupported),
+            ));
+        }
+        req.validate()?;
+        let payload_hash = IdemStore::hash_payload("prompt_input", &(&req.request_id, &req.questions));
+        if let IdemCheck::Replay(StoredReceipt::Prompt(receipt)) =
+            self.idem.lock().await.check(&req.idempotency_key, "prompt_input", &payload_hash)?
+        {
+            return Ok(receipt);
+        }
+        let receipt = self.live_turns.prompt_human_input(&req).await?;
+        self.idem.lock().await.record(
+            &req.idempotency_key,
+            "prompt_input",
+            payload_hash,
+            StoredReceipt::Prompt(receipt.clone()),
+        );
+        Ok(receipt)
+    }
+
+    async fn settle_human_input(&self, req: SettleHumanInputReq) -> Result<EditReceipt, ChannelError> {
+        let (_, st, wp) = self.check_write_guard(&req.expected_sender, req.expected_mode).await?;
+        let caps = self.compute_capabilities(&st, wp).await;
+        if !caps.live_turn.spec().is_some_and(|lt| lt.supports_human_input_form) {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::LiveTurn,
+                caps.live_turn.gap_reason().cloned().unwrap_or(CapabilityGapReason::ModeUnsupported),
+            ));
+        }
+        if !is_valid_idempotency_key(req.idempotency_key.as_str()) {
+            return Err(ChannelError::invalid_field("idempotency_key", "invalid_format"));
+        }
+        let payload_hash = IdemStore::hash_payload("settle_input", &(&req.request_id, req.outcome, &req.target));
+        if let IdemCheck::Replay(StoredReceipt::Settle(receipt)) =
+            self.idem.lock().await.check(&req.idempotency_key, "settle_input", &payload_hash)?
+        {
+            return Ok(receipt);
+        }
+        let receipt = self.live_turns.settle_human_input(&req).await?;
+        self.idem.lock().await.record(
+            &req.idempotency_key,
+            "settle_input",
+            payload_hash,
+            StoredReceipt::Settle(receipt.clone()),
+        );
+        Ok(receipt)
+    }
+
+    async fn send_proactive_notify(&self, req: ProactiveNotifyReq) -> Result<MessageReceipt, ChannelError> {
+        let (_, st, wp) = self.check_write_guard(&req.expected_sender, req.expected_mode).await?;
+        let caps = self.compute_capabilities(&st, wp).await;
+        if !caps.live_turn.spec().is_some_and(|lt| lt.supports_proactive_notify) {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::LiveTurn,
+                caps.live_turn.gap_reason().cloned().unwrap_or(CapabilityGapReason::ModeUnsupported),
+            ));
+        }
+        req.validate()?;
+        let payload_hash = IdemStore::hash_payload("proactive_notify", &(&req.target, req.kind, &req.summary));
+        if let IdemCheck::Replay(StoredReceipt::Notify(receipt)) =
+            self.idem.lock().await.check(&req.idempotency_key, "proactive_notify", &payload_hash)?
+        {
+            return Ok(receipt);
+        }
+        let receipt = self.live_turns.send_proactive_notify(&req).await?;
+        self.idem.lock().await.record(
+            &req.idempotency_key,
+            "proactive_notify",
+            payload_hash,
+            StoredReceipt::Notify(receipt.clone()),
+        );
+        Ok(receipt)
     }
 
     async fn download_media(&self, req: MediaDownloadReq) -> Result<MediaPayload, ChannelError> {
@@ -2404,6 +2731,7 @@ fn slice_people_page(
 
 fn build_capabilities(
     st: &LinkState,
+    account_mode: AccountMode,
     write_policy: WritePolicy,
     tenant_kind: TenantKind,
     enabled: Option<&HashSet<CapabilityKey>>,
@@ -2412,6 +2740,8 @@ fn build_capabilities(
     let has = |f: &str, s: &str| st.has_feature(f) && st.has_scope(s);
     let can_send = write_policy != WritePolicy::Forbidden && has("im.v1", "messages.send");
     let can_read_im = has("im.v1", "messages.read");
+    let is_bot = account_mode == AccountMode::Bot;
+    let bot_cards = is_bot && can_send && st.has_feature("cards.v1");
 
     let threads = if !allowed(CapabilityKey::Threads) {
         CapabilityState::unavailable(CapabilityGapReason::DisabledByRemotePolicy)
@@ -2492,11 +2822,11 @@ fn build_capabilities(
     } else if can_read_im {
         CapabilityState::available(CardSpec {
             can_extract_inbound: true,
-            can_send_outbound: false,
-            supports_actions: false,
+            can_send_outbound: bot_cards,
+            supports_actions: bot_cards,
             supports_fields: true,
             supports_footer: true,
-            max_actions: None,
+            max_actions: bot_cards.then_some(8),
         })
     } else {
         CapabilityState::unavailable(CapabilityGapReason::MissingPermission { scope_code: "messages.read".to_string() })
@@ -2508,7 +2838,7 @@ fn build_capabilities(
         CapabilityState::available(EditSpec {
             receives_inbound_edits: can_read_im,
             can_edit_text: true,
-            can_edit_card: false,
+            can_edit_card: bot_cards,
             min_interval_ms: EDIT_MIN_INTERVAL_MS,
             max_window_secs: None,
             max_edits_per_message: None,
@@ -2600,9 +2930,42 @@ fn build_capabilities(
         CapabilityState::unavailable(CapabilityGapReason::MissingPermission { scope_code: "chats.read".to_string() })
     };
 
-    let interactivity = CapabilityState::unavailable(CapabilityGapReason::ModeUnsupported);
+    let interactivity = if !allowed(CapabilityKey::Interactivity) {
+        CapabilityState::unavailable(CapabilityGapReason::DisabledByRemotePolicy)
+    } else if !is_bot {
+        CapabilityState::unavailable(CapabilityGapReason::ModeUnsupported)
+    } else if bot_cards && st.has_feature("interactions.v1") {
+        CapabilityState::available(InteractivitySpec {
+            card_actions: true,
+            slash_commands: false,
+            ack_deadline_ms: INTERACTION_ACK_DEADLINE_MS,
+            supports_in_place_card_update: true,
+        })
+    } else {
+        CapabilityState::unavailable(CapabilityGapReason::PlatformUnsupported)
+    };
     let signals = CapabilityState::unavailable(CapabilityGapReason::PlatformUnsupported);
     let native_links = CapabilityState::unavailable(CapabilityGapReason::PlatformUnsupported);
+
+    let live_turn = if !allowed(CapabilityKey::LiveTurn) {
+        CapabilityState::unavailable(CapabilityGapReason::DisabledByRemotePolicy)
+    } else if !is_bot {
+        CapabilityState::unavailable(CapabilityGapReason::ModeUnsupported)
+    } else if bot_cards && st.has_feature("edit.v1") {
+        let has_interactive = st.has_feature("interactions.v1");
+        CapabilityState::available(LiveTurnSpec {
+            supports_streaming_updates: true,
+            supports_structured_process: true,
+            supports_stop_action: has_interactive,
+            supports_approval_prompt: has_interactive,
+            supports_human_input_form: has_interactive,
+            supports_proactive_notify: true,
+            stream_update_interval_ms: DEFAULT_STREAM_UPDATE_INTERVAL_MS,
+            max_card_answer_chars: Some(MAX_ANSWER_RUNES as u32),
+        })
+    } else {
+        CapabilityState::unavailable(CapabilityGapReason::PlatformUnsupported)
+    };
 
     let directory = if !allowed(CapabilityKey::Directory) {
         CapabilityState::unavailable(CapabilityGapReason::DisabledByRemotePolicy)
@@ -2642,11 +3005,12 @@ fn build_capabilities(
         signals,
         native_links,
         directory,
+        live_turn,
     }
 }
 
 fn active_channel_capability_names(caps: &ChannelCapabilities) -> Vec<String> {
-    let pairs: [(&str, bool); 15] = [
+    let pairs: [(&str, bool); 16] = [
         ("threads", caps.threads.is_usable()),
         ("reply_quote", caps.reply_quote.is_usable()),
         ("rich_text", caps.rich_text.is_usable()),
@@ -2662,6 +3026,7 @@ fn active_channel_capability_names(caps: &ChannelCapabilities) -> Vec<String> {
         ("signals", caps.signals.is_usable()),
         ("native_links", caps.native_links.is_usable()),
         ("directory", caps.directory.is_usable()),
+        ("live_turn", caps.live_turn.is_usable()),
     ];
     pairs.into_iter().filter(|&(_, on)| on).map(|(k, _)| k.to_string()).collect()
 }

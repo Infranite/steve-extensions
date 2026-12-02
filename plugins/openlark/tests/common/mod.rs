@@ -21,8 +21,9 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use steve_channel_api::{
     AuthState, ChannelError, ChannelErrorCode, ContentBlock, DeleteReason, EmojiRef, ErrorDetail, ForwardExpandRef,
-    ForwardedBundle, GapScope, InlineNode, MentionTarget, MessageContent, MessageLocator, ReactionOp, RemoteSpaceId,
-    StreamGapReason, SyncCursor, SystemNoticeEvent, SystemNoticeKind, ThreadId, TimestampMs, WritePolicy,
+    ForwardedBundle, GapScope, InlineNode, InteractionEvent, InteractionId, MentionTarget, MessageContent,
+    MessageLocator, ReactionOp, RemoteSpaceId, StreamGapReason, SyncCursor, SystemNoticeEvent, SystemNoticeKind,
+    ThreadId, TimestampMs, WritePolicy,
 };
 use steve_channel_conformance::ConformanceHarness;
 use steve_plugin_openlark::config::{Endpoints, Settings, Timing};
@@ -53,6 +54,7 @@ pub struct GatewayFault {
 }
 
 pub struct GatewayState {
+    pub self_kind: String,
     pub tenant_id: String,
     pub tenant_name: Option<String>,
     pub tenant_kind: Option<String>,
@@ -68,6 +70,8 @@ pub struct GatewayState {
     pub org_people: HashMap<String, Value>,
     pub org_dept_members: HashMap<String, Vec<Value>>,
     pub messages: HashMap<String, Value>,
+    pub cards: HashMap<String, Value>,
+    pub interaction_acks: Vec<(String, Value)>,
     pub forwards: HashMap<String, Value>,
     pub media: HashMap<String, StoredMedia>,
     pub custom_rpc: HashMap<String, Value>,
@@ -211,6 +215,7 @@ impl GatewayState {
         org_dept_members.insert("dept_platform".to_string(), vec![p_me, p_peer]);
 
         Self {
+            self_kind: "user".to_string(),
             tenant_id: TENANT_ID.to_string(),
             tenant_name: Some(TENANT_NAME.to_string()),
             tenant_kind: None,
@@ -232,6 +237,8 @@ impl GatewayState {
             org_people,
             org_dept_members,
             messages: HashMap::new(),
+            cards: HashMap::new(),
+            interaction_acks: Vec::new(),
             forwards: HashMap::new(),
             media: HashMap::new(),
             custom_rpc: HashMap::new(),
@@ -244,6 +251,15 @@ impl GatewayState {
             next_media: 1,
             next_ts: TimestampMs::now_utc().as_i64(),
         }
+    }
+
+    /// Mimics a Feishu App Bot account (`kind = "bot"`, `cards.v1`, `interactions.v1`, full `LiveTurn`).
+    pub fn bot() -> Self {
+        let mut s = Self::full();
+        s.self_kind = "bot".to_string();
+        s.features.push("cards.v1".to_string());
+        s.features.push("interactions.v1".to_string());
+        s
     }
 
     /// Mimics a Feishu personal / individual account (`tenant_tag = 2`, no corporate org directory).
@@ -431,7 +447,7 @@ async fn handle_rpc(
                     "name": "Ada",
                     "union_id": "on_self_100",
                     "enterprise_email": st.self_enterprise_email,
-                    "kind": "user",
+                    "kind": st.self_kind,
                 },
                 "tenant": {
                     "id": st.tenant_id,
@@ -451,7 +467,7 @@ async fn handle_rpc(
                 "name": "Ada",
                 "union_id": "on_self_100",
                 "enterprise_email": st.self_enterprise_email,
-                "kind": "user",
+                "kind": st.self_kind,
             },
             "tenant": {
                 "id": st.tenant_id,
@@ -654,7 +670,16 @@ async fn handle_rpc(
             };
             let text = params.get("text").and_then(Value::as_str).unwrap_or("").to_string();
             let md = params.get("markdown").and_then(Value::as_str).map(str::to_string);
-            let content = if let Some(atts) = params.get("attachments").and_then(Value::as_array)
+            let card_val = params.get("card").cloned();
+            let content = if let Some(ref card) = card_val {
+                let summary = card
+                    .get("config")
+                    .and_then(|c| c.get("summary"))
+                    .and_then(|s| s.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&text);
+                json!({ "type": "interactive", "text": summary, "header": card.get("header") })
+            } else if let Some(atts) = params.get("attachments").and_then(Value::as_array)
                 && let Some(first) = atts.first().and_then(Value::as_str)
             {
                 json!({ "type": "image", "ref": first, "caption": if text.is_empty() { Value::Null } else { json!(text) } })
@@ -663,12 +688,15 @@ async fn handle_rpc(
             } else {
                 json!({ "type": "text", "text": text })
             };
+            if let Some(card) = card_val {
+                st.cards.insert(id.clone(), card);
+            }
             let msg = json!({
                 "id": id,
                 "chat": chat,
                 "thread": thread,
                 "parent": parent,
-                "sender": { "id": ME, "name": "Ada", "kind": "user" },
+                "sender": { "id": ME, "name": "Ada", "kind": st.self_kind },
                 "created_ms": ts,
                 "content": content,
             });
@@ -687,13 +715,34 @@ async fn handle_rpc(
         "messages.edit" => {
             let id = params.get("message").and_then(Value::as_str).unwrap_or("");
             let text = params.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            let card_val = params.get("card").cloned();
             let edited_ms = st.alloc_ts();
-            let Some(msg) = st.messages.get_mut(id) else {
+            if !st.messages.contains_key(id) {
                 return Err(gw_rpc_err("message_not_found", None, None));
-            };
-            msg["content"] = json!({ "type": "text", "text": text });
-            msg["edited_ms"] = json!(edited_ms);
+            }
+            if let Some(card) = card_val {
+                let summary = card
+                    .get("config")
+                    .and_then(|c| c.get("summary"))
+                    .and_then(|s| s.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                st.cards.insert(id.to_string(), card);
+                let msg = st.messages.get_mut(id).unwrap();
+                msg["content"] = json!({ "type": "interactive", "text": summary });
+                msg["edited_ms"] = json!(edited_ms);
+            } else {
+                let msg = st.messages.get_mut(id).unwrap();
+                msg["content"] = json!({ "type": "text", "text": text });
+                msg["edited_ms"] = json!(edited_ms);
+            }
             Ok(json!({ "edited_ms": edited_ms, "revision": 2 }))
+        }
+        "interactions.ack" => {
+            let id = params.get("interaction_id").and_then(Value::as_str).unwrap_or("").to_string();
+            st.interaction_acks.push((id, params));
+            Ok(json!({ "ok": true }))
         }
         "messages.recall" => {
             let id = params.get("message").and_then(Value::as_str).unwrap_or("");
@@ -1163,6 +1212,49 @@ impl ConformanceHarness for GatewayHarness {
                 "native_url": bundle.native_url,
             }),
         );
+        true
+    }
+
+    async fn inject_interaction(&self, event: InteractionEvent) -> bool {
+        let mut st = self.gw.state.lock().await;
+        let ts = st.alloc_ts();
+        let mid = event
+            .target
+            .source_id
+            .as_ref()
+            .map(|s| s.as_str().to_string())
+            .or_else(|| event.target.platform_id.as_ref().map(|p| p.as_str().to_string()));
+        st.broadcast_change(json!({
+            "kind": "interaction",
+            "chat": event.space_id.as_str(),
+            "thread": event.thread_id.as_ref().map(|t| t.as_str()),
+            "message_id": mid,
+            "interaction_id": event.interaction_id.as_str(),
+            "deadline_ms": event.deadline_ms,
+            "action_id": event.action_id.as_str(),
+            "values": event.values,
+            "actor": {
+                "id": event.actor.id.as_str(),
+                "name": event.actor.readable_label(),
+                "kind": "user",
+            },
+            "at_ms": ts,
+        }));
+        true
+    }
+
+    async fn mark_interaction_expired(&self, id: InteractionId, deadline_ms: u32, _elapsed_ms: u64) -> bool {
+        {
+            let mut st = self.gw.state.lock().await;
+            let ts = st.alloc_ts();
+            st.broadcast_change(json!({
+                "kind": "interaction_expired",
+                "interaction_id": id.as_str(),
+                "deadline_ms": deadline_ms,
+                "at_ms": ts,
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
         true
     }
 }
