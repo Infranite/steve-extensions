@@ -685,6 +685,13 @@ async fn im_avatars_v1_passthrough_and_proxy_download_respects_avatar_scopes() {
         "m.chat_eng_1.msg_1.img_1".into(),
         common::StoredMedia { bytes: png.clone(), mime: "image/png".into() },
     );
+    state.media.insert(
+        "a.c.chat_eng_1.c3ZnX3hzcw".into(),
+        common::StoredMedia {
+            bytes: b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".to_vec(),
+            mime: "image/svg+xml".into(),
+        },
+    );
 
     let gw = MockGateway::start(state).await;
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -728,6 +735,17 @@ async fn im_avatars_v1_passthrough_and_proxy_download_respects_avatar_scopes() {
         .await
         .unwrap_err();
     assert_eq!(msg_err.code, ChannelErrorCode::CapabilityUnsupported);
+
+    // Non-raster SVG/HTML avatar payloads MUST fail closed (`AttachmentInvalid`).
+    let svg_err = driver
+        .download_media(MediaDownloadReq {
+            locator: MessageLocator { space_id: RemoteSpaceId::from(SPACE_ID), source_id: None, platform_id: None },
+            asset_id: AssetId::from("a.c.chat_eng_1.c3ZnX3hzcw"),
+            max_bytes: 2 * 1024 * 1024,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(svg_err.code, ChannelErrorCode::AttachmentInvalid);
 
     let _ = stop_tx.send(true);
 }

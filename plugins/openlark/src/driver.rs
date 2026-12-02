@@ -2234,6 +2234,8 @@ impl ChannelDriver for OpenLarkDriver {
         }
         let st = self.link.state();
         let asset_str = req.asset_id.as_str();
+        let is_avatar_ref =
+            asset_str.starts_with(CHAT_AVATAR_REF_PREFIX) || asset_str.starts_with(USER_AVATAR_REF_PREFIX);
         let forbidden_scope = if asset_str.starts_with(CHAT_AVATAR_REF_PREFIX) {
             if !st.has_scope("chats.read") {
                 return Err(ChannelError::missing_permission("chats.read"));
@@ -2351,6 +2353,18 @@ impl ChannelDriver for OpenLarkDriver {
             hasher.update(&chunk);
             bytes.extend_from_slice(&chunk);
         }
+        let mime = if is_avatar_ref {
+            let Some(sniffed) = sniff_raster_avatar_mime(&bytes) else {
+                return Err(ChannelError::simple(
+                    ChannelErrorCode::AttachmentInvalid,
+                    RetryDirective::Never,
+                    ErrorScope::Operation,
+                ));
+            };
+            sniffed.to_string()
+        } else {
+            mime
+        };
         Ok(MediaPayload { bytes, mime, sha256_hex: hex::encode(hasher.finalize()) })
     }
 
@@ -3110,5 +3124,20 @@ fn is_loopback_url(url: &url::Url) -> bool {
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
         None => false,
+    }
+}
+
+/// Fail-closed magic-byte raster image detection for proxied avatars (blocks SVG/HTML XSS).
+fn sniff_raster_avatar_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
     }
 }

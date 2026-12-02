@@ -56,8 +56,38 @@ const FEISHU_TENANT_TAG_ENTERPRISE: i32 = 0;
 /// Maximum accepted byte length of a direct public HTTPS avatar URL.
 const MAX_AVATAR_URL_BYTES: usize = 2048;
 
-/// Validates a direct public HTTPS avatar URL (no `http://`, userinfo, IP literals, localhost,
-/// `.local`, control characters, or whitespace).
+/// Strict public cookie-free Feishu / Lark static-resource CDN host suffixes (`im_avatars.v1`).
+const TRUSTED_LARK_AVATAR_CDN_SUFFIXES: &[&str] = &[".feishucdn.com", ".larksuitecdn.com", ".larkcdn.com"];
+
+fn is_valid_dns_subdomain_prefix(prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    prefix.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 63
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
+}
+
+fn is_trusted_lark_avatar_cdn_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if lower.ends_with('.') {
+        return false;
+    }
+    TRUSTED_LARK_AVATAR_CDN_SUFFIXES
+        .iter()
+        .any(|suffix| lower.strip_suffix(suffix).is_some_and(is_valid_dns_subdomain_prefix))
+}
+
+/// Validates a direct public cookie-free Feishu / Lark CDN avatar URL using a strict host
+/// allowlist and default HTTPS port requirement (never a blocklist).
+///
+/// Any URL outside the trusted CDN allowlist returns `None`; callers still receive `avatar_ref`
+/// (`avatar_asset_id`) for authenticated proxy download via `media.download`.
 pub fn sanitize_avatar_url(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty()
@@ -67,31 +97,27 @@ pub fn sanitize_avatar_url(raw: Option<&str>) -> Option<String> {
         return None;
     }
     let parsed = url::Url::parse(trimmed).ok()?;
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
         return None;
     }
     match parsed.host()? {
-        url::Host::Domain(host) => {
-            let lower = host.to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || !lower.contains('.')
-            {
-                return None;
-            }
-        }
-        url::Host::Ipv4(_) | url::Host::Ipv6(_) => return None,
+        url::Host::Domain(host) if is_trusted_lark_avatar_cdn_host(host) => {}
+        _ => return None,
     }
     let normalized = parsed.to_string();
     (normalized.len() <= MAX_AVATAR_URL_BYTES).then_some(normalized)
 }
 
-/// Validates a gateway avatar media ref (`a.c.*` / `a.u.*`) as a `channel.v2` [`AssetId`].
+/// Validates a gateway avatar media ref (`a.c.*` / `a.u.*`) as a URL-segment-safe `channel.v2` [`AssetId`].
 pub fn valid_avatar_asset_id(raw: Option<&str>) -> Option<AssetId> {
     let trimmed = raw?.trim();
-    is_valid_opaque_id(trimmed).then(|| AssetId::from(trimmed))
+    let safe = is_valid_opaque_id(trimmed)
+        && !trimmed.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '%'));
+    safe.then(|| AssetId::from(trimmed))
 }
 
 /// Context describing what kind of resource a gateway `not_found` error refers to.
@@ -1901,11 +1927,35 @@ mod tests {
 
     #[test]
     fn im_avatars_v1_maps_direct_urls_and_proxied_asset_refs() {
+        // Strict Feishu/Lark public CDN allowlist rejects arbitrary/internal/non-443/app hosts.
+        for rejected in [
+            "https://evil.example/pixel.png",
+            "https://metadata.google.internal/computeMetadata/v1",
+            "https://printer.local/a.png",
+            "https://127.0.0.1.nip.io/a.png",
+            "https://s1-imfile.feishucdn.com:8443/static-resource/v1/v3_1~",
+            "https://s1-imfile.feishucdn.com:8080/static-resource/v1/v3_1~",
+            "https://tenant.feishu.cn/api/v1/avatar",
+            "https://feishucdn.com/static-resource/v1/v3_1~",
+            "https://notfeishucdn.com/static-resource/v1/v3_1~",
+            "http://s1-imfile.feishucdn.com/static-resource/v1/v3_1~",
+            "https://user:pass@s1-imfile.feishucdn.com/static-resource/v1/v3_1~",
+        ] {
+            assert_eq!(sanitize_avatar_url(Some(rejected)), None, "must reject {rejected}");
+        }
+        for allowed in [
+            "https://s1-imfile.feishucdn.com/static-resource/v1/v3_ada~?image_size=noop",
+            "https://pan16-usttp.larksuitecdn.com/static-resource/v1/default-avatar_v3_1~",
+            "https://s3-imfile.larkcdn.com/static-resource/v1/v3_1~",
+        ] {
+            assert_eq!(sanitize_avatar_url(Some(allowed)).as_deref(), Some(allowed), "must allow {allowed}");
+        }
+
         let group = Chat {
             id: "c_grp_1".into(),
             kind: "group".into(),
             name: Some("Eng".into()),
-            avatar_url: Some("http://insecure.example.com/blocked.png".into()),
+            avatar_url: Some("https://evil.example/blocked.png".into()),
             avatar_key: Some("v2_grp".into()),
             avatar_ref: Some("a.c.c_grp_1.djJfZ3Jw".into()),
             ..Default::default()
@@ -1918,20 +1968,23 @@ mod tests {
             id: "c_dm_1".into(),
             kind: "p2p".into(),
             name: Some("Ada".into()),
-            avatar_url: Some("https://cdn.example.com/ada.png".into()),
+            avatar_url: Some("https://s16-imfile-sg.feishucdn.com/static-resource/v1/v3_ada~".into()),
             avatar_key: Some("v2_ada".into()),
-            avatar_ref: Some("a.u.u_ada.djJfYWRh".into()),
+            avatar_ref: Some("a.c.c_dm_1.djJfYWRh".into()),
             ..Default::default()
         };
         let dm_meta = space_metadata(&dm);
-        assert_eq!(dm_meta.avatar_url.as_deref(), Some("https://cdn.example.com/ada.png"));
-        assert_eq!(dm_meta.avatar_asset_id.as_ref().map(AssetId::as_str), Some("a.u.u_ada.djJfYWRh"));
+        assert_eq!(
+            dm_meta.avatar_url.as_deref(),
+            Some("https://s16-imfile-sg.feishucdn.com/static-resource/v1/v3_ada~")
+        );
+        assert_eq!(dm_meta.avatar_asset_id.as_ref().map(AssetId::as_str), Some("a.c.c_dm_1.djJfYWRh"));
 
         let person = Person {
             user: User {
                 id: "u_ada".into(),
                 name: Some("Ada".into()),
-                avatar_url: Some("https://cdn.example.com/ada-dir.png".into()),
+                avatar_url: Some("https://s1-imfile.feishucdn.com/static-resource/v1/v3_ada_dir~".into()),
                 avatar_ref: Some("a.u.u_ada.djJfYWRh".into()),
                 ..Default::default()
             },
@@ -1939,7 +1992,10 @@ mod tests {
             ..Default::default()
         };
         let rec = org_person_record(&person, None).expect("org person");
-        assert_eq!(rec.principal.avatar_url.as_deref(), Some("https://cdn.example.com/ada-dir.png"));
+        assert_eq!(
+            rec.principal.avatar_url.as_deref(),
+            Some("https://s1-imfile.feishucdn.com/static-resource/v1/v3_ada_dir~")
+        );
         assert_eq!(rec.principal.avatar_asset_id.as_ref().map(AssetId::as_str), Some("a.u.u_ada.djJfYWRh"));
     }
 }
