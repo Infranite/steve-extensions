@@ -363,7 +363,7 @@ pub struct HistoryPage {
 #[serde(untagged)]
 pub enum ChatRef {
     Id(String),
-    Chat(Chat),
+    Chat(Box<Chat>),
 }
 
 impl ChatRef {
