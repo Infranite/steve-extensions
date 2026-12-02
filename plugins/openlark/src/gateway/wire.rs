@@ -28,6 +28,12 @@ pub struct User {
     pub en_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<String>,
+    /// Upstream static-resource key of the user's avatar (`im_avatars.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_key: Option<String>,
+    /// Gateway media proxy ref (`a.u.<user>.<b64url_key>`) downloadable via `GET /v0/media/{ref}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,6 +107,12 @@ pub struct Chat {
     pub topic: Option<String>,
     #[serde(default)]
     pub avatar_url: Option<String>,
+    /// Upstream static-resource key of the chat's avatar (`im_avatars.v1`).
+    #[serde(default)]
+    pub avatar_key: Option<String>,
+    /// Gateway media proxy ref (`a.c.<chat>.<b64url_key>`) downloadable via `GET /v0/media/{ref}`.
+    #[serde(default)]
+    pub avatar_ref: Option<String>,
     #[serde(default)]
     pub external: Option<bool>,
     #[serde(default)]
@@ -483,8 +495,6 @@ pub struct Person {
     #[serde(flatten)]
     pub user: User,
     #[serde(default)]
-    pub avatar_url: Option<String>,
-    #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub job_title: Option<String>,
@@ -622,7 +632,29 @@ mod tests {
             "created_ms": 1, "content": {"type": "file", "ref": "m.7.5.a", "name": "a.pdf", "size": 3}}))
         .unwrap();
         assert_eq!(m.content.media.as_deref(), Some("m.7.5.a"));
-        let p: Person = serde_json::from_value(json!({"id": "1", "name": "Ada", "avatar_url": "https://x"})).unwrap();
-        assert_eq!((p.user.id.as_str(), p.avatar_url.as_deref()), ("1", Some("https://x")));
+        let p: Person = serde_json::from_value(json!({
+            "id": "1",
+            "name": "Ada",
+            "avatar_url": "https://cdn.example.com/u.png",
+            "avatar_key": "v2_abc",
+            "avatar_ref": "a.u.1.djJfYWJj"
+        }))
+        .unwrap();
+        assert_eq!(p.user.id.as_str(), "1");
+        assert_eq!(p.user.avatar_url.as_deref(), Some("https://cdn.example.com/u.png"));
+        assert_eq!(p.user.avatar_key.as_deref(), Some("v2_abc"));
+        assert_eq!(p.user.avatar_ref.as_deref(), Some("a.u.1.djJfYWJj"));
+
+        let group_chat: Chat = serde_json::from_value(json!({
+            "id": "c_group",
+            "kind": "group",
+            "name": "Core",
+            "avatar_key": "v2_chat_key",
+            "avatar_ref": "a.c.c_group.djJfY2hhdF9rZXk"
+        }))
+        .unwrap();
+        assert!(group_chat.avatar_url.is_none());
+        assert_eq!(group_chat.avatar_key.as_deref(), Some("v2_chat_key"));
+        assert_eq!(group_chat.avatar_ref.as_deref(), Some("a.c.c_group.djJfY2hhdF9rZXk"));
     }
 }

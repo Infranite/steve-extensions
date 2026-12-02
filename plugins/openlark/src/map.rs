@@ -53,6 +53,47 @@ const FEISHU_TENANT_TAG_PERSONAL: i32 = 2;
 /// Native Feishu `tenant_tag` value indicating an enterprise organization tenant.
 const FEISHU_TENANT_TAG_ENTERPRISE: i32 = 0;
 
+/// Maximum accepted byte length of a direct public HTTPS avatar URL.
+const MAX_AVATAR_URL_BYTES: usize = 2048;
+
+/// Validates a direct public HTTPS avatar URL (no `http://`, userinfo, IP literals, localhost,
+/// `.local`, control characters, or whitespace).
+pub fn sanitize_avatar_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_AVATAR_URL_BYTES
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    match parsed.host()? {
+        url::Host::Domain(host) => {
+            let lower = host.to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || !lower.contains('.')
+            {
+                return None;
+            }
+        }
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => return None,
+    }
+    let normalized = parsed.to_string();
+    (normalized.len() <= MAX_AVATAR_URL_BYTES).then_some(normalized)
+}
+
+/// Validates a gateway avatar media ref (`a.c.*` / `a.u.*`) as a `channel.v2` [`AssetId`].
+pub fn valid_avatar_asset_id(raw: Option<&str>) -> Option<AssetId> {
+    let trimmed = raw?.trim();
+    is_valid_opaque_id(trimmed).then(|| AssetId::from(trimmed))
+}
+
 /// Context describing what kind of resource a gateway `not_found` error refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotFoundKind {
@@ -226,8 +267,8 @@ pub fn principal_ref_with_source(
         _ if id.as_str() == "unknown" => PrincipalKind::Unknown,
         _ => PrincipalKind::Human,
     };
-    let avatar_url =
-        avatar_override.or(u.avatar_url.as_deref()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let avatar_url = sanitize_avatar_url(avatar_override.or(u.avatar_url.as_deref()));
+    let avatar_asset_id = valid_avatar_asset_id(u.avatar_ref.as_deref());
     let mut cross_app_keys = Vec::new();
     if let Some(uid) = u.union_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cross_app_keys.push(IdentityKey::new(IdentityKeyKind::UnionId, uid));
@@ -237,7 +278,7 @@ pub fn principal_ref_with_source(
     }
     let display_name = display(u);
     let name_source = Some(if display_name.is_some() { source_when_named } else { NameResolutionSource::Unresolved });
-    PrincipalRef { id, kind, display_name, name_source, avatar_url, is_external, cross_app_keys }
+    PrincipalRef { id, kind, display_name, name_source, avatar_url, avatar_asset_id, is_external, cross_app_keys }
 }
 
 /// Maps a Feishu [`User`] carried inline in a message into a [`PrincipalRef`].
@@ -310,7 +351,7 @@ pub fn org_person_record(p: &Person, fallback_tenant_key: Option<&RealmId>) -> O
     if !is_valid_opaque_id(id) {
         return None;
     }
-    let principal = principal_ref_with_source(&p.user, p.avatar_url.as_deref(), NameResolutionSource::Directory);
+    let principal = principal_ref_with_source(&p.user, None, NameResolutionSource::Directory);
     let tenant_key = p
         .user
         .tenant_id
@@ -379,7 +420,8 @@ pub fn space_metadata(chat: &Chat) -> SpaceMetadata {
         kind,
         name,
         topic: chat.topic.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-        avatar_url: chat.avatar_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        avatar_url: sanitize_avatar_url(chat.avatar_url.as_deref()),
+        avatar_asset_id: valid_avatar_asset_id(chat.avatar_ref.as_deref()),
         member_count,
         human_member_count,
         bot_member_count,
@@ -1855,5 +1897,49 @@ mod tests {
         assert!(pinfo.name.is_none());
         assert!(pinfo.verified_domains.is_empty());
         assert!(pinfo.validate().is_ok());
+    }
+
+    #[test]
+    fn im_avatars_v1_maps_direct_urls_and_proxied_asset_refs() {
+        let group = Chat {
+            id: "c_grp_1".into(),
+            kind: "group".into(),
+            name: Some("Eng".into()),
+            avatar_url: Some("http://insecure.example.com/blocked.png".into()),
+            avatar_key: Some("v2_grp".into()),
+            avatar_ref: Some("a.c.c_grp_1.djJfZ3Jw".into()),
+            ..Default::default()
+        };
+        let meta = space_metadata(&group);
+        assert!(meta.avatar_url.is_none());
+        assert_eq!(meta.avatar_asset_id.as_ref().map(AssetId::as_str), Some("a.c.c_grp_1.djJfZ3Jw"));
+
+        let dm = Chat {
+            id: "c_dm_1".into(),
+            kind: "p2p".into(),
+            name: Some("Ada".into()),
+            avatar_url: Some("https://cdn.example.com/ada.png".into()),
+            avatar_key: Some("v2_ada".into()),
+            avatar_ref: Some("a.u.u_ada.djJfYWRh".into()),
+            ..Default::default()
+        };
+        let dm_meta = space_metadata(&dm);
+        assert_eq!(dm_meta.avatar_url.as_deref(), Some("https://cdn.example.com/ada.png"));
+        assert_eq!(dm_meta.avatar_asset_id.as_ref().map(AssetId::as_str), Some("a.u.u_ada.djJfYWRh"));
+
+        let person = Person {
+            user: User {
+                id: "u_ada".into(),
+                name: Some("Ada".into()),
+                avatar_url: Some("https://cdn.example.com/ada-dir.png".into()),
+                avatar_ref: Some("a.u.u_ada.djJfYWRh".into()),
+                ..Default::default()
+            },
+            active: true,
+            ..Default::default()
+        };
+        let rec = org_person_record(&person, None).expect("org person");
+        assert_eq!(rec.principal.avatar_url.as_deref(), Some("https://cdn.example.com/ada-dir.png"));
+        assert_eq!(rec.principal.avatar_asset_id.as_ref().map(AssetId::as_str), Some("a.u.u_ada.djJfYWRh"));
     }
 }

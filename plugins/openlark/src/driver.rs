@@ -1372,11 +1372,7 @@ impl ChannelDriver for OpenLarkDriver {
                     Ok(people) => {
                         let mut book = self.name_book.lock().await;
                         for p in people.people {
-                            let pref = map::principal_ref_with_source(
-                                &p.user,
-                                p.avatar_url.as_deref(),
-                                NameResolutionSource::Directory,
-                            );
+                            let pref = map::principal_ref_with_source(&p.user, None, NameResolutionSource::Directory);
                             if let Some(name) = pref.display_name.as_deref() {
                                 book.record(pref.id.as_str(), name, NameResolutionSource::Directory);
                             }
@@ -2230,24 +2226,41 @@ impl ChannelDriver for OpenLarkDriver {
     }
 
     async fn download_media(&self, req: MediaDownloadReq) -> Result<MediaPayload, ChannelError> {
-        let st = self.link.state();
-        let (_, wp, _, _) = self.compute_runtime_state(&st).await;
-        let caps = self.compute_capabilities(&st, wp).await;
-        if !caps.attachments.is_usable() {
-            return Err(ChannelError::capability_unsupported(
-                CapabilityKey::Attachments,
-                caps.attachments.gap_reason().cloned().unwrap_or(CapabilityGapReason::PlatformUnsupported),
-            ));
-        }
+        const CHAT_AVATAR_REF_PREFIX: &str = "a.c.";
+        const USER_AVATAR_REF_PREFIX: &str = "a.u.";
+
         if !is_valid_opaque_id(req.asset_id.as_str()) {
             return Err(ChannelError::invalid_field("asset_id", "invalid_opaque_id"));
         }
+        let st = self.link.state();
+        let asset_str = req.asset_id.as_str();
+        let forbidden_scope = if asset_str.starts_with(CHAT_AVATAR_REF_PREFIX) {
+            if !st.has_scope("chats.read") {
+                return Err(ChannelError::missing_permission("chats.read"));
+            }
+            "chats.read"
+        } else if asset_str.starts_with(USER_AVATAR_REF_PREFIX) {
+            if !(st.has_scope("chats.read") || st.has_scope("messages.read") || st.has_scope("people.read")) {
+                return Err(ChannelError::missing_permission("chats.read"));
+            }
+            "chats.read"
+        } else {
+            let (_, wp, _, _) = self.compute_runtime_state(&st).await;
+            let caps = self.compute_capabilities(&st, wp).await;
+            if !caps.attachments.is_usable() {
+                return Err(ChannelError::capability_unsupported(
+                    CapabilityKey::Attachments,
+                    caps.attachments.gap_reason().cloned().unwrap_or(CapabilityGapReason::PlatformUnsupported),
+                ));
+            }
+            "messages.read"
+        };
         let limit = req.max_bytes.min(DEFAULT_MAX_ATTACHMENT_BYTES);
         let url = self
             .settings
             .gateway
             .media
-            .join(req.asset_id.as_str())
+            .join(asset_str)
             .map_err(|_| ChannelError::invalid_field("asset_id", "invalid_url_segment"))?;
 
         let resp = self
@@ -2281,7 +2294,7 @@ impl ChannelDriver for OpenLarkDriver {
                     ErrorScope::Connection,
                 ));
             }
-            403 => return Err(ChannelError::missing_permission("messages.read")),
+            403 => return Err(ChannelError::missing_permission(forbidden_scope)),
             404 => {
                 return Err(ChannelError::simple(
                     ChannelErrorCode::MessageNotFound,

@@ -652,3 +652,82 @@ async fn delegated_user_reports_live_turn_mode_unsupported_maps_230011_and_dedup
 
     let _ = stop_tx.send(true);
 }
+
+#[tokio::test]
+async fn im_avatars_v1_passthrough_and_proxy_download_respects_avatar_scopes() {
+    use steve_channel_api::{AssetId, MediaDownloadReq, MessageLocator, RemoteSpaceId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::minimal();
+    state.features = vec!["im.v1".into(), "im_avatars.v1".into(), "media.v1".into()];
+    // Only `chats.read` — NO `messages.read`!
+    state.scopes = vec!["chats.read".into()];
+    state.chats.insert(
+        SPACE_ID.to_string(),
+        json!({
+            "id": SPACE_ID,
+            "kind": "group",
+            "name": "Engineering",
+            "avatar_key": "v2_eng_key",
+            "avatar_ref": "a.c.chat_eng_1.djJfZW5nX2tleQ",
+        }),
+    );
+    let png = b"\x89PNG\r\n\x1a\nfake-group-avatar".to_vec();
+    state.media.insert(
+        "a.c.chat_eng_1.djJfZW5nX2tleQ".into(),
+        common::StoredMedia { bytes: png.clone(), mime: "image/png".into() },
+    );
+    state.media.insert(
+        "a.u.u_peer_200.djJfdXNlcg".into(),
+        common::StoredMedia { bytes: png.clone(), mime: "image/png".into() },
+    );
+    state.media.insert(
+        "m.chat_eng_1.msg_1.img_1".into(),
+        common::StoredMedia { bytes: png.clone(), mime: "image/png".into() },
+    );
+
+    let gw = MockGateway::start(state).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let _hello = driver.hello().await.unwrap();
+
+    let meta = driver.get_space(&RemoteSpaceId::from(SPACE_ID)).await.unwrap();
+    assert!(meta.avatar_url.is_none());
+    assert_eq!(meta.avatar_asset_id.as_ref().map(AssetId::as_str), Some("a.c.chat_eng_1.djJfZW5nX2tleQ"));
+
+    // Chat avatar ref (`a.c.*`) downloads with `chats.read` alone (no `messages.read`).
+    let chat_av = driver
+        .download_media(MediaDownloadReq {
+            locator: MessageLocator { space_id: RemoteSpaceId::from(SPACE_ID), source_id: None, platform_id: None },
+            asset_id: AssetId::from("a.c.chat_eng_1.djJfZW5nX2tleQ"),
+            max_bytes: 2 * 1024 * 1024,
+        })
+        .await
+        .unwrap();
+    assert_eq!(chat_av.bytes, png);
+    assert_eq!(chat_av.mime, "image/png");
+
+    // User avatar ref (`a.u.*`) also downloads with `chats.read`.
+    let user_av = driver
+        .download_media(MediaDownloadReq {
+            locator: MessageLocator { space_id: RemoteSpaceId::from(SPACE_ID), source_id: None, platform_id: None },
+            asset_id: AssetId::from("a.u.u_peer_200.djJfdXNlcg"),
+            max_bytes: 2 * 1024 * 1024,
+        })
+        .await
+        .unwrap();
+    assert_eq!(user_av.bytes, png);
+
+    // Regular message media (`m.*`) MUST remain blocked when `messages.read` is absent.
+    let msg_err = driver
+        .download_media(MediaDownloadReq {
+            locator: MessageLocator::from_source(SPACE_ID, "msg_1"),
+            asset_id: AssetId::from("m.chat_eng_1.msg_1.img_1"),
+            max_bytes: 2 * 1024 * 1024,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(msg_err.code, ChannelErrorCode::CapabilityUnsupported);
+
+    let _ = stop_tx.send(true);
+}
