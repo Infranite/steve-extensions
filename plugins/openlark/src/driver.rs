@@ -20,20 +20,23 @@ use steve_channel_api::{
     AccountMode, AckBatchReq, ActorOrigin, AssetId, AttachmentSpec, AudienceSpec, AuthState, AuthStateEvent,
     CHANNEL_PROFILE_ID, CHANNEL_PROTOCOL_VERSION, CapabilityGapReason, CapabilityKey, CapabilityState, CardSpec,
     ChannelCapabilities, ChannelDriver, ChannelError, ChannelErrorCode, ChannelHello, ChannelLimits,
-    ConfigureCapabilitiesReq, DEFAULT_MAX_ATTACHMENT_BYTES, DEFAULT_MAX_UNACKED_BATCHES, DEFAULT_SPEC_VERSION,
-    DeleteMessageReq, DeleteSpec, DisconnectReq, DisconnectRes, DriverHealth, EditMessageReq, EditReceipt, EditSpec,
-    ErrorScope, EventId, ExpandForwardReq, ForwardedBundle, GapScope, GetMessagesReq, HistoryOrder, HistoryPage,
-    HistoryReq, HistorySpec, IdentityKeyKind, InboundBatch, InboundEnvelope, InboundEvent, InteractionAck,
-    InteractionId, MarkReadReq, MediaDownloadReq, MediaKind, MediaPayload, MediaUploadReq, MediaUploadRes,
+    ConfigureCapabilitiesReq, DEFAULT_DIRECTORY_PAGE_LIMIT, DEFAULT_MAX_ATTACHMENT_BYTES, DEFAULT_MAX_UNACKED_BATCHES,
+    DEFAULT_SPEC_VERSION, DeleteMessageReq, DeleteSpec, DepartmentListPage, DepartmentListReq, DepartmentMembersReq,
+    DepartmentRef, DirectoryLookupReq, DirectoryLookupRes, DirectorySearchReq, DirectorySelfContext, DirectorySpec,
+    DisconnectReq, DisconnectRes, DriverHealth, EditMessageReq, EditReceipt, EditSpec, ErrorScope, EventId,
+    ExpandForwardReq, ForwardedBundle, GapScope, GetMessagesReq, HistoryOrder, HistoryPage, HistoryReq, HistorySpec,
+    IdentityKeyKind, InboundBatch, InboundEnvelope, InboundEvent, InteractionAck, InteractionId,
+    MAX_DIRECT_REPORTS_SEED, MAX_DIRECTORY_PAGE_LIMIT, MAX_REPORTING_CHAIN_HOPS, MEMBER_SCAN_MAX_PAGES_PER_ROUND,
+    MENTION_SCAN_WINDOW_PAGES, MarkReadReq, MediaDownloadReq, MediaKind, MediaPayload, MediaUploadReq, MediaUploadRes,
     MemberListPage, MemberListReq, MessageCreatedEvent, MessageDeletedEvent, MessageEditedEvent, MessageLocator,
-    MessageReceipt, MessageSourceId, MissingScopeNotice, OpenDirectSpaceReq, OutboundTarget, PlatformCode,
-    PlatformMessageId, PluginId, PrincipalId, PrincipalRef, ProfileCallReq, ProfileCallRes, ProfileDecl,
-    ProfileLookupReq, ProfileLookupRes, RawJson, ReactionChangedEvent, ReactionId, ReactionOp, ReactionReceipt,
-    ReactionReq, ReactionSpec, RemoteSpaceId, ReplyQuoteSpec, RetryDirective, RevokeStatus, RichTextSpec, SearchReq,
-    SendMessageReq, SpaceListPage, SpaceListReq, SpaceMetadata, StreamGapEvent, StreamGapReason, SubscribeFrom,
-    SubscribeReq, SubscribeRes, SubscriptionId, SyncCursor, TextStyleFlags, ThreadHistoryReq, ThreadId, ThreadModel,
-    ThreadSpec, ThreadTarget, TimestampMs, TypingReq, UpstreamState, WritePolicy, is_valid_idempotency_key,
-    is_valid_opaque_id,
+    MessageReceipt, MessageSourceId, MissingScopeNotice, NameResolutionSource, OpenDirectSpaceReq, OrgMemberProfile,
+    OrgPersonPage, OrgPersonRecord, OutboundTarget, PlatformCode, PlatformMessageId, PluginId, PrincipalId,
+    PrincipalKind, PrincipalRef, ProfileCallReq, ProfileCallRes, ProfileDecl, ProfileLookupReq, ProfileLookupRes,
+    RawJson, ReactionChangedEvent, ReactionId, ReactionOp, ReactionReceipt, ReactionReq, ReactionSpec, RemoteSpaceId,
+    ReplyQuoteSpec, RetryDirective, RevokeStatus, RichTextSpec, SearchReq, SendMessageReq, SpaceListPage, SpaceListReq,
+    SpaceMetadata, StreamGapEvent, StreamGapReason, SubscribeFrom, SubscribeReq, SubscribeRes, SubscriptionId,
+    SyncCursor, TenantInfo, TenantKind, TextStyleFlags, ThreadHistoryReq, ThreadId, ThreadModel, ThreadSpec,
+    ThreadTarget, TimestampMs, TypingReq, UpstreamState, WritePolicy, is_valid_idempotency_key, is_valid_opaque_id,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 
@@ -43,10 +46,13 @@ use crate::emoji;
 use crate::gateway::client::GwError;
 use crate::gateway::link::{Identity, Link, LinkState, LinkStatus, Session};
 use crate::gateway::wire::{
-    Change, Chat, ChatListPage, ChatMembersPage, HistoryPage as GwHistoryPage, Message as GwMessage, People, Subscribed,
+    Change, Chat, ChatListPage, ChatMembersPage, GwOrgDepartment, GwOrgReportLine, GwOrgReports, GwOrgRoot,
+    GwPeopleSearchPage, GwPersonCard, HistoryPage as GwHistoryPage, Mention as GwMention, Message as GwMessage, People,
+    Subscribed,
 };
 use crate::idem::{IdemCheck, IdemStore, StoredReceipt};
 use crate::map::{self, NotFoundKind};
+use crate::name_book::NameBook;
 
 /// Plugin identifier advertised in `ChannelHello.plugin_id`.
 pub const PLUGIN_ID: &str = "openlark";
@@ -137,12 +143,26 @@ struct SpaceCacheEntry {
     fetched_at: Instant,
 }
 
+/// Lookback window (7 days in ms) used by Tier 4b `@mention` sender-name scan.
+const MENTION_SCAN_LOOKBACK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Lookahead tolerance (60 s in ms) used by Tier 4b `@mention` sender-name scan.
+const MENTION_SCAN_LOOKAHEAD_MS: i64 = 60 * 1000;
+
+/// Page size used by Tier 4a/4b lazy sender-name fallback scans.
+const NAME_SCAN_PAGE_LIMIT: u32 = 50;
+
+/// Prefix for deterministic offset cursors emitted by bounded directory pagination.
+const DIR_OFFSET_PREFIX: &str = "off:";
+
 /// Unified `channel.v2` [`ChannelDriver`] for Feishu / Lark via `openlark-gateway`.
 pub struct OpenLarkDriver {
     pub(crate) settings: Settings,
     pub(crate) link: Arc<Link>,
     http: reqwest::Client,
     idem: Arc<Mutex<IdemStore>>,
+    name_book: Arc<Mutex<NameBook>>,
+    self_org_cache: Arc<Mutex<Option<OrgMemberProfile>>>,
     stream_hub: Arc<Mutex<StreamHub>>,
     stream_notify: Arc<Notify>,
     barrier_tx: mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
@@ -170,11 +190,14 @@ impl OpenLarkDriver {
 
         let initial_enabled = settings.enabled_capabilities.as_ref().map(|list| list.iter().copied().collect());
         let idem = Arc::new(Mutex::new(IdemStore::open(&settings.data)));
+        let name_book = Arc::new(Mutex::new(NameBook::open(&settings.data)));
         let driver = Arc::new(Self {
             settings,
             link,
             http,
             idem,
+            name_book,
+            self_org_cache: Arc::new(Mutex::new(None)),
             stream_hub: Arc::new(Mutex::new(StreamHub::default())),
             stream_notify: Arc::new(Notify::new()),
             barrier_tx,
@@ -273,10 +296,219 @@ impl OpenLarkDriver {
         (base_auth, base_write_policy, upstream, detail)
     }
 
-    /// Computes the dynamic capability matrix gated strictly by `features ∩ scopes ∩ write_policy ∩ user config`.
+    /// Classifies the signed-in account's tenant (`Enterprise` / `Personal` / `Community` / `Unknown`).
+    fn classify_tenant(&self, identity: &Identity, st: &LinkState) -> TenantInfo {
+        let has_org_dir = st.has_feature("org.v1") && (st.has_scope("org.read") || st.has_scope("people.read"));
+        map::classify_tenant(identity, has_org_dir)
+    }
+
+    /// Computes the dynamic capability matrix gated strictly by `tenant ∩ features ∩ scopes ∩ write_policy ∩ user config`.
     async fn compute_capabilities(&self, st: &LinkState, write_policy: WritePolicy) -> ChannelCapabilities {
+        let tenant_kind =
+            st.identity.as_ref().map(|id| self.classify_tenant(id, st).kind).unwrap_or(TenantKind::Unknown);
         let enabled = self.enabled_caps.lock().await.clone();
-        build_capabilities(st, write_policy, enabled.as_ref())
+        build_capabilities(st, write_policy, tenant_kind, enabled.as_ref())
+    }
+
+    /// Fetches (and caches) `self_org_profile` for enterprise accounts when `people.get` is available.
+    async fn fetch_self_org_profile(
+        &self,
+        identity: &Identity,
+        st: &LinkState,
+        tenant: &TenantInfo,
+    ) -> Option<OrgMemberProfile> {
+        if tenant.kind != TenantKind::Enterprise {
+            return None;
+        }
+        if let Some(cached) = self.self_org_cache.lock().await.clone() {
+            return Some(cached);
+        }
+        if !st.has_feature("org.v1") || !st.has_scope("people.read") {
+            return None;
+        }
+        let card = self.link.call::<GwPersonCard>("people.get", json!({ "reference": identity.user.id })).await.ok()?;
+        let profile = map::org_member_profile_from_card(&card);
+        if profile.validate().is_ok() {
+            *self.self_org_cache.lock().await = Some(profile.clone());
+            Some(profile)
+        } else {
+            None
+        }
+    }
+
+    /// Records inline sender and `@mention` display names into the persistent bounded `NameBook`
+    /// (Tier 2 `MessageInline`).
+    async fn record_inline_names(&self, msg: &GwMessage) {
+        let mut book = self.name_book.lock().await;
+        if let Some(name) = map::display(&msg.sender) {
+            book.record(&msg.sender.id, &name, NameResolutionSource::MessageInline);
+        }
+        for mention in &msg.mentions {
+            if !mention.user.is_empty()
+                && !mention.user.eq_ignore_ascii_case("all")
+                && !mention.user.eq_ignore_ascii_case("here")
+                && let Some(name) = mention.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                book.record(&mention.user, name, NameResolutionSource::MessageInline);
+            }
+        }
+    }
+
+    /// Executes the plugin-side 4-tier sender display name fallback chain (`protocol.rs` §3.5) so
+    /// Hub and Web never match platform-specific opaque ID prefixes:
+    /// - Tier 1: `Directory` (`people.batch`)
+    /// - Tier 2: `MessageInline` (sender field or `@mention` in the same message)
+    /// - Tier 3: `CachedRoster` (persistent bounded LRU `name-book.json`)
+    /// - Tier 4a: `MemberScan` (bounded lazy resumable `chats.members` pagination)
+    /// - Tier 4b: `MentionWindow` (bounded surrounding `messages.history` `@mention` scan)
+    /// - Fallback: `Unresolved` (`display_name = None`)
+    async fn resolve_sender_name(
+        &self,
+        space_id: &str,
+        sender: &mut PrincipalRef,
+        mentions: &[GwMention],
+        created_ms: i64,
+    ) {
+        // Tier 2a: already resolved inline on the message sender.
+        if let Some(name) = sender.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let src = sender.name_source.unwrap_or(NameResolutionSource::MessageInline);
+            sender.name_source = Some(src);
+            self.name_book.lock().await.record(sender.id.as_str(), name, src);
+            return;
+        }
+        if sender.kind == PrincipalKind::System || sender.id.as_str() == "unknown" {
+            sender.name_source = Some(NameResolutionSource::Unresolved);
+            return;
+        }
+
+        // Tier 2b: `@mention` display name inside the same message payload.
+        if let Some(name) = mentions
+            .iter()
+            .find(|m| m.user == sender.id.as_str())
+            .and_then(|m| m.name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sender.display_name = Some(name.to_string());
+            sender.name_source = Some(NameResolutionSource::MessageInline);
+            self.name_book.lock().await.record(sender.id.as_str(), name, NameResolutionSource::MessageInline);
+            return;
+        }
+
+        let st = self.link.state();
+
+        // Tier 1: authoritative directory lookup (`people.batch`) when permitted.
+        if st.has_feature("org.v1")
+            && st.has_scope("people.read")
+            && let Ok(people) = self.link.call::<People>("people.batch", json!({ "users": [sender.id.as_str()] })).await
+            && let Some(person) = people.people.into_iter().find(|p| p.user.id == sender.id.as_str())
+            && let Some(name) = map::display(&person.user)
+        {
+            sender.display_name = Some(name.clone());
+            sender.name_source = Some(NameResolutionSource::Directory);
+            self.name_book.lock().await.record(sender.id.as_str(), &name, NameResolutionSource::Directory);
+            return;
+        }
+
+        // Tier 3: persistent bounded LRU roster (`name-book.json`).
+        if let Some(cached) = self.name_book.lock().await.lookup(sender.id.as_str()) {
+            sender.display_name = Some(cached);
+            sender.name_source = Some(NameResolutionSource::CachedRoster);
+            return;
+        }
+
+        // Tier 4a: lazy bounded space member pagination (<= MEMBER_SCAN_MAX_PAGES_PER_ROUND per round,
+        // <= MEMBER_SCAN_TOTAL_PAGES_CAP total per space).
+        if st.has_feature("chat_members.v1") && st.has_scope("chats.read") && is_valid_opaque_id(space_id) {
+            for _ in 0..MEMBER_SCAN_MAX_PAGES_PER_ROUND {
+                let prog = self.name_book.lock().await.member_scan_progress(space_id);
+                if prog.exhausted {
+                    break;
+                }
+                let mut params = Map::new();
+                params.insert("chat".to_string(), json!(space_id));
+                params.insert("limit".to_string(), json!(NAME_SCAN_PAGE_LIMIT));
+                if let Some(cur) = prog.next_cursor {
+                    params.insert("cursor".to_string(), json!(cur));
+                }
+                let Ok(page) = self.link.call::<ChatMembersPage>("chats.members", Value::Object(params)).await else {
+                    break;
+                };
+                let mut found: Option<String> = None;
+                {
+                    let mut book = self.name_book.lock().await;
+                    for m in &page.items {
+                        if let Some(name) = map::display(&m.user) {
+                            book.record(&m.user.id, &name, NameResolutionSource::MemberScan);
+                            if m.user.id == sender.id.as_str() {
+                                found = Some(name);
+                            }
+                        }
+                    }
+                    book.record_member_scan_page(space_id, page.next, page.complete);
+                }
+                if let Some(name) = found {
+                    sender.display_name = Some(name);
+                    sender.name_source = Some(NameResolutionSource::MemberScan);
+                    return;
+                }
+            }
+        }
+
+        // Tier 4b: bounded surrounding `@mention` scan (<= MENTION_SCAN_WINDOW_PAGES pages).
+        if st.has_feature("history_time.v1") && st.has_scope("messages.read") && is_valid_opaque_id(space_id) {
+            let mut cursor: Option<String> = None;
+            let from_ms = created_ms.saturating_sub(MENTION_SCAN_LOOKBACK_MS);
+            let to_ms = created_ms.saturating_add(MENTION_SCAN_LOOKAHEAD_MS);
+            for _ in 0..MENTION_SCAN_WINDOW_PAGES {
+                let mut params = Map::new();
+                params.insert("chat".to_string(), json!(space_id));
+                params.insert("after_ms".to_string(), json!(from_ms));
+                params.insert("before_ms".to_string(), json!(to_ms));
+                params.insert("limit".to_string(), json!(NAME_SCAN_PAGE_LIMIT));
+                if let Some(cur) = cursor.take() {
+                    params.insert("cursor".to_string(), json!(cur));
+                }
+                let Ok(page) = self.link.call::<GwHistoryPage>("messages.history", Value::Object(params)).await else {
+                    break;
+                };
+                let mut found: Option<String> = None;
+                {
+                    let mut book = self.name_book.lock().await;
+                    for item in &page.items {
+                        if let Some(name) = map::display(&item.sender) {
+                            book.record(&item.sender.id, &name, NameResolutionSource::MessageInline);
+                            if item.sender.id == sender.id.as_str() && found.is_none() {
+                                found = Some(name);
+                            }
+                        }
+                        for mention in &item.mentions {
+                            if let Some(name) = mention.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                                && !mention.user.is_empty()
+                                && !mention.user.eq_ignore_ascii_case("all")
+                                && !mention.user.eq_ignore_ascii_case("here")
+                            {
+                                book.record(&mention.user, name, NameResolutionSource::MentionWindow);
+                                if mention.user == sender.id.as_str() {
+                                    found = Some(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(name) = found {
+                    sender.display_name = Some(name);
+                    sender.name_source = Some(NameResolutionSource::MentionWindow);
+                    return;
+                }
+                cursor = page.prev.or(page.next);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+
+        sender.name_source = Some(NameResolutionSource::Unresolved);
     }
 
     fn build_limits(&self) -> ChannelLimits {
@@ -631,7 +863,8 @@ impl OpenLarkDriver {
             return;
         }
 
-        // Standard new message (`upsert`): resolve G4 echo attribution via IdemStore.
+        // Standard new message (`upsert`): resolve G4 echo attribution via IdemStore + 4-tier sender name fallback.
+        self.record_inline_names(&msg).await;
         let (preview_content, _) = map::message_content(&msg, self_id);
         let is_self = ch.mine || msg.sender.id == self_id;
         let plugin_idem = if is_self {
@@ -646,7 +879,8 @@ impl OpenLarkDriver {
         };
         let actor_origin =
             map::resolve_actor_origin(if is_self { self_id } else { &msg.sender.id }, self_id, plugin_idem, false);
-        let created = map::message_created(&msg, self_id, actor_origin, false);
+        let mut created = map::message_created(&msg, self_id, actor_origin, false);
+        self.resolve_sender_name(&msg.chat, &mut created.sender, &msg.mentions, msg.created_ms).await;
         self.push_inbound_event(InboundEvent::MessageCreated(created), TimestampMs::new(msg.created_ms)).await;
     }
 
@@ -673,7 +907,10 @@ impl ChannelDriver for OpenLarkDriver {
         let identity = self.wait_for_identity().await?;
         let st = self.link.state();
         let (auth_state, write_policy, _, _) = self.compute_runtime_state(&st).await;
-        let capabilities = self.compute_capabilities(&st, write_policy).await;
+        let tenant = self.classify_tenant(&identity, &st);
+        let self_org_profile = self.fetch_self_org_profile(&identity, &st, &tenant).await;
+        let enabled = self.enabled_caps.lock().await.clone();
+        let capabilities = build_capabilities(&st, write_policy, tenant.kind, enabled.as_ref());
 
         let mut profiles = vec![ProfileDecl {
             id: CHANNEL_PROFILE_ID.to_string(),
@@ -681,6 +918,16 @@ impl ChannelDriver for OpenLarkDriver {
             capabilities: active_channel_capability_names(&capabilities),
         }];
         profiles.extend(connector::profile_decls(&st));
+
+        let self_source = if capabilities.directory.is_usable() {
+            NameResolutionSource::Directory
+        } else {
+            NameResolutionSource::MessageInline
+        };
+        let self_principal = map::principal_ref_with_source(&identity.user, None, self_source);
+        if let Some(name) = self_principal.display_name.as_deref() {
+            self.name_book.lock().await.record(self_principal.id.as_str(), name, self_source);
+        }
 
         let hello = ChannelHello {
             protocol_version: CHANNEL_PROTOCOL_VERSION,
@@ -690,8 +937,9 @@ impl ChannelDriver for OpenLarkDriver {
             profiles,
             account_mode: AccountMode::DelegatedUser,
             realm: map::realm(&identity.tenant_id),
-            tenant_name: map::sanitize_tenant_name(identity.tenant_name.as_deref()),
-            self_principal: map::principal_ref(&identity.user, None),
+            tenant,
+            self_org_profile,
+            self_principal,
             auth_state,
             write_policy,
             time_precision_ms: TIME_PRECISION_MS,
@@ -714,6 +962,7 @@ impl ChannelDriver for OpenLarkDriver {
     }
 
     async fn disconnect(&self, req: DisconnectReq) -> Result<DisconnectRes, ChannelError> {
+        self.name_book.lock().await.flush();
         if !req.revoke_upstream {
             return Ok(DisconnectRes { revoke_status: RevokeStatus::Skipped, reason_code: None, manual_command: None });
         }
@@ -978,11 +1227,16 @@ impl ChannelDriver for OpenLarkDriver {
             Ok(p) => p,
             Err(e) => return Err(self.gw_err_with(e, NotFoundKind::Space).await),
         };
-        Ok(MemberListPage {
-            members: page.items.iter().map(map::space_member).collect(),
-            next_page_token: page.next,
-            complete: page.complete,
-        })
+        let members: Vec<_> = page.items.iter().map(map::space_member).collect();
+        {
+            let mut book = self.name_book.lock().await;
+            for m in &members {
+                if let Some(name) = m.principal.display_name.as_deref() {
+                    book.record(m.principal.id.as_str(), name, NameResolutionSource::MemberScan);
+                }
+            }
+        }
+        Ok(MemberListPage { members, next_page_token: page.next, complete: page.complete })
     }
 
     async fn lookup_principals(&self, req: ProfileLookupReq) -> Result<ProfileLookupRes, ChannelError> {
@@ -1016,8 +1270,16 @@ impl ChannelDriver for OpenLarkDriver {
             if can_people {
                 match self.link.call::<People>("people.batch", json!({ "users": need_remote })).await {
                     Ok(people) => {
+                        let mut book = self.name_book.lock().await;
                         for p in people.people {
-                            let pref = map::principal_ref(&p.user, p.avatar_url.as_deref());
+                            let pref = map::principal_ref_with_source(
+                                &p.user,
+                                p.avatar_url.as_deref(),
+                                NameResolutionSource::Directory,
+                            );
+                            if let Some(name) = pref.display_name.as_deref() {
+                                book.record(pref.id.as_str(), name, NameResolutionSource::Directory);
+                            }
                             resolved.insert(pref.id.as_str().to_string(), pref);
                         }
                     }
@@ -1824,6 +2086,258 @@ impl ChannelDriver for OpenLarkDriver {
         })?;
         Ok(ProfileCallRes { result })
     }
+
+    async fn directory_self_context(&self) -> Result<DirectorySelfContext, ChannelError> {
+        let identity = self.wait_for_identity().await?;
+        let st = self.link.state();
+        let (_, wp, _, _) = self.compute_runtime_state(&st).await;
+        let tenant = self.classify_tenant(&identity, &st);
+        let caps = self.compute_capabilities(&st, wp).await;
+        let Some(spec) = caps.directory.spec().filter(|d| d.supports_self_context).cloned() else {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::Directory,
+                caps.directory.gap_reason().cloned().unwrap_or(CapabilityGapReason::PlatformUnsupported),
+            ));
+        };
+
+        let self_profile = self.fetch_self_org_profile(&identity, &st, &tenant).await.unwrap_or_else(|| {
+            OrgMemberProfile { department_chain: Vec::new(), title: None, manager_id: None, active: true }
+        });
+
+        let mut manager_chain = Vec::new();
+        let mut direct_reports = Vec::new();
+        if spec.provides_reporting_line {
+            let mut visited = HashSet::new();
+            visited.insert(identity.user.id.clone());
+            if let Ok(line) =
+                self.link.call::<GwOrgReportLine>("org.report_line", json!({ "reference": identity.user.id })).await
+            {
+                let mut book = self.name_book.lock().await;
+                for entry in line.chain {
+                    if manager_chain.len() >= MAX_REPORTING_CHAIN_HOPS {
+                        break;
+                    }
+                    let Some(person) = entry.person else { continue };
+                    let Some(rec) = map::org_person_record(&person, tenant.tenant_key.as_ref()) else { continue };
+                    if !visited.insert(rec.principal.id.as_str().to_string()) {
+                        continue;
+                    }
+                    if let Some(name) = rec.principal.display_name.as_deref() {
+                        book.record(rec.principal.id.as_str(), name, NameResolutionSource::Directory);
+                    }
+                    manager_chain.push(rec);
+                }
+            }
+
+            if let Ok(reports) =
+                self.link.call::<GwOrgReports>("org.reports", json!({ "reference": identity.user.id })).await
+            {
+                let mut seen_reports = HashSet::new();
+                seen_reports.insert(identity.user.id.clone());
+                let mut book = self.name_book.lock().await;
+                for entry in reports.items {
+                    if direct_reports.len() >= MAX_DIRECT_REPORTS_SEED {
+                        break;
+                    }
+                    let Some(person) = entry.person else { continue };
+                    let Some(rec) = map::org_person_record(&person, tenant.tenant_key.as_ref()) else { continue };
+                    if !seen_reports.insert(rec.principal.id.as_str().to_string()) {
+                        continue;
+                    }
+                    if let Some(name) = rec.principal.display_name.as_deref() {
+                        book.record(rec.principal.id.as_str(), name, NameResolutionSource::Directory);
+                    }
+                    direct_reports.push(rec);
+                }
+            }
+        }
+
+        Ok(DirectorySelfContext { tenant, self_profile, manager_chain, direct_reports })
+    }
+
+    async fn directory_lookup_people(&self, req: DirectoryLookupReq) -> Result<DirectoryLookupRes, ChannelError> {
+        let st = self.link.state();
+        let (_, wp, _, _) = self.compute_runtime_state(&st).await;
+        let caps = self.compute_capabilities(&st, wp).await;
+        if !caps.directory.spec().is_some_and(|d| d.supports_people_lookup) {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::Directory,
+                caps.directory.gap_reason().cloned().unwrap_or(CapabilityGapReason::PlatformUnsupported),
+            ));
+        }
+        let max_ids = self.build_limits().clamped_to_ceiling().max_ids_per_call;
+        if req.ids.len() > max_ids {
+            return Err(ChannelError::limit_exceeded(
+                ChannelErrorCode::InvalidRequest,
+                "max_ids_per_call",
+                max_ids as u64,
+                Some(req.ids.len() as u64),
+            ));
+        }
+        for id in &req.ids {
+            if !is_valid_opaque_id(id.as_str()) {
+                return Err(ChannelError::invalid_field("ids", "invalid_opaque_id"));
+            }
+        }
+        let tenant_key = st.identity.as_ref().map(|id| self.classify_tenant(id, &st)).and_then(|t| t.tenant_key);
+        let raw_ids: Vec<&str> = req.ids.iter().map(PrincipalId::as_str).collect();
+        let batch: People = self.gw("people.batch", json!({ "users": raw_ids })).await?;
+        let mut by_id: HashMap<String, OrgPersonRecord> = HashMap::new();
+        {
+            let mut book = self.name_book.lock().await;
+            for p in &batch.people {
+                if let Some(rec) = map::org_person_record(p, tenant_key.as_ref()) {
+                    if let Some(name) = rec.principal.display_name.as_deref() {
+                        book.record(rec.principal.id.as_str(), name, NameResolutionSource::Directory);
+                    }
+                    by_id.insert(rec.principal.id.as_str().to_string(), rec);
+                }
+            }
+        }
+        let mut people = Vec::new();
+        let mut not_found = Vec::new();
+        for id in req.ids {
+            if let Some(rec) = by_id.remove(id.as_str()) {
+                people.push(rec);
+            } else {
+                not_found.push(id);
+            }
+        }
+        Ok(DirectoryLookupRes { people, not_found })
+    }
+
+    async fn directory_list_departments(&self, req: DepartmentListReq) -> Result<DepartmentListPage, ChannelError> {
+        let st = self.link.state();
+        let (_, wp, _, _) = self.compute_runtime_state(&st).await;
+        let caps = self.compute_capabilities(&st, wp).await;
+        let Some(spec) = caps.directory.spec().filter(|d| d.supports_department_list).cloned() else {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::Directory,
+                caps.directory.gap_reason().cloned().unwrap_or(CapabilityGapReason::PlatformUnsupported),
+            ));
+        };
+        let cap = spec.max_page_limit.clamp(1, MAX_DIRECTORY_PAGE_LIMIT);
+        let limit = req.limit.clamp(1, cap) as usize;
+
+        if let Some(parent_id) = &req.parent_id {
+            if !is_valid_opaque_id(parent_id.as_str()) {
+                return Err(ChannelError::invalid_field("parent_id", "invalid_opaque_id"));
+            }
+            let local_offset = parse_dir_offset(req.cursor.as_ref())?;
+            let mut params = Map::new();
+            params.insert("reference".to_string(), json!(parent_id.as_str()));
+            params.insert("limit".to_string(), json!(limit));
+            if local_offset.is_none()
+                && let Some(cur) = req.cursor.as_ref()
+            {
+                params.insert("cursor".to_string(), json!(cur.as_str()));
+            }
+            let page: GwOrgDepartment = self.gw("org.department", Value::Object(params)).await?;
+            let all: Vec<DepartmentRef> = page.sub_departments.iter().filter_map(map::department_ref).collect();
+            let gw_next = page.next.or(page.cursor).filter(|s| !s.trim().is_empty());
+            return Ok(slice_department_page(all, local_offset, limit, gw_next, page.has_more));
+        }
+
+        let local_offset = parse_dir_offset(req.cursor.as_ref())?;
+        let mut params = Map::new();
+        params.insert("limit".to_string(), json!(limit));
+        if local_offset.is_none()
+            && let Some(cur) = req.cursor.as_ref()
+        {
+            params.insert("cursor".to_string(), json!(cur.as_str()));
+        }
+        let root: GwOrgRoot = self.gw("org.root", Value::Object(params)).await?;
+        let all: Vec<DepartmentRef> = root.departments.iter().filter_map(map::department_ref).collect();
+        let gw_next = root.next.or(root.cursor).filter(|s| !s.trim().is_empty());
+        Ok(slice_department_page(all, local_offset, limit, gw_next, root.has_more))
+    }
+
+    async fn directory_list_department_members(
+        &self,
+        req: DepartmentMembersReq,
+    ) -> Result<OrgPersonPage, ChannelError> {
+        let st = self.link.state();
+        let (_, wp, _, _) = self.compute_runtime_state(&st).await;
+        let caps = self.compute_capabilities(&st, wp).await;
+        let Some(spec) = caps.directory.spec().filter(|d| d.supports_department_members).cloned() else {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::Directory,
+                caps.directory.gap_reason().cloned().unwrap_or(CapabilityGapReason::PlatformUnsupported),
+            ));
+        };
+        if !is_valid_opaque_id(req.department_id.as_str()) {
+            return Err(ChannelError::invalid_field("department_id", "invalid_opaque_id"));
+        }
+        let cap = spec.max_page_limit.clamp(1, MAX_DIRECTORY_PAGE_LIMIT);
+        let limit = req.limit.clamp(1, cap) as usize;
+        let local_offset = parse_dir_offset(req.cursor.as_ref())?;
+        let mut params = Map::new();
+        params.insert("reference".to_string(), json!(req.department_id.as_str()));
+        params.insert("limit".to_string(), json!(limit));
+        if local_offset.is_none()
+            && let Some(cur) = req.cursor.as_ref()
+        {
+            params.insert("cursor".to_string(), json!(cur.as_str()));
+        }
+        let page: GwOrgDepartment = self.gw("org.department", Value::Object(params)).await?;
+        let tenant_key = st.identity.as_ref().map(|id| self.classify_tenant(id, &st)).and_then(|t| t.tenant_key);
+        let mut all = Vec::new();
+        {
+            let mut book = self.name_book.lock().await;
+            for p in &page.members {
+                if let Some(rec) = map::org_person_record(p, tenant_key.as_ref()) {
+                    if let Some(name) = rec.principal.display_name.as_deref() {
+                        book.record(rec.principal.id.as_str(), name, NameResolutionSource::Directory);
+                    }
+                    all.push(rec);
+                }
+            }
+        }
+        let gw_next = page.next.or(page.cursor).filter(|s| !s.trim().is_empty());
+        Ok(slice_people_page(all, local_offset, limit, gw_next, page.has_more))
+    }
+
+    async fn directory_search_people(&self, req: DirectorySearchReq) -> Result<OrgPersonPage, ChannelError> {
+        let st = self.link.state();
+        let (_, wp, _, _) = self.compute_runtime_state(&st).await;
+        let caps = self.compute_capabilities(&st, wp).await;
+        let Some(spec) = caps.directory.spec().filter(|d| d.supports_search).cloned() else {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::Directory,
+                caps.directory.gap_reason().cloned().unwrap_or(CapabilityGapReason::PlatformUnsupported),
+            ));
+        };
+        if req.query.trim().is_empty() {
+            return Err(ChannelError::invalid_field("query", "empty"));
+        }
+        if req.limit > MAX_DIRECTORY_PAGE_LIMIT {
+            return Err(ChannelError::invalid_field("limit", "exceeds_max_directory_page_limit"));
+        }
+        let cap = spec.max_page_limit.clamp(1, MAX_DIRECTORY_PAGE_LIMIT);
+        let limit = req.limit.clamp(1, cap) as usize;
+        let page: GwPeopleSearchPage =
+            self.gw("people.search", json!({ "query": req.query.trim(), "limit": limit })).await?;
+        let tenant_key = st.identity.as_ref().map(|id| self.classify_tenant(id, &st)).and_then(|t| t.tenant_key);
+        let mut people = Vec::new();
+        {
+            let mut book = self.name_book.lock().await;
+            for hit in page.items {
+                if people.len() >= limit {
+                    break;
+                }
+                let Some(person) = hit.user.or(hit.flat) else { continue };
+                if let Some(rec) = map::org_person_record(&person, tenant_key.as_ref()) {
+                    if let Some(name) = rec.principal.display_name.as_deref() {
+                        book.record(rec.principal.id.as_str(), name, NameResolutionSource::Directory);
+                    }
+                    people.push(rec);
+                }
+            }
+        }
+        let next_cursor = page.next.or(page.cursor).filter(|s| !s.trim().is_empty()).map(SyncCursor::from);
+        let has_more = page.has_more.unwrap_or(next_cursor.is_some()) && next_cursor.is_some();
+        Ok(OrgPersonPage { people, next_cursor: has_more.then_some(next_cursor).flatten(), has_more })
+    }
 }
 
 fn base_write_policy(st: &LinkState) -> WritePolicy {
@@ -1840,9 +2354,58 @@ fn base_write_policy(st: &LinkState) -> WritePolicy {
     }
 }
 
+fn parse_dir_offset(cursor: Option<&SyncCursor>) -> Result<Option<usize>, ChannelError> {
+    let Some(cur) = cursor else { return Ok(None) };
+    let Some(raw) = cur.as_str().strip_prefix(DIR_OFFSET_PREFIX) else {
+        return Ok(None);
+    };
+    raw.parse::<usize>().map(Some).map_err(|_| ChannelError::invalid_field("cursor", "invalid_cursor"))
+}
+
+fn slice_department_page(
+    all: Vec<DepartmentRef>,
+    local_offset: Option<usize>,
+    limit: usize,
+    gw_next: Option<String>,
+    gw_has_more: Option<bool>,
+) -> DepartmentListPage {
+    let start = local_offset.unwrap_or(0);
+    if start > 0 || all.len() > limit {
+        let end = (start + limit).min(all.len());
+        let slice = if start < all.len() { all[start..end].to_vec() } else { Vec::new() };
+        let has_more = end < all.len();
+        let next_cursor = has_more.then(|| SyncCursor::from(format!("{DIR_OFFSET_PREFIX}{end}")));
+        return DepartmentListPage { departments: slice, next_cursor, has_more };
+    }
+    let next_cursor = gw_next.map(SyncCursor::from);
+    let has_more = gw_has_more.unwrap_or(next_cursor.is_some()) && next_cursor.is_some();
+    DepartmentListPage { departments: all, next_cursor: has_more.then_some(next_cursor).flatten(), has_more }
+}
+
+fn slice_people_page(
+    all: Vec<OrgPersonRecord>,
+    local_offset: Option<usize>,
+    limit: usize,
+    gw_next: Option<String>,
+    gw_has_more: Option<bool>,
+) -> OrgPersonPage {
+    let start = local_offset.unwrap_or(0);
+    if start > 0 || all.len() > limit {
+        let end = (start + limit).min(all.len());
+        let slice = if start < all.len() { all[start..end].to_vec() } else { Vec::new() };
+        let has_more = end < all.len();
+        let next_cursor = has_more.then(|| SyncCursor::from(format!("{DIR_OFFSET_PREFIX}{end}")));
+        return OrgPersonPage { people: slice, next_cursor, has_more };
+    }
+    let next_cursor = gw_next.map(SyncCursor::from);
+    let has_more = gw_has_more.unwrap_or(next_cursor.is_some()) && next_cursor.is_some();
+    OrgPersonPage { people: all, next_cursor: has_more.then_some(next_cursor).flatten(), has_more }
+}
+
 fn build_capabilities(
     st: &LinkState,
     write_policy: WritePolicy,
+    tenant_kind: TenantKind,
     enabled: Option<&HashSet<CapabilityKey>>,
 ) -> ChannelCapabilities {
     let allowed = |k: CapabilityKey| enabled.is_none_or(|set| set.contains(&k));
@@ -2041,6 +2604,28 @@ fn build_capabilities(
     let signals = CapabilityState::unavailable(CapabilityGapReason::PlatformUnsupported);
     let native_links = CapabilityState::unavailable(CapabilityGapReason::PlatformUnsupported);
 
+    let directory = if !allowed(CapabilityKey::Directory) {
+        CapabilityState::unavailable(CapabilityGapReason::DisabledByRemotePolicy)
+    } else if tenant_kind == TenantKind::Personal || !st.has_feature("org.v1") {
+        CapabilityState::unavailable(CapabilityGapReason::PlatformUnsupported)
+    } else {
+        let has_people = st.has_scope("people.read");
+        let has_org = st.has_scope("org.read");
+        if !has_people && !has_org {
+            CapabilityState::unavailable(CapabilityGapReason::MissingPermission { scope_code: "org.read".to_string() })
+        } else {
+            CapabilityState::available(DirectorySpec {
+                supports_self_context: has_people || has_org,
+                supports_people_lookup: has_people,
+                supports_department_list: has_org,
+                supports_department_members: has_org,
+                supports_search: has_people,
+                provides_reporting_line: has_org,
+                max_page_limit: DEFAULT_DIRECTORY_PAGE_LIMIT,
+            })
+        }
+    };
+
     ChannelCapabilities {
         threads,
         reply_quote,
@@ -2056,11 +2641,12 @@ fn build_capabilities(
         interactivity,
         signals,
         native_links,
+        directory,
     }
 }
 
 fn active_channel_capability_names(caps: &ChannelCapabilities) -> Vec<String> {
-    let pairs: [(&str, bool); 14] = [
+    let pairs: [(&str, bool); 15] = [
         ("threads", caps.threads.is_usable()),
         ("reply_quote", caps.reply_quote.is_usable()),
         ("rich_text", caps.rich_text.is_usable()),
@@ -2075,6 +2661,7 @@ fn active_channel_capability_names(caps: &ChannelCapabilities) -> Vec<String> {
         ("interactivity", caps.interactivity.is_usable()),
         ("signals", caps.signals.is_usable()),
         ("native_links", caps.native_links.is_usable()),
+        ("directory", caps.directory.is_usable()),
     ];
     pairs.into_iter().filter(|&(_, on)| on).map(|(k, _)| k.to_string()).collect()
 }

@@ -22,6 +22,7 @@
     { "id": "im.send", "risk": "act_as_user" },
     { "id": "im.react", "risk": "act_as_user" },
     { "id": "im.recall", "risk": "act_as_user" },
+    { "id": "directory.read", "risk": "read" },
     { "id": "calendar.read", "risk": "read" },
     { "id": "workspace.read", "risk": "read" }
   ],

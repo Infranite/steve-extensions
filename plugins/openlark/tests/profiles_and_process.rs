@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use steve_channel_api::{
     CHANNEL_PROTOCOL_VERSION, ChannelDriver, ChannelErrorCode, IdentityKeyKind, PrincipalRef, ProfileCallReq, RawJson,
-    StartupBootstrap,
+    StartupBootstrap, TenantKind,
 };
 use steve_channel_conformance::{ConformanceConfig, ConformanceSuite};
 use steve_channel_wire::{UnixChannelServer, WireChannelDriver, WireTiming};
@@ -88,10 +88,14 @@ async fn single_connection_serves_im_calendar_and_workspace_ops_including_pr10_f
     let _server = UnixChannelServer::bind(&sock, driver).unwrap();
     let client = WireChannelDriver::connect_unix(&sock, WireTiming::default()).await.unwrap();
 
-    // 1. Handshake confirms unified provider realm, tenant_name, cross-app identity keys, and all 3 profiles.
+    // 1. Handshake confirms unified provider realm, enterprise tenant classification, org profile,
+    //    cross-app identity keys, and all 3 profiles.
     let hello = client.hello().await.unwrap();
     assert_eq!(hello.realm.as_str(), "lark-acme");
-    assert_eq!(hello.tenant_name.as_deref(), Some(TENANT_NAME));
+    assert_eq!(hello.tenant.kind, TenantKind::Enterprise);
+    assert_eq!(hello.tenant.name.as_deref(), Some(TENANT_NAME));
+    assert_eq!(hello.tenant.verified_domains, vec!["acme.example".to_string()]);
+    assert!(hello.self_org_profile.is_some());
     assert!(hello.self_principal.cross_app_keys.iter().any(|k| k.kind == IdentityKeyKind::UnionId));
     assert!(hello.self_principal.cross_app_keys.iter().any(|k| k.kind == IdentityKeyKind::Email));
     let profile_ids: Vec<&str> = hello.profiles.iter().map(|p| p.id.as_str()).collect();

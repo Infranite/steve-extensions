@@ -101,7 +101,7 @@ def test_v2_manifest_package_index_versions_and_local() -> None:
             "id": "gateway",
             "entry": "bin/echo-gateway",
             "args": ["--mode", "local"],
-            "scope": "shared",
+            "scope": "per_instance",
             "health": {"kind": "unix_socket", "socket": "gateway.sock"},
             "config": [{"key": "region", "label": "Region", "required": False, "secret": False}],
         }
@@ -254,6 +254,7 @@ def test_v2_manifest_package_index_versions_and_local() -> None:
             ({"min_hub": "not-semver"}, "min_hub"),
             ({"entry": "../echo"}, "entry is a path inside"),
             ({"companion": {**companion, "entry": "../gw"}}, "companion entry"),
+            ({"companion": {**companion, "scope": "global"}}, "companion scope"),
             ({"companion": {**companion, "health": {"kind": "http", "path": "no-slash"}}}, "must start with '/'"),
             ({"companion": {**companion, "health": {"kind": "unix_socket", "socket": ".hidden"}}}, "unix socket name"),
             ({"companion": {**companion, "args": ["bad\narg"]}}, "control characters"),

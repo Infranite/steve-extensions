@@ -11,20 +11,47 @@ use serde_json::{Map, Value, json};
 use steve_channel_api::{
     ActionId, ActorOrigin, AssetId, AttachmentRef, CardAction, CardActionStyle, CardField, CardHeader, CardTone,
     ChannelError, ChannelErrorCode, ChannelLimits, ContentBlock, ContentFidelity, ContentProvenance, DegradationCode,
-    DeleteReason, ErrorScope, ExternalBoundary, ForwardExpandRef, ForwardedBundle, ForwardedItem, IdempotencyKey,
-    IdentityKey, IdentityKeyKind, InlineNode, MAX_REALM_CODE_BYTES, MAX_TENANT_NAME_BYTES, MediaKind, MemberRole,
-    MentionTarget, MessageContent, MessageCreatedEvent, MessageDeletedInfo, MessageLocator, MessageReactionSummary,
-    MessageSourceId, PlatformMessageId, PrincipalId, PrincipalKind, PrincipalRef, RealmId, RemoteSpaceId,
-    RetryDirective, SemanticCard, SharedObject, SharedObjectKind, SpaceKind, SpaceMember, SpaceMetadata,
-    SystemNoticeEvent, SystemNoticeKind, TextStyleFlags, ThreadId, TimestampMs, UnsupportedBlock, UnsupportedCategory,
-    is_valid_opaque_id,
+    DeleteReason, DepartmentId, DepartmentRef, ErrorScope, ExternalBoundary, ForwardExpandRef, ForwardedBundle,
+    ForwardedItem, IdempotencyKey, IdentityKey, IdentityKeyKind, InlineNode, MAX_DEPT_CHAIN_DEPTH,
+    MAX_REALM_CODE_BYTES, MAX_TENANT_NAME_BYTES, MAX_VERIFIED_DOMAINS, MediaKind, MemberRole, MentionTarget,
+    MessageContent, MessageCreatedEvent, MessageDeletedInfo, MessageLocator, MessageReactionSummary, MessageSourceId,
+    NameResolutionSource, OrgMemberProfile, OrgPersonRecord, PlatformMessageId, PrincipalId, PrincipalKind,
+    PrincipalRef, RealmId, RemoteSpaceId, RetryDirective, SemanticCard, SharedObject, SharedObjectKind, SpaceKind,
+    SpaceMember, SpaceMetadata, SystemNoticeEvent, SystemNoticeKind, TenantInfo, TenantKind, TextStyleFlags, ThreadId,
+    TimestampMs, UnsupportedBlock, UnsupportedCategory, is_valid_opaque_id,
 };
 
 use crate::emoji;
 use crate::gateway::client::GwError;
+use crate::gateway::link::Identity;
 use crate::gateway::wire::{
-    Chat, ChatMember, Content, GwAttachment, GwCardAction, GwCardHeader, Mention, Message, User,
+    Chat, ChatMember, Content, GwAttachment, GwCardAction, GwCardHeader, GwDepartment, GwPersonCard, Mention, Message,
+    Person, User,
 };
+
+/// Consumer email domains that MUST NOT be treated as verified corporate enterprise domains.
+const CONSUMER_EMAIL_DOMAINS: &[&str] = &[
+    "gmail.com",
+    "qq.com",
+    "163.com",
+    "126.com",
+    "yeah.net",
+    "foxmail.com",
+    "outlook.com",
+    "hotmail.com",
+    "live.com",
+    "icloud.com",
+    "me.com",
+    "yahoo.com",
+    "proton.me",
+    "protonmail.com",
+];
+
+/// Native Feishu `tenant_tag` value indicating a personal / individual workspace.
+const FEISHU_TENANT_TAG_PERSONAL: i32 = 2;
+
+/// Native Feishu `tenant_tag` value indicating an enterprise organization tenant.
+const FEISHU_TENANT_TAG_ENTERPRISE: i32 = 0;
 
 /// Context describing what kind of resource a gateway `not_found` error refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,8 +131,91 @@ pub fn emails(u: &User) -> Vec<String> {
     out
 }
 
-/// Maps a Feishu [`User`] into a strongly typed `channel.v2` [`PrincipalRef`].
-pub fn principal_ref(u: &User, avatar_override: Option<&str>) -> PrincipalRef {
+/// Classifies the signed-in Feishu / Lark account into a platform-agnostic [`TenantInfo`].
+///
+/// All Feishu-specific tenant detection (`tenant_tag`, `enterprise_email`, org-directory signals)
+/// lives here so Steve Hub stays 100% platform-agnostic and NEVER fabricates an org for personal
+/// accounts.
+pub fn classify_tenant(identity: &Identity, has_org_dir: bool) -> TenantInfo {
+    let explicit_kind =
+        identity.tenant_kind.as_deref().map(|s| s.trim().to_ascii_lowercase()).and_then(|k| match k.as_str() {
+            "enterprise" | "company" | "org" => Some(TenantKind::Enterprise),
+            "personal" | "individual" | "consumer" => Some(TenantKind::Personal),
+            "community" => Some(TenantKind::Community),
+            "unknown" => Some(TenantKind::Unknown),
+            _ => None,
+        });
+
+    let tag_kind = match identity.tenant_tag {
+        Some(FEISHU_TENANT_TAG_PERSONAL) => Some(TenantKind::Personal),
+        Some(FEISHU_TENANT_TAG_ENTERPRISE) => Some(TenantKind::Enterprise),
+        _ => None,
+    };
+
+    let clean_name = sanitize_tenant_name(identity.tenant_name.as_deref());
+    let corp_domain = identity.user.enterprise_email.as_deref().and_then(extract_corporate_domain);
+
+    let kind = explicit_kind.or(tag_kind).unwrap_or_else(|| {
+        if corp_domain.is_some() || has_org_dir || clean_name.is_some() {
+            TenantKind::Enterprise
+        } else {
+            TenantKind::Personal
+        }
+    });
+
+    if kind == TenantKind::Personal {
+        return TenantInfo::personal();
+    }
+
+    let mut verified_domains = Vec::new();
+    for raw in &identity.verified_domains {
+        if let Some(d) = normalize_domain(raw)
+            && !verified_domains.contains(&d)
+        {
+            verified_domains.push(d);
+            if verified_domains.len() >= MAX_VERIFIED_DOMAINS {
+                break;
+            }
+        }
+    }
+    if verified_domains.len() < MAX_VERIFIED_DOMAINS
+        && let Some(d) = corp_domain
+        && !verified_domains.contains(&d)
+    {
+        verified_domains.push(d);
+    }
+
+    TenantInfo { kind, tenant_key: Some(realm(&identity.tenant_id)), name: clean_name, verified_domains }
+}
+
+fn normalize_domain(raw: &str) -> Option<String> {
+    let d = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    if d.is_empty()
+        || d.len() > MAX_TENANT_NAME_BYTES
+        || !d.contains('.')
+        || !d.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return None;
+    }
+    Some(d)
+}
+
+fn extract_corporate_domain(email: &str) -> Option<String> {
+    let (_, domain_part) = email.trim().rsplit_once('@')?;
+    let domain = normalize_domain(domain_part)?;
+    if CONSUMER_EMAIL_DOMAINS.contains(&domain.as_str()) {
+        return None;
+    }
+    Some(domain)
+}
+
+/// Maps a Feishu [`User`] into a strongly typed `channel.v2` [`PrincipalRef`] annotated with
+/// [`NameResolutionSource`].
+pub fn principal_ref_with_source(
+    u: &User,
+    avatar_override: Option<&str>,
+    source_when_named: NameResolutionSource,
+) -> PrincipalRef {
     let id =
         if is_valid_opaque_id(u.id.trim()) { PrincipalId::from(u.id.trim()) } else { PrincipalId::from("unknown") };
     let is_external = u.external == Some(true);
@@ -125,7 +235,110 @@ pub fn principal_ref(u: &User, avatar_override: Option<&str>) -> PrincipalRef {
     if let Some(email) = primary_email(u) {
         cross_app_keys.push(IdentityKey::new(IdentityKeyKind::Email, email));
     }
-    PrincipalRef { id, kind, display_name: display(u), avatar_url, is_external, cross_app_keys }
+    let display_name = display(u);
+    let name_source = Some(if display_name.is_some() { source_when_named } else { NameResolutionSource::Unresolved });
+    PrincipalRef { id, kind, display_name, name_source, avatar_url, is_external, cross_app_keys }
+}
+
+/// Maps a Feishu [`User`] carried inline in a message into a [`PrincipalRef`].
+pub fn principal_ref(u: &User, avatar_override: Option<&str>) -> PrincipalRef {
+    principal_ref_with_source(u, avatar_override, NameResolutionSource::MessageInline)
+}
+
+/// Maps a gateway `GwDepartment` node into a validated `channel.v2` [`DepartmentRef`].
+pub fn department_ref(d: &GwDepartment) -> Option<DepartmentRef> {
+    let id = d.id.trim();
+    if id.is_empty() || id == "0" || !is_valid_opaque_id(id) {
+        return None;
+    }
+    let name = sanitize_tenant_name(d.name.as_deref()).unwrap_or_else(|| id.to_string());
+    let parent_id = d
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "0" && is_valid_opaque_id(p))
+        .map(DepartmentId::from);
+    Some(DepartmentRef { id: DepartmentId::from(id), name, parent_id })
+}
+
+/// Maps a `people.get` response card into a validated [`OrgMemberProfile`].
+pub fn org_member_profile_from_card(card: &GwPersonCard) -> OrgMemberProfile {
+    let mut chain = Vec::new();
+    if let Some(depts) = &card.departments
+        && let Some(path) = depts.paths.iter().find(|p| p.accessible && !p.nodes.is_empty())
+    {
+        for node in &path.nodes {
+            if chain.len() >= MAX_DEPT_CHAIN_DEPTH {
+                break;
+            }
+            if let Some(dref) = department_ref(node) {
+                chain.push(dref);
+            }
+        }
+    }
+    if chain.is_empty()
+        && let Some(person) = &card.person
+    {
+        for node in &person.department_chain {
+            if chain.len() >= MAX_DEPT_CHAIN_DEPTH {
+                break;
+            }
+            if let Some(dref) = department_ref(node) {
+                chain.push(dref);
+            }
+        }
+    }
+    let title = sanitize_tenant_name(
+        card.title
+            .as_deref()
+            .or_else(|| card.person.as_ref().and_then(|p| p.title.as_deref().or(p.job_title.as_deref()))),
+    );
+    let manager_id = card
+        .manager
+        .as_deref()
+        .or_else(|| card.person.as_ref().and_then(|p| p.manager_id.as_deref().or(p.manager.as_deref())))
+        .map(str::trim)
+        .filter(|s| is_valid_opaque_id(s))
+        .map(PrincipalId::from);
+    let active = card.person.as_ref().is_none_or(|p| p.active);
+    OrgMemberProfile { department_chain: chain, title, manager_id, active }
+}
+
+/// Maps a gateway `org.v1` [`Person`] into a validated `channel.v2` [`OrgPersonRecord`].
+pub fn org_person_record(p: &Person, fallback_tenant_key: Option<&RealmId>) -> Option<OrgPersonRecord> {
+    let id = p.user.id.trim();
+    if !is_valid_opaque_id(id) {
+        return None;
+    }
+    let principal = principal_ref_with_source(&p.user, p.avatar_url.as_deref(), NameResolutionSource::Directory);
+    let tenant_key = p
+        .user
+        .tenant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(realm)
+        .or_else(|| fallback_tenant_key.cloned());
+    let mut department_chain = Vec::new();
+    for node in &p.department_chain {
+        if department_chain.len() >= MAX_DEPT_CHAIN_DEPTH {
+            break;
+        }
+        if let Some(dref) = department_ref(node) {
+            department_chain.push(dref);
+        }
+    }
+    let title = sanitize_tenant_name(p.title.as_deref().or(p.job_title.as_deref()));
+    let manager_id = p
+        .manager_id
+        .as_deref()
+        .or(p.manager.as_deref())
+        .map(str::trim)
+        .filter(|s| is_valid_opaque_id(s))
+        .map(PrincipalId::from);
+    let rec = OrgPersonRecord { principal, tenant_key, department_chain, title, manager_id, active: p.active };
+    rec.validate().ok()?;
+    Some(rec)
 }
 
 /// Maps a Feishu [`Chat`] into `channel.v2` [`SpaceMetadata`], including human/bot member split.
@@ -179,7 +392,7 @@ pub fn space_metadata(chat: &Chat) -> SpaceMetadata {
 
 /// Maps a Feishu [`ChatMember`] into a `channel.v2` [`SpaceMember`].
 pub fn space_member(member: &ChatMember) -> SpaceMember {
-    let principal = principal_ref(&member.user, None);
+    let principal = principal_ref_with_source(&member.user, None, NameResolutionSource::MemberScan);
     let role = match member.role.as_deref().map(|r| r.trim().to_ascii_lowercase()).as_deref() {
         Some("owner") => MemberRole::Owner,
         Some("admin") | Some("manager") => MemberRole::Admin,
@@ -1603,5 +1816,38 @@ mod tests {
         let notice = system_notice_from_message(&sys_msg, "u_self", None);
         assert_eq!(notice.notice_kind, SystemNoticeKind::SpaceRenamed);
         assert_eq!(notice.content.plain_fallback, "Ada renamed the group to Core");
+    }
+
+    #[test]
+    fn classify_tenant_distinguishes_enterprise_and_personal_cleanly() {
+        let ent = Identity {
+            user: User { id: "u1".into(), enterprise_email: Some("ada@acme.example".into()), ..Default::default() },
+            tenant_id: "acme".into(),
+            tenant_name: Some("Acme Labs".into()),
+            tenant_tag: Some(0),
+            ..Default::default()
+        };
+        let info = classify_tenant(&ent, true);
+        assert_eq!(info.kind, TenantKind::Enterprise);
+        assert_eq!(info.tenant_key, Some(RealmId::from("lark-acme")));
+        assert_eq!(info.name.as_deref(), Some("Acme Labs"));
+        assert_eq!(info.verified_domains, vec!["acme.example".to_string()]);
+        assert!(info.validate().is_ok());
+
+        // Feishu personal edition (tenant_tag = 2) MUST NEVER fabricate org name or domains.
+        let personal = Identity {
+            user: User { id: "u2".into(), email: Some("user@gmail.com".into()), ..Default::default() },
+            tenant_id: "indiv_99".into(),
+            tenant_name: Some("Personal Space".into()),
+            tenant_tag: Some(2),
+            verified_domains: vec!["should-not-leak.example".into()],
+            ..Default::default()
+        };
+        let pinfo = classify_tenant(&personal, false);
+        assert_eq!(pinfo.kind, TenantKind::Personal);
+        assert!(pinfo.tenant_key.is_none());
+        assert!(pinfo.name.is_none());
+        assert!(pinfo.verified_domains.is_empty());
+        assert!(pinfo.validate().is_ok());
     }
 }

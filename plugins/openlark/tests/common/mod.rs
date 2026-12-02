@@ -34,6 +34,7 @@ pub const GW_TOKEN: &str = "olk_mock_gateway_token_0123456789";
 pub const HUB_TOKEN: &str = "hub_mock_channel_v2_token_0123456789";
 pub const ME: &str = "u_self_100";
 pub const PEER: &str = "u_peer_200";
+pub const MANAGER: &str = "u_mgr_050";
 pub const TENANT_ID: &str = "acme";
 pub const TENANT_NAME: &str = "Acme Labs";
 pub const SPACE_ID: &str = "chat_eng_1";
@@ -52,12 +53,20 @@ pub struct GatewayFault {
 }
 
 pub struct GatewayState {
+    pub tenant_id: String,
+    pub tenant_name: Option<String>,
+    pub tenant_kind: Option<String>,
+    pub tenant_tag: Option<i32>,
+    pub self_enterprise_email: Option<String>,
     pub features: Vec<String>,
     pub scopes: Vec<String>,
     pub write_mode: Option<String>,
     pub session: String,
     pub chats: HashMap<String, Value>,
     pub members: HashMap<String, Vec<Value>>,
+    pub org_departments: Vec<Value>,
+    pub org_people: HashMap<String, Value>,
+    pub org_dept_members: HashMap<String, Vec<Value>>,
     pub messages: HashMap<String, Value>,
     pub forwards: HashMap<String, Value>,
     pub media: HashMap<String, StoredMedia>,
@@ -152,7 +161,61 @@ impl GatewayState {
                 json!({"id": "bot_ci", "name": "CI Bot", "kind": "bot", "role": "bot"}),
             ],
         );
+        let dept_eng = json!({"id": "dept_eng", "name": "Engineering", "parent_id": "0"});
+        let dept_plat = json!({"id": "dept_platform", "name": "Platform", "parent_id": "dept_eng"});
+        let dept_ops = json!({"id": "dept_ops", "name": "Operations", "parent_id": "dept_eng"});
+        let org_departments = vec![dept_eng.clone(), dept_plat.clone(), dept_ops];
+
+        let p_mgr = json!({
+            "id": MANAGER,
+            "name": "Grace",
+            "kind": "user",
+            "union_id": "on_mgr_050",
+            "enterprise_email": "grace@acme.example",
+            "tenant_id": TENANT_ID,
+            "title": "VP Engineering",
+            "department_chain": [dept_eng.clone()],
+            "active": true
+        });
+        let p_me = json!({
+            "id": ME,
+            "name": "Ada",
+            "kind": "user",
+            "union_id": "on_self_100",
+            "enterprise_email": "ada@acme.example",
+            "tenant_id": TENANT_ID,
+            "title": "Staff Engineer",
+            "manager_id": MANAGER,
+            "department_chain": [dept_eng.clone(), dept_plat.clone()],
+            "active": true
+        });
+        let p_peer = json!({
+            "id": PEER,
+            "name": "Bob",
+            "kind": "user",
+            "union_id": "on_peer_200",
+            "enterprise_email": "bob@acme.example",
+            "tenant_id": TENANT_ID,
+            "title": "Senior Engineer",
+            "manager_id": ME,
+            "department_chain": [dept_eng.clone(), dept_plat.clone()],
+            "active": true
+        });
+        let mut org_people = HashMap::new();
+        org_people.insert(MANAGER.to_string(), p_mgr.clone());
+        org_people.insert(ME.to_string(), p_me.clone());
+        org_people.insert(PEER.to_string(), p_peer.clone());
+
+        let mut org_dept_members = HashMap::new();
+        org_dept_members.insert("dept_eng".to_string(), vec![p_mgr, p_me.clone()]);
+        org_dept_members.insert("dept_platform".to_string(), vec![p_me, p_peer]);
+
         Self {
+            tenant_id: TENANT_ID.to_string(),
+            tenant_name: Some(TENANT_NAME.to_string()),
+            tenant_kind: None,
+            tenant_tag: Some(0),
+            self_enterprise_email: Some("ada@acme.example".to_string()),
             features: vec!["im.v1", "changes.v1", "history_time.v1", "media.v1", "recall.v1"]
                 .into_iter()
                 .map(str::to_string)
@@ -165,6 +228,9 @@ impl GatewayState {
             session: "ok".to_string(),
             chats,
             members,
+            org_departments,
+            org_people,
+            org_dept_members,
             messages: HashMap::new(),
             forwards: HashMap::new(),
             media: HashMap::new(),
@@ -178,6 +244,17 @@ impl GatewayState {
             next_media: 1,
             next_ts: TimestampMs::now_utc().as_i64(),
         }
+    }
+
+    /// Mimics a Feishu personal / individual account (`tenant_tag = 2`, no corporate org directory).
+    pub fn personal() -> Self {
+        let mut s = Self::full();
+        s.tenant_id = "indiv-personal-1".to_string();
+        s.tenant_name = Some("Ada's Personal Space".to_string());
+        s.tenant_kind = None;
+        s.tenant_tag = Some(2);
+        s.self_enterprise_email = None;
+        s
     }
 
     fn alloc_ts(&mut self) -> i64 {
@@ -353,10 +430,15 @@ async fn handle_rpc(
                     "id": ME,
                     "name": "Ada",
                     "union_id": "on_self_100",
-                    "enterprise_email": "ada@acme.example",
+                    "enterprise_email": st.self_enterprise_email,
                     "kind": "user",
                 },
-                "tenant": { "id": TENANT_ID, "name": TENANT_NAME },
+                "tenant": {
+                    "id": st.tenant_id,
+                    "name": st.tenant_name,
+                    "kind": st.tenant_kind,
+                    "tenant_tag": st.tenant_tag,
+                },
                 "session": st.session,
             },
             "scopes": st.scopes,
@@ -368,10 +450,15 @@ async fn handle_rpc(
                 "id": ME,
                 "name": "Ada",
                 "union_id": "on_self_100",
-                "enterprise_email": "ada@acme.example",
+                "enterprise_email": st.self_enterprise_email,
                 "kind": "user",
             },
-            "tenant": { "id": TENANT_ID, "name": TENANT_NAME },
+            "tenant": {
+                "id": st.tenant_id,
+                "name": st.tenant_name,
+                "kind": st.tenant_kind,
+                "tenant_tag": st.tenant_tag,
+            },
         })),
         "push.status" => Ok(json!({ "connected": true })),
         "changes.subscribe" => {
@@ -400,13 +487,86 @@ async fn handle_rpc(
                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
             for uid in requested {
-                let found =
-                    st.members.values().flatten().find(|m| m.get("id").and_then(Value::as_str) == Some(uid)).cloned();
+                let found = st.org_people.get(uid).cloned().or_else(|| {
+                    st.members.values().flatten().find(|m| m.get("id").and_then(Value::as_str) == Some(uid)).cloned()
+                });
                 if let Some(m) = found {
                     people.push(m);
                 }
             }
             Ok(json!({ "people": people }))
+        }
+        "people.get" => {
+            let uid = params.get("reference").and_then(Value::as_str).unwrap_or(ME);
+            let person = st.org_people.get(uid).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None))?;
+            let manager = person.get("manager_id").cloned().unwrap_or(Value::Null);
+            let chain = person.get("department_chain").cloned().unwrap_or_else(|| json!([]));
+            Ok(json!({
+                "person": person,
+                "manager": manager,
+                "title": person.get("title").cloned().unwrap_or(Value::Null),
+                "departments": { "paths": [{ "accessible": true, "nodes": chain }] }
+            }))
+        }
+        "people.search" => {
+            let q = params.get("query").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+            let mut items: Vec<Value> = st
+                .org_people
+                .values()
+                .filter(|p| {
+                    p.get("name").and_then(Value::as_str).is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                        || p.get("title").and_then(Value::as_str).is_some_and(|t| t.to_ascii_lowercase().contains(&q))
+                })
+                .map(|p| json!({ "user": p }))
+                .collect();
+            items.sort_by(|a, b| a["user"]["id"].as_str().cmp(&b["user"]["id"].as_str()));
+            items.truncate(limit);
+            Ok(json!({ "items": items, "has_more": false }))
+        }
+        "org.root" => Ok(json!({ "departments": st.org_departments })),
+        "org.department" => {
+            let ref_id = params.get("reference").and_then(Value::as_str).unwrap_or("0");
+            let sub_departments: Vec<Value> = st
+                .org_departments
+                .iter()
+                .filter(|d| d.get("parent_id").and_then(Value::as_str) == Some(ref_id))
+                .cloned()
+                .collect();
+            let members = st.org_dept_members.get(ref_id).cloned().unwrap_or_default();
+            let dept = st.org_departments.iter().find(|d| d.get("id").and_then(Value::as_str) == Some(ref_id)).cloned();
+            Ok(json!({
+                "department": dept,
+                "sub_departments": sub_departments,
+                "members": members,
+                "has_more": false
+            }))
+        }
+        "org.report_line" => {
+            let uid = params.get("reference").and_then(Value::as_str).unwrap_or(ME);
+            let mut chain = Vec::new();
+            let mut cur =
+                st.org_people.get(uid).and_then(|p| p.get("manager_id")).and_then(Value::as_str).map(str::to_string);
+            while let Some(mid) = cur {
+                if let Some(mgr) = st.org_people.get(&mid) {
+                    chain.push(json!({ "person": mgr }));
+                    cur = mgr.get("manager_id").and_then(Value::as_str).map(str::to_string);
+                } else {
+                    break;
+                }
+            }
+            Ok(json!({ "chain": chain }))
+        }
+        "org.reports" => {
+            let uid = params.get("reference").and_then(Value::as_str).unwrap_or(ME);
+            let mut items: Vec<Value> = st
+                .org_people
+                .values()
+                .filter(|p| p.get("manager_id").and_then(Value::as_str) == Some(uid))
+                .map(|p| json!({ "person": p, "relationship": "direct" }))
+                .collect();
+            items.sort_by(|a, b| a["person"]["id"].as_str().cmp(&b["person"]["id"].as_str()));
+            Ok(json!({ "items": items }))
         }
         "messages.get" => {
             let id = params.get("message").and_then(Value::as_str).unwrap_or("");

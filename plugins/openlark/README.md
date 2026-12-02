@@ -4,11 +4,17 @@
 
 One process and one gateway connection serve all coexisting profiles:
 
-- **IM (`channel.v2`)** — real-time messages, edits, recalls, reactions, system notices, rich text (`post`), cards, attachments, time-anchored history, and optional threads/forward expansion/search.
+- **IM (`channel.v2`)** — real-time messages, edits, recalls, reactions, system notices, rich text (`post`), cards, attachments, time-anchored history, bounded organization directory sync (`directory.*`), enterprise/personal tenant self-classification (`TenantInfo`), four-tier sender name fallback (`NameResolutionSource` + persistent `name-book.json`), and optional threads/forward expansion/search.
 - **Calendar (`calendar.v1`)** — `cal.calendars.list`, `cal.events.list`, `cal.events.get` over `profile.call`.
 - **Workspace ops (`workspace_ops.v1`)** — 57 read-only operations across search, docs/wiki/drive, tasks, meetings/minutes, approvals, mail, OKR, and org/teams over `profile.call`.
 
-All Feishu-specific mapping (emoji keys, rich-text `post` / `@_user_N` mention resolution, card extraction, system notice classification, member counts, and gateway error taxonomy) lives inside this plugin so Steve Hub and the Web UI stay platform-agnostic.
+All Feishu-specific mapping (enterprise vs. personal `tenant_tag` detection, emoji keys, rich-text `post` / `@_user_N` mention resolution, 4-tier sender display-name fallback, card extraction, system notice classification, member counts, and gateway error taxonomy) lives inside this plugin so Steve Hub and the Web UI stay platform-agnostic.
+
+## Multi-Account Isolation & Companion Gateway Scope
+
+One installed `openlark` plugin binary supports **N independent accounts** simultaneously. Each connected account is uniquely and deterministically identified by `(plugin_id, account_mode, realm, self_principal.id)` (`ChannelHello::account_identity_key()`), so rotating credentials or reinstalling the plugin rebinds the same account and preserves Hub channel/space settings. Each account instance runs in its own isolated `STEVE_PLUGIN_DATA` directory (`state.json`, `idempotency-v2.json`, `name-book.json`).
+
+This public repository distributes the open-source plugin without bundling any private gateway binary (`gateway_url` + `gateway_token`). Private plugin-store distributions that bundle `openlark-gateway` as a managed companion daemon MUST declare `"companion": { ..., "scope": "per_instance" }` so every connected account gets its own isolated companion gateway process and state directory.
 
 ## Transport & Startup
 
@@ -23,7 +29,7 @@ The plugin supports two Hub transports:
 | `STEVE_PLUGIN_LISTEN` | `--listen` | Loopback address `127.0.0.1:<port>` (or `[::1]:<port>`) for WS + `/v2/media`. |
 | `STEVE_PLUGIN_TOKEN_FILE` | `--token-file` | Bearer token file (16–4096 printable ASCII chars) when using `--listen`. |
 | `STEVE_PLUGIN_CONFIG` | `--config` | JSON file or pipe holding `gateway_url` and `gateway_token`. |
-| `STEVE_PLUGIN_DATA` | `--data` | Directory for durable plugin state (`state.json`, `idempotency-v2.json`). |
+| `STEVE_PLUGIN_DATA` | `--data` | Directory for durable plugin state (`state.json`, `idempotency-v2.json`, `name-book.json`). |
 | `STEVE_PLUGIN_BOOTSTRAP_STDIN` | `--bootstrap-stdin` | Read a single `StartupBootstrap` JSON line from stdin and exit on stdin EOF. |
 | `STEVE_PLUGIN_SUPERVISED` | `--supervised` | Exit cleanly when stdin reaches EOF (Hub process watchdog). |
 

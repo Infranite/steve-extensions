@@ -619,6 +619,7 @@ mod tests {
             },
             tenant_id: "t1".into(),
             tenant_name: None,
+            ..Identity::default()
         };
         let cal = map_calendar(
             GwCalendar {
@@ -659,6 +660,7 @@ mod tests {
             },
             tenant_id: "t1".into(),
             tenant_name: None,
+            ..Identity::default()
         };
         let att_personal = map_person(
             &GwAttendee {

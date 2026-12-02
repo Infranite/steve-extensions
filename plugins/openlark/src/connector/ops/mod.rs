@@ -683,6 +683,7 @@ mod tests {
                 user: User { id: "100".into(), name: Some("Ada".into()), ..Default::default() },
                 tenant_id: "t1".into(),
                 tenant_name: Some("Acme".into()),
+                ..Identity::default()
             }),
             features: vec![
                 "calendar.v1",

@@ -44,12 +44,18 @@ pub enum LinkStatus {
 }
 
 /// Who is signed in at the gateway.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub user: User,
     pub tenant_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_tag: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_domains: Vec<String>,
 }
 
 impl Identity {
@@ -219,20 +225,32 @@ impl Link {
         let hello = conn.hello.clone();
         let session = Session::parse(&hello.account.session);
         let mut identity = match (hello.account.user, hello.account.tenant) {
-            (Some(user), Some(tenant)) if !user.id.is_empty() && !tenant.id.is_empty() => {
-                Some(Identity { user, tenant_id: tenant.id, tenant_name: tenant.name })
-            }
+            (Some(user), Some(tenant)) if !user.id.is_empty() && !tenant.id.is_empty() => Some(Identity {
+                user,
+                tenant_id: tenant.id,
+                tenant_name: tenant.name,
+                tenant_kind: tenant.kind,
+                tenant_tag: tenant.tenant_tag,
+                verified_domains: tenant.verified_domains,
+            }),
             _ => None,
         };
         let mut from_me = false;
         if session == Session::Ok
             && let Ok(me) = conn.call::<Me>("me.get", json!({})).await
         {
-            let fallback_name = identity.as_ref().and_then(|i| i.tenant_name.clone());
+            let prev = identity.as_ref();
             identity = Some(Identity {
                 user: me.user,
                 tenant_id: me.tenant.id,
-                tenant_name: me.tenant.name.or(fallback_name),
+                tenant_name: me.tenant.name.or_else(|| prev.and_then(|i| i.tenant_name.clone())),
+                tenant_kind: me.tenant.kind.or_else(|| prev.and_then(|i| i.tenant_kind.clone())),
+                tenant_tag: me.tenant.tenant_tag.or_else(|| prev.and_then(|i| i.tenant_tag)),
+                verified_domains: if me.tenant.verified_domains.is_empty() {
+                    prev.map(|i| i.verified_domains.clone()).unwrap_or_default()
+                } else {
+                    me.tenant.verified_domains
+                },
             });
             from_me = true;
         }
@@ -271,11 +289,18 @@ impl Link {
         match conn.call::<Me>("me.get", json!({})).await {
             Ok(me) => {
                 session = Session::Ok;
-                let fallback_name = st.identity.as_ref().and_then(|i| i.tenant_name.clone());
+                let prev = st.identity.as_ref();
                 identity = Some(Identity {
                     user: me.user,
                     tenant_id: me.tenant.id,
-                    tenant_name: me.tenant.name.or(fallback_name),
+                    tenant_name: me.tenant.name.or_else(|| prev.and_then(|i| i.tenant_name.clone())),
+                    tenant_kind: me.tenant.kind.or_else(|| prev.and_then(|i| i.tenant_kind.clone())),
+                    tenant_tag: me.tenant.tenant_tag.or_else(|| prev.and_then(|i| i.tenant_tag)),
+                    verified_domains: if me.tenant.verified_domains.is_empty() {
+                        prev.map(|i| i.verified_domains.clone()).unwrap_or_default()
+                    } else {
+                        me.tenant.verified_domains
+                    },
                 });
             }
             Err(e) if e.code() == Some("session") => {

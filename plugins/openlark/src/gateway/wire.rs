@@ -37,12 +37,21 @@ pub struct User {
     pub kind: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tenant {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub name: Option<String>,
+    /// Optional explicit tenant kind reported by newer gateways (`enterprise` | `personal` | `community` | `unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Optional native Feishu tenant_tag (`0` = enterprise, `2` = personal/individual).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_tag: Option<i32>,
+    /// Optional verified corporate email domains reported by the gateway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_domains: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -427,19 +436,153 @@ pub struct PushStatus {
     pub connected: bool,
 }
 
-/// A user's profile. The user's own fields are flattened into it.
+/// One department node in `org.v1` responses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GwDepartment {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+}
+
+/// One department path returned inside `people.get` (`departments.paths[]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GwDepartmentPath {
+    #[serde(default = "default_true_wire")]
+    pub accessible: bool,
+    #[serde(default)]
+    pub nodes: Vec<GwDepartment>,
+}
+
+const fn default_true_wire() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GwDepartmentPaths {
+    #[serde(default)]
+    pub paths: Vec<GwDepartmentPath>,
+}
+
+/// A user's directory profile (`people.batch`, `org.department`, `org.report_line`, `org.reports`).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Person {
     #[serde(flatten)]
     pub user: User,
     #[serde(default)]
     pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub job_title: Option<String>,
+    #[serde(default)]
+    pub manager_id: Option<String>,
+    #[serde(default)]
+    pub manager: Option<String>,
+    #[serde(default)]
+    pub department_chain: Vec<GwDepartment>,
+    #[serde(default = "default_true_wire")]
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct People {
     #[serde(default)]
     pub people: Vec<Person>,
+}
+
+/// Response of `people.get`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GwPersonCard {
+    #[serde(default)]
+    pub person: Option<Person>,
+    #[serde(default)]
+    pub manager: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub departments: Option<GwDepartmentPaths>,
+}
+
+/// Response of `org.root`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GwOrgRoot {
+    #[serde(default)]
+    pub departments: Vec<GwDepartment>,
+    #[serde(default)]
+    pub next: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub has_more: Option<bool>,
+}
+
+/// Response of `org.department`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GwOrgDepartment {
+    #[serde(default)]
+    pub department: Option<GwDepartment>,
+    #[serde(default)]
+    pub path: Vec<GwDepartment>,
+    #[serde(default)]
+    pub sub_departments: Vec<GwDepartment>,
+    #[serde(default)]
+    pub members: Vec<Person>,
+    #[serde(default)]
+    pub next: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub has_more: Option<bool>,
+}
+
+/// One entry in `org.report_line` (`chain[]`) or `org.reports` (`items[]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GwOrgChainEntry {
+    #[serde(default)]
+    pub person: Option<Person>,
+    #[serde(default)]
+    pub relationship: Option<String>,
+}
+
+/// Response of `org.report_line`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GwOrgReportLine {
+    #[serde(default)]
+    pub chain: Vec<GwOrgChainEntry>,
+}
+
+/// Response of `org.reports`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GwOrgReports {
+    #[serde(default)]
+    pub items: Vec<GwOrgChainEntry>,
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+/// One hit in `people.search`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GwPeopleSearchHit {
+    #[serde(default)]
+    pub user: Option<Person>,
+    #[serde(flatten)]
+    pub flat: Option<Person>,
+}
+
+/// Response of `people.search`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GwPeopleSearchPage {
+    #[serde(default)]
+    pub items: Vec<GwPeopleSearchHit>,
+    #[serde(default)]
+    pub next: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub has_more: Option<bool>,
 }
 
 #[cfg(test)]

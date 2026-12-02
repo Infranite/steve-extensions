@@ -6,16 +6,18 @@ mod common;
 
 use std::time::Duration;
 
+use serde_json::json;
 use steve_channel_api::{
-    CapabilityKey, ChannelDriver, ChannelErrorCode, ConfigureCapabilitiesReq, DisconnectReq, InboundEvent,
-    PrincipalRef, RevokeStatus, SubscribeFrom, SubscribeReq, WritePolicy,
+    CapabilityGapReason, CapabilityKey, ChannelDriver, ChannelErrorCode, ConfigureCapabilitiesReq, DisconnectReq,
+    InboundEvent, NameResolutionSource, PrincipalRef, RevokeStatus, SubscribeFrom, SubscribeReq, TenantKind,
+    TimestampMs, WritePolicy,
 };
-use steve_channel_conformance::{ConformanceConfig, ConformanceSuite};
+use steve_channel_conformance::{CaseVerdict, ConformanceConfig, ConformanceSuite, SkipReason, SuiteGroup};
 use steve_channel_wire::{UnixChannelServer, WireChannelDriver, WireTiming, WsChannelServer};
 use steve_plugin_openlark::driver::OpenLarkDriver;
 use tokio::sync::watch;
 
-use common::{GatewayState, HUB_TOKEN, MockGateway, PEER, SPACE_ID, unique_socket_path};
+use common::{GatewayState, HUB_TOKEN, MockGateway, PEER, SPACE_ID, TENANT_NAME, unique_socket_path};
 
 fn conformance_cfg() -> ConformanceConfig {
     let mut cfg = ConformanceConfig::new(SPACE_ID, PrincipalRef::human(PEER, "Bob"));
@@ -36,7 +38,10 @@ async fn certifies_full_provider_over_unix_socket_and_smv2_media() {
 
     // Wait briefly for the driver's single gateway connection to complete hello + changes.subscribe.
     let client = WireChannelDriver::connect_unix(&sock, WireTiming::default()).await.unwrap();
-    let _ = client.hello().await.unwrap();
+    let hello = client.hello().await.unwrap();
+    assert_eq!(hello.tenant.kind, TenantKind::Enterprise);
+    assert_eq!(hello.tenant.name.as_deref(), Some(TENANT_NAME));
+    assert!(hello.capabilities.directory.is_usable());
     drop(client);
 
     let harness = gw.harness();
@@ -44,6 +49,10 @@ async fn certifies_full_provider_over_unix_socket_and_smv2_media() {
     let report = ConformanceSuite::run_unix(&sock, WireTiming::default(), Some(&harness), &cfg).await.unwrap();
     eprintln!("{report}");
     report.assert_certified();
+    assert!(
+        report.cases_in(SuiteGroup::TDirectory).iter().all(|c| c.verdict == CaseVerdict::Passed),
+        "enterprise openlark must pass all T-Directory cases"
+    );
 
     assert!(gw.state.lock().await.revoked_self, "disconnect(revoke_upstream: true) must call cred.revoke_self");
     assert_eq!(gw.connection_count(), 1, "unified provider must open exactly ONE gateway connection");
@@ -183,4 +192,189 @@ async fn configure_capabilities_disables_domain_and_emits_capabilities_changed()
     assert_eq!(err.code, ChannelErrorCode::CapabilityUnsupported);
 
     let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn certifies_personal_account_without_org_metadata_or_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::personal()).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+
+    let sock = unique_socket_path(dir.path());
+    let _server = UnixChannelServer::bind(&sock, driver.clone()).unwrap();
+
+    let hello = driver.hello().await.unwrap();
+    assert_eq!(hello.tenant.kind, TenantKind::Personal);
+    assert!(hello.tenant.name.is_none());
+    assert!(hello.tenant.tenant_key.is_none());
+    assert!(hello.tenant.verified_domains.is_empty());
+    assert!(hello.self_org_profile.is_none());
+    assert!(!hello.capabilities.directory.is_usable());
+
+    let harness = gw.harness();
+    let cfg = conformance_cfg();
+    let report = ConformanceSuite::run_unix(&sock, WireTiming::default(), Some(&harness), &cfg).await.unwrap();
+    eprintln!("{report}");
+    report.assert_certified();
+    assert!(
+        report
+            .cases_in(SuiteGroup::TDirectory)
+            .iter()
+            .any(|c| { c.name == "tenant_classification_and_account_key" && c.verdict == CaseVerdict::Passed })
+    );
+    assert!(report.cases_in(SuiteGroup::TDirectory).iter().any(|c| matches!(
+        c.verdict,
+        CaseVerdict::Skipped { reason: SkipReason::CapabilityUnavailable(CapabilityGapReason::PlatformUnsupported) }
+    )));
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn four_tier_sender_name_fallback_resolves_across_tiers_and_persists_name_book() {
+    let dir = tempfile::tempdir().unwrap();
+    // Disable org directory (`org.v1` / `people.read`) to exercise Tiers 2, 3, 4a, 4b, and Unresolved.
+    let mut state = GatewayState::full();
+    state.features.retain(|f| f != "org.v1");
+    state.scopes.retain(|s| s != "people.read" && s != "org.read");
+    state.members.get_mut(SPACE_ID).unwrap().push(json!({
+        "id": "u_member_only",
+        "name": "Member From Scan",
+        "kind": "user",
+        "role": "member"
+    }));
+    let now = TimestampMs::now_utc().as_i64();
+    state.messages.insert(
+        "om_hist_mention".to_string(),
+        json!({
+            "id": "om_hist_mention",
+            "chat": SPACE_ID,
+            "sender": { "id": PEER, "name": "Bob", "kind": "user" },
+            "created_ms": now - 5_000,
+            "content": { "type": "text", "text": "ping @_user_1" },
+            "mentions": [{ "user": "u_mention_only", "name": "Mentioned Colleague", "key": "@_user_1" }]
+        }),
+    );
+
+    let gw = MockGateway::start(state).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let _ = driver.hello().await.unwrap();
+
+    let (_sub, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+
+    let push_unnamed = |id: &str, sender_id: &str, sender_name: Option<&str>| {
+        let gw_ref = gw.clone();
+        let id = id.to_string();
+        let sender_id = sender_id.to_string();
+        let sender_name = sender_name.map(str::to_string);
+        async move {
+            let mut st = gw_ref.state.lock().await;
+            let ts = TimestampMs::now_utc().as_i64();
+            let sender = match sender_name {
+                Some(n) => json!({ "id": sender_id, "name": n, "kind": "user" }),
+                None => json!({ "id": sender_id, "kind": "user" }),
+            };
+            st.broadcast_change(json!({
+                "kind": "message",
+                "op": "upsert",
+                "chat": SPACE_ID,
+                "mine": false,
+                "at_ms": ts,
+                "message": {
+                    "id": id,
+                    "chat": SPACE_ID,
+                    "sender": sender,
+                    "created_ms": ts,
+                    "content": { "type": "text", "text": "hello" }
+                }
+            }));
+        }
+    };
+
+    async fn next_message(
+        rx: &mut tokio::sync::mpsc::Receiver<steve_channel_api::InboundBatch>,
+        expected_source_id: &str,
+    ) -> steve_channel_api::MessageCreatedEvent {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let batch = tokio::time::timeout(rem, rx.recv()).await.expect("timed out waiting for message").unwrap();
+            for env in batch.events {
+                if let InboundEvent::MessageCreated(m) = env.payload
+                    && m.locator.source_id.as_ref().map(|s| s.as_str()) == Some(expected_source_id)
+                {
+                    return m;
+                }
+            }
+        }
+    }
+
+    // Tier 2: inline name populates persistent `name-book.json`.
+    push_unnamed("om_t2", "u_cached_user", Some("Cached Carol")).await;
+    let m1 = next_message(&mut rx, "om_t2").await;
+    assert_eq!(m1.sender.display_name.as_deref(), Some("Cached Carol"));
+    assert_eq!(m1.sender.name_source, Some(NameResolutionSource::MessageInline));
+
+    // Tier 4a: unnamed sender resolved via lazy bounded `chats.members` pagination.
+    push_unnamed("om_t4a", "u_member_only", None).await;
+    let m2 = next_message(&mut rx, "om_t4a").await;
+    assert_eq!(m2.sender.display_name.as_deref(), Some("Member From Scan"));
+    assert_eq!(m2.sender.name_source, Some(NameResolutionSource::MemberScan));
+
+    // Tier 4b: unnamed sender resolved via bounded surrounding `@mention` history window.
+    push_unnamed("om_t4b", "u_mention_only", None).await;
+    let m3 = next_message(&mut rx, "om_t4b").await;
+    assert_eq!(m3.sender.display_name.as_deref(), Some("Mentioned Colleague"));
+    assert_eq!(m3.sender.name_source, Some(NameResolutionSource::MentionWindow));
+
+    // All tiers miss -> Unresolved with display_name = None (zero fake ID-prefix fallback).
+    push_unnamed("om_unres", "u_ghost_999", None).await;
+    let m4 = next_message(&mut rx, "om_unres").await;
+    assert_eq!(m4.sender.display_name, None);
+    assert_eq!(m4.sender.name_source, Some(NameResolutionSource::Unresolved));
+
+    // Restart driver against the SAME data_dir: Tier 3 `name-book.json` resolves `u_cached_user`
+    // even when a new message omits inline sender name!
+    let _ = stop_tx.send(true);
+    let (stop_tx2, stop_rx2) = watch::channel(false);
+    let driver2 = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx2);
+    // Wait for live gateway link + changes.subscribe before pushing the next event.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while driver2.health().await.unwrap().auth_state != steve_channel_api::AuthState::Ready {
+        assert!(tokio::time::Instant::now() < deadline, "restarted driver did not reach Ready");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_sub2, mut rx2) = driver2.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+    push_unnamed("om_t3", "u_cached_user", None).await;
+    let m5 = next_message(&mut rx2, "om_t3").await;
+    assert_eq!(m5.sender.display_name.as_deref(), Some("Cached Carol"));
+    assert_eq!(m5.sender.name_source, Some(NameResolutionSource::CachedRoster));
+    let _ = stop_tx2.send(true);
+}
+
+#[tokio::test]
+async fn same_account_reinstall_keeps_identical_account_identity_quadruple() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::full()).await;
+
+    let (stop_tx1, stop_rx1) = watch::channel(false);
+    let d1 = OpenLarkDriver::start(gw.settings(dir1.path()), stop_rx1);
+    let h1 = d1.hello().await.unwrap();
+    let _ = stop_tx1.send(true);
+
+    // Brand-new empty data_dir simulating credential recreation / plugin reinstall.
+    let (stop_tx2, stop_rx2) = watch::channel(false);
+    let d2 = OpenLarkDriver::start(gw.settings(dir2.path()), stop_rx2);
+    let h2 = d2.hello().await.unwrap();
+    let _ = stop_tx2.send(true);
+
+    assert_eq!(
+        h1.account_identity_key(),
+        h2.account_identity_key(),
+        "reinstalled/recreated plugin for the same account MUST report identical identity quadruple"
+    );
+    assert_eq!(h1.tenant.kind, h2.tenant.kind);
+    assert_eq!(h1.tenant.tenant_key, h2.tenant.tenant_key);
 }
