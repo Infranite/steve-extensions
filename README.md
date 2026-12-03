@@ -14,41 +14,50 @@ Installing a plugin runs its program as the Hub's user. What is installed is the
 
 | Plugin | Kind | What it does |
 |---|---|---|
-| [`openlark`](plugins/openlark) | channel | Feishu / Lark as you (IM messages and threads), through an openlark-gateway you run yourself. |
-| [`openlark-connector`](plugins/openlark-connector) | connector | Feishu / Lark Calendar (`calendar.v1`) and read-only multi-domain ops (search, docs, tasks, meetings, approval, mail, okr, org) as you, through the same openlark-gateway. |
+| [`openlark`](plugins/openlark) | provider | Unified Feishu / Lark provider (IM `channel.v2`, Calendar `calendar.v1`, and read-only multi-domain workplace ops) running as you through a single openlark-gateway connection. |
 
 ## Layout
 
 ```
-steve-store.json           the index Steve reads: every released plugin, its changelog and archives
+steve-store.json           the v2 index (`store: 2`) Steve reads: plugins, recent versions, changelogs, and archives
 plugins/<id>/              one plugin
-  plugin.json              static metadata for the index (no version or artifacts)
+  plugin.json              static metadata for the index (no version, versions, released_at, changelog, or artifacts)
   package.sh               builds it for $TARGET with $VERSION/$STEVE_PLUGIN_VERSION under $STAGE
   test.sh                  optional: its tests, run by CI
-tools/store.py             checks manifests, lints commits, plans releases, packs archives, writes the index
+tools/store.py             checks manifests, lints commits, plans releases, packs archives, writes the v2 index
 ```
 
-The index format and what a plugin of each kind has to implement are specified in Steve's [deployment guide](https://github.com/Infranite/steve/blob/main/docs/deployment.md#plugins).
+The index format and what a plugin of each kind (`provider`, `driver`, `theme`) has to implement are specified in Steve's [deployment guide](https://github.com/Infranite/steve/blob/main/docs/deployment.md#plugins).
 
 ## Adding or changing a plugin
 
-1. Put the plugin in `plugins/<id>/` with a `plugin.json` (do not set `version`; it is derived automatically at release time):
+1. Put the plugin in `plugins/<id>/` with a `plugin.json` (do not set `version`, `latest`, `versions`, `changelog`, or `artifacts`; they are derived automatically at release time):
 
    ```json
    {
      "id": "example",
+     "kind": "provider",
+     "platform": "example",
+     "platform_name": {"en": "Example Chat", "zh-CN": "示例聊天"},
+     "identities": ["self"],
      "name": "Example",
      "summary": {"en": "What it does", "zh-CN": "它做什么"},
-     "kind": "channel",
-     "contract": 1,
-     "entry": "bin/example",
+     "capabilities": [
+       {"id": "im.receive", "risk": "read"},
+       {"id": "im.send", "risk": "act_as_user"}
+     ],
      "homepage": "https://github.com/Infranite/steve-extensions/tree/main/plugins/example",
+     "revoke_hint": "example-gateway cred revoke <id>",
+     "protocol": 2,
+     "entry": "bin/example",
      "config": [
-       {"key": "address", "label": "Service address", "hint": "wss://…"},
-       {"key": "token", "label": "Access token", "secret": true}
+       {"key": "address", "label": "Service address", "hint": "wss://…", "required": true, "secret": false},
+       {"key": "token", "label": "Access token", "required": true, "secret": true}
      ]
    }
    ```
+
+   Plugins that bundle a Hub-managed upstream daemon inside the same archive may also declare an optional `companion` block (`id`, `entry`, `args`, `scope`, `health`, `config`); `store.py package` verifies both `entry` and `companion.entry` are executable in `$STAGE`. Keep proprietary upstream daemons out of this public repository and publish bundled builds in a private plugin library instead.
 
    For Rust plugins, keep `version = "0.0.0-dev"` in `Cargo.toml` and read the injected release version from `option_env!("STEVE_PLUGIN_VERSION")`.
 

@@ -1,124 +1,147 @@
-//! The run contract: where to listen, the token the Hub presents, how to reach the gateway and
-//! where state may be written. Every setting is an environment variable with an equivalent flag.
+//! Unified run contract for `steve-plugin-openlark` (`kind: "provider"`, `protocol: 2`).
+//!
+//! Supports:
+//! - Managed Unix Domain Socket (`STEVE_PLUGIN_SOCK` / `--unix-sock`) speaking `channel.v2`
+//!   NDJSON + `SMV2` binary media, with secrets delivered over `stdin` (`StartupBootstrap`) or via
+//!   `STEVE_PLUGIN_CONFIG` (including non-seekable fd paths like `/dev/fd/3`).
+//! - Loopback WebSocket + HTTP `/v2/media` (`STEVE_PLUGIN_LISTEN` / `--listen` with bearer token
+//!   file or flag) for standalone / CLI conformance testing.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use serde_json::Value;
+use steve_channel_api::{CHANNEL_PROTOCOL_VERSION, CapabilityKey, StartupBootstrap};
+use steve_channel_wire::is_valid_bearer_token;
 use url::Url;
+use zeroize::Zeroizing;
 
-/// Which Steve plugin contract this server exposes.
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[value(rename_all = "kebab-case")]
-pub enum Mode {
-    /// IM channel entry (`kind: "channel"`, preserves automatic gap repair).
-    #[default]
-    Channel,
-    /// Multi-domain connector entry (`kind: "connector"`, Connector v2 + profiles).
-    Connector,
-}
+/// Maximum accepted length of a gateway credential token in bytes.
+const MAX_GATEWAY_TOKEN_BYTES: usize = 4096;
+
+/// Environment variable injected by Steve Hub when a bundled companion daemon is configured
+/// (Steve #813 companion contract: `http://127.0.0.1:<port>` or `unix://<path>`).
+pub const COMPANION_ENDPOINT_ENV: &str = "STEVE_PLUGIN_COMPANION_ENDPOINT";
+
+/// Environment variable injected by Steve Hub carrying a read-only pipe path (`/dev/fd/5`) with
+/// the internal bearer token shared between the bundled companion daemon and this plugin.
+pub const COMPANION_TOKEN_FILE_ENV: &str = "STEVE_PLUGIN_COMPANION_TOKEN_FILE";
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "steve-plugin-openlark", version = crate::PLUGIN_VERSION, about = "Steve channel plugin: Feishu / Lark as you")]
+#[command(
+    name = "steve-plugin-openlark",
+    version = crate::PLUGIN_VERSION,
+    about = "Steve unified provider plugin: Feishu / Lark (IM channel.v2, Calendar calendar.v1, and workspace ops)"
+)]
 pub struct Args {
-    /// The address to serve the Hub on, `127.0.0.1:<port>`. Only a loopback address is accepted.
+    /// Unix Domain Socket path to serve `channel.v2` (NDJSON + SMV2 media) on.
+    #[arg(long, env = "STEVE_PLUGIN_SOCK")]
+    pub unix_sock: Option<PathBuf>,
+    /// Loopback TCP address (`127.0.0.1:<port>`) to serve `channel.v2` WebSocket + `/v2/media`.
     #[arg(long, env = "STEVE_PLUGIN_LISTEN")]
-    pub listen: String,
-    /// A file holding the bearer token the Hub must present.
+    pub listen: Option<String>,
+    /// File holding the bearer token required when serving over WebSocket (`--listen`).
     #[arg(long, env = "STEVE_PLUGIN_TOKEN_FILE")]
-    pub token_file: PathBuf,
-    /// A JSON file with the string settings `gateway_url` and `gateway_token`.
+    pub token_file: Option<PathBuf>,
+    /// JSON file (or pipe such as `/dev/fd/3`) containing `gateway_url` and `gateway_token`.
     #[arg(long, env = "STEVE_PLUGIN_CONFIG")]
-    pub config: PathBuf,
-    /// A directory the plugin may write its state to.
+    pub config: Option<PathBuf>,
+    /// Directory where the plugin persists durable state (idempotency ledger and account cache).
     #[arg(long, env = "STEVE_PLUGIN_DATA")]
-    pub data: PathBuf,
-    /// Exit as soon as standard input reaches end of file (the Hub holds it open while it runs).
-    /// As an environment variable, `1` turns it on; empty, `0` or `false` leave it off.
+    pub data: Option<PathBuf>,
+    /// Read a `channel.v2` `StartupBootstrap` JSON line from stdin (secrets stay in memory only).
+    #[arg(long, env = "STEVE_PLUGIN_BOOTSTRAP_STDIN", value_parser = clap::builder::FalseyValueParser::new())]
+    pub bootstrap_stdin: bool,
+    /// Exit as soon as standard input reaches EOF (Hub process watchdog).
     #[arg(long, env = "STEVE_PLUGIN_SUPERVISED", value_parser = clap::builder::FalseyValueParser::new())]
     pub supervised: bool,
-    /// Override which plugin mode this binary serves (`channel` or `connector`).
-    #[arg(long, env = "STEVE_PLUGIN_MODE", value_enum)]
-    pub mode: Option<Mode>,
+    /// Hub-injected bundled companion daemon endpoint (`http://127.0.0.1:<port>`) used when
+    /// `gateway_url` is omitted or blank (Steve #813 companion contract).
+    #[arg(long, env = "STEVE_PLUGIN_COMPANION_ENDPOINT")]
+    pub companion_endpoint: Option<String>,
+    /// Hub-injected read-only pipe/file (`/dev/fd/5`) carrying the internal companion bearer token
+    /// used as fallback when both `gateway_url` and `gateway_token` are omitted.
+    #[arg(long, env = "STEVE_PLUGIN_COMPANION_TOKEN_FILE")]
+    pub companion_token_file: Option<PathBuf>,
 }
 
-impl Args {
-    /// Builds the CLI `Command` with binary name and summary matching `default_mode`.
-    pub fn command_for(default_mode: Mode) -> clap::Command {
-        use clap::CommandFactory;
-        let cmd = Self::command();
-        match default_mode {
-            Mode::Channel => cmd
-                .name("steve-plugin-openlark")
-                .bin_name("steve-plugin-openlark")
-                .about("Steve channel plugin: Feishu / Lark as you"),
-            Mode::Connector => cmd
-                .name("steve-plugin-openlark-connector")
-                .bin_name("steve-plugin-openlark-connector")
-                .about("Steve connector plugin: Feishu / Lark Calendar and multi-domain connector"),
+/// Which transport endpoint the plugin binds to serve Steve Hub.
+#[derive(Clone)]
+pub enum BindTarget {
+    #[cfg(unix)]
+    Unix(PathBuf),
+    Ws {
+        addr: SocketAddr,
+        token: Zeroizing<String>,
+    },
+}
+
+impl fmt::Debug for BindTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(p) => f.debug_tuple("Unix").field(p).finish(),
+            Self::Ws { addr, .. } => f.debug_struct("Ws").field("addr", addr).field("token", &"[REDACTED]").finish(),
         }
     }
-
-    /// Parses process arguments using the binary name and description for `default_mode`.
-    pub fn parse_for(default_mode: Mode) -> Self {
-        use clap::FromArgMatches;
-        let matches = Self::command_for(default_mode).get_matches();
-        Self::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
-    }
 }
 
-/// Why the plugin cannot start. No message carries the content of a secret.
+/// Why the plugin cannot start. No error variant carries secret contents.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("specify exactly one of --unix-sock (STEVE_PLUGIN_SOCK) or --listen (STEVE_PLUGIN_LISTEN)")]
+    BindTargetMissing,
+    #[error("--listen requires --token-file (STEVE_PLUGIN_TOKEN_FILE)")]
+    TokenFileMissing,
+    #[error("missing --config (STEVE_PLUGIN_CONFIG) or --bootstrap-stdin")]
+    ConfigMissing,
+    #[error("missing --data (STEVE_PLUGIN_DATA)")]
+    DataMissing,
     #[error("the listen address {0:?} is not an address like 127.0.0.1:7801")]
     ListenSyntax(String),
     #[error("the listen address {0} is not a loopback address; the plugin serves without TLS")]
     ListenNotLoopback(SocketAddr),
     #[error("cannot read {what} {path}: {source}")]
     Read { what: &'static str, path: PathBuf, source: std::io::Error },
+    #[error("invalid StartupBootstrap frame on stdin: {0}")]
+    Bootstrap(&'static str),
     #[error("the token file {0} must hold 16 to 4096 printable ASCII characters with no space")]
     Token(PathBuf),
     #[error("the config file {0} is not a JSON object of string values")]
     ConfigShape(PathBuf),
-    #[error("the config file {path} has no usable {key}")]
-    ConfigKey { path: PathBuf, key: &'static str },
+    #[error("the config source has no usable {key}")]
+    ConfigKey { key: &'static str },
+    #[error("missing gateway_url and STEVE_PLUGIN_COMPANION_ENDPOINT is not set")]
+    GatewayEndpointMissing,
     #[error("gateway_url is not usable: {0}")]
     GatewayUrl(&'static str),
     #[error("cannot use the data directory {path}: {source}")]
     Data { path: PathBuf, source: std::io::Error },
 }
 
-/// Timeouts and intervals. The defaults are the protocol's; tests shorten them.
+/// Timeouts and intervals for gateway communication. Tests shorten these for fast execution.
 #[derive(Debug, Clone)]
 pub struct Timing {
-    /// The Hub must say hello within this (§3.2).
-    pub hello_deadline: Duration,
-    /// A Hub silent for this long is dropped (§9.1).
-    pub idle: Duration,
-    /// Unacked batches are sent again after this (§5.4).
-    pub ack_timeout: Duration,
-    /// How often the gateway's session and push state are read.
+    /// How often the gateway's session and push state are checked.
     pub health_tick: Duration,
-    /// The longest wait for one gateway answer.
+    /// The longest wait for one gateway RPC answer.
     pub call_timeout: Duration,
     /// Reconnect backoff towards the gateway, first and longest wait.
     pub reconnect_min: Duration,
     pub reconnect_max: Duration,
-    /// How long hello waits for the gateway when the account is not known yet.
+    /// How long `hello` waits for the gateway when identity is not yet known.
     pub hello_wait: Duration,
-    /// A gateway silent for this long is taken as gone (it pings every 20 s).
+    /// A gateway silent for this long is treated as gone (it pings every 20 s).
     pub gateway_idle: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
         Self {
-            hello_deadline: Duration::from_secs(10),
-            idle: Duration::from_secs(60),
-            ack_timeout: Duration::from_secs(30),
             health_tick: Duration::from_secs(15),
             call_timeout: Duration::from_secs(30),
             reconnect_min: Duration::from_secs(1),
@@ -129,45 +152,110 @@ impl Default for Timing {
     }
 }
 
-/// Where the gateway is: its agent socket and the base of its media routes.
+/// Gateway endpoints derived from `gateway_url`: agent WebSocket, HTTP media download base, and HTTP upload route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoints {
     pub agent: Url,
     pub media: Url,
+    pub uploads: Url,
 }
 
-/// Everything the bridge runs on.
-#[derive(Debug, Clone)]
+/// Runtime settings for the unified `openlark` provider.
+#[derive(Clone)]
 pub struct Settings {
-    /// The bearer token the Hub presents.
-    pub token: String,
     pub gateway: Endpoints,
-    /// The gateway credential.
-    pub gateway_token: String,
+    pub gateway_token: Zeroizing<String>,
     pub data: PathBuf,
     pub timing: Timing,
-    /// Whether this server acts as an IM channel or as a multi-domain connector.
-    pub mode: Mode,
+    /// Optional initial capability allowlist supplied via `StartupBootstrap`.
+    pub enabled_capabilities: Option<Vec<CapabilityKey>>,
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Settings")
+            .field("gateway", &self.gateway)
+            .field("gateway_token", &"[REDACTED]")
+            .field("data", &self.data)
+            .field("timing", &self.timing)
+            .field("enabled_capabilities", &self.enabled_capabilities)
+            .finish()
+    }
 }
 
 impl Settings {
-    /// Reads the files the arguments name in `Mode::Channel`. The listen address is checked here too.
-    pub fn load(args: &Args) -> Result<(SocketAddr, Settings), ConfigError> {
-        Self::load_with_mode(args, Mode::Channel)
+    /// Loads settings from `StartupBootstrap` JSON line (preferred Hub-managed path).
+    pub fn from_bootstrap(bootstrap: StartupBootstrap) -> Result<(BindTarget, Settings), ConfigError> {
+        Self::from_bootstrap_with_companion(bootstrap, None, None)
     }
 
-    /// Reads the files the arguments name with `default_mode` when `--mode` is omitted.
-    pub fn load_with_mode(args: &Args, default_mode: Mode) -> Result<(SocketAddr, Settings), ConfigError> {
-        let addr = listen_addr(&args.listen)?;
-        let token = read_token(&args.token_file)?;
-        let (gateway, gateway_token) = read_gateway(&args.config)?;
-        prepare_data(&args.data)?;
-        let mode = args.mode.unwrap_or(default_mode);
-        Ok((addr, Settings { token, gateway, gateway_token, data: args.data.clone(), timing: Timing::default(), mode }))
+    /// Loads settings from `StartupBootstrap`, falling back to Hub-injected companion endpoint
+    /// (`STEVE_PLUGIN_COMPANION_ENDPOINT`) when `gateway_url` is omitted or blank.
+    pub fn from_bootstrap_with_companion(
+        bootstrap: StartupBootstrap,
+        companion_endpoint: Option<&str>,
+        companion_token_file: Option<&Path>,
+    ) -> Result<(BindTarget, Settings), ConfigError> {
+        if bootstrap.protocol_version != CHANNEL_PROTOCOL_VERSION {
+            return Err(ConfigError::Bootstrap("unsupported protocol_version (expected 2)"));
+        }
+        if bootstrap.socket_path.trim().is_empty() {
+            return Err(ConfigError::Bootstrap("empty socket_path"));
+        }
+        if bootstrap.data_dir.trim().is_empty() {
+            return Err(ConfigError::Bootstrap("empty data_dir"));
+        }
+        let explicit_url = bootstrap.config.get("gateway_url").map(String::as_str);
+        let explicit_token = bootstrap
+            .secrets
+            .get("gateway_token")
+            .or_else(|| bootstrap.config.get("gateway_token"))
+            .map(String::as_str);
+        let (gateway, gateway_token) =
+            resolve_gateway(explicit_url, explicit_token, companion_endpoint, companion_token_file)?;
+        let data = PathBuf::from(bootstrap.data_dir.trim());
+        prepare_data(&data)?;
+        let enabled =
+            if bootstrap.enabled_capabilities.is_empty() { None } else { Some(bootstrap.enabled_capabilities) };
+        #[cfg(unix)]
+        let target = BindTarget::Unix(PathBuf::from(bootstrap.socket_path.trim()));
+        #[cfg(not(unix))]
+        return Err(ConfigError::Bootstrap("unix socket transport requires unix"));
+        Ok((
+            target,
+            Settings { gateway, gateway_token, data, timing: Timing::default(), enabled_capabilities: enabled },
+        ))
+    }
+
+    /// Loads settings from CLI arguments / environment variables + config file (including pipes).
+    pub fn load_from_args(args: &Args) -> Result<(BindTarget, Settings), ConfigError> {
+        let target = match (&args.unix_sock, &args.listen) {
+            #[cfg(unix)]
+            (Some(sock), None) => BindTarget::Unix(sock.clone()),
+            (None, Some(listen)) => {
+                let addr = listen_addr(listen)?;
+                let token_path = args.token_file.as_ref().ok_or(ConfigError::TokenFileMissing)?;
+                let token = read_token(token_path)?;
+                BindTarget::Ws { addr, token }
+            }
+            _ => return Err(ConfigError::BindTargetMissing),
+        };
+        let companion_endpoint = args.companion_endpoint.as_deref();
+        let companion_token_file = args.companion_token_file.as_deref().filter(|p| !p.as_os_str().is_empty());
+        let (gateway, gateway_token) = if let Some(cfg_path) = args.config.as_ref() {
+            read_gateway_with_companion(cfg_path, companion_endpoint, companion_token_file)?
+        } else if companion_endpoint.is_some_and(|s| !s.trim().is_empty()) {
+            resolve_gateway(None, None, companion_endpoint, companion_token_file)?
+        } else {
+            return Err(ConfigError::ConfigMissing);
+        };
+        let data = args.data.clone().ok_or(ConfigError::DataMissing)?;
+        prepare_data(&data)?;
+        Ok((target, Settings { gateway, gateway_token, data, timing: Timing::default(), enabled_capabilities: None }))
     }
 }
 
-/// The address to bind: a literal loopback IP and a port.
+/// Validates a literal loopback IP and port for unencrypted local WebSocket serving.
 pub fn listen_addr(s: &str) -> Result<SocketAddr, ConfigError> {
     let addr: SocketAddr = s.trim().parse().map_err(|_| ConfigError::ListenSyntax(s.to_string()))?;
     if !addr.ip().is_loopback() {
@@ -176,12 +264,19 @@ pub fn listen_addr(s: &str) -> Result<SocketAddr, ConfigError> {
     Ok(addr)
 }
 
-/// A bearer token as the Hub accepts one: 16–4096 printable ASCII bytes with no whitespace.
+/// Validates a bearer token using `steve-channel-wire`'s shared rule (16–4096 printable ASCII).
 pub fn token_ok(t: &str) -> bool {
-    (16..=4096).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_graphic())
+    is_valid_bearer_token(t)
 }
 
-pub fn read_token(path: &Path) -> Result<String, ConfigError> {
+fn validate_gateway_token(token: &str) -> Result<(), ConfigError> {
+    if token.is_empty() || token.len() > MAX_GATEWAY_TOKEN_BYTES || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ConfigError::ConfigKey { key: "gateway_token" });
+    }
+    Ok(())
+}
+
+pub fn read_token(path: &Path) -> Result<Zeroizing<String>, ConfigError> {
     let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
         what: "the token file",
         path: path.to_path_buf(),
@@ -191,11 +286,23 @@ pub fn read_token(path: &Path) -> Result<String, ConfigError> {
     if !token_ok(token) {
         return Err(ConfigError::Token(path.to_path_buf()));
     }
-    Ok(token.to_string())
+    Ok(Zeroizing::new(token.to_string()))
 }
 
-/// The config file: a flat JSON object of string values keyed by the setting's key.
-pub fn read_gateway(path: &Path) -> Result<(Endpoints, String), ConfigError> {
+/// Reads a flat JSON config object (`gateway_url`, `gateway_token`) from a file or fd pipe.
+pub fn read_gateway(path: &Path) -> Result<(Endpoints, Zeroizing<String>), ConfigError> {
+    read_gateway_with_companion(path, None, None)
+}
+
+/// Reads a flat JSON config object from a file or fd pipe, falling back to Hub-injected companion
+/// endpoint (`STEVE_PLUGIN_COMPANION_ENDPOINT`) when `gateway_url` is omitted or blank, and to
+/// `STEVE_PLUGIN_COMPANION_TOKEN_FILE` only when using the companion endpoint with no explicit
+/// `gateway_token`.
+pub fn read_gateway_with_companion(
+    path: &Path,
+    companion_endpoint: Option<&str>,
+    companion_token_file: Option<&Path>,
+) -> Result<(Endpoints, Zeroizing<String>), ConfigError> {
     let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
         what: "the config file",
         path: path.to_path_buf(),
@@ -203,24 +310,92 @@ pub fn read_gateway(path: &Path) -> Result<(Endpoints, String), ConfigError> {
     })?;
     let map: HashMap<String, Value> =
         serde_json::from_str(&raw).map_err(|_| ConfigError::ConfigShape(path.to_path_buf()))?;
-    let text = |key: &'static str| -> Result<String, ConfigError> {
-        match map.get(key).and_then(Value::as_str).map(str::trim) {
-            Some(v) if !v.is_empty() => Ok(v.to_string()),
-            _ => Err(ConfigError::ConfigKey { path: path.to_path_buf(), key }),
+    let opt_str = |key: &'static str| -> Result<Option<&str>, ConfigError> {
+        match map.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.as_str())),
+            Some(_) => Err(ConfigError::ConfigKey { key }),
         }
     };
-    let url = text("gateway_url")?;
-    let token = text("gateway_token")?;
-    if token.len() > 4096 || !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(ConfigError::ConfigKey { path: path.to_path_buf(), key: "gateway_token" });
-    }
-    Ok((endpoints(&url)?, token))
+    let explicit_url = opt_str("gateway_url")?;
+    let explicit_token = opt_str("gateway_token")?;
+    resolve_gateway(explicit_url, explicit_token, companion_endpoint, companion_token_file)
 }
 
-/// Turns the configured address into the gateway's agent socket and media base.
+fn resolve_gateway(
+    explicit_url: Option<&str>,
+    explicit_token: Option<&str>,
+    companion_endpoint: Option<&str>,
+    companion_token_file: Option<&Path>,
+) -> Result<(Endpoints, Zeroizing<String>), ConfigError> {
+    let explicit_url = explicit_url.map(str::trim).filter(|s| !s.is_empty());
+    let (gateway, used_companion) = if let Some(url) = explicit_url {
+        (endpoints(url)?, false)
+    } else if let Some(ep) = companion_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        (companion_endpoints(ep)?, true)
+    } else {
+        return Err(ConfigError::GatewayEndpointMissing);
+    };
+
+    let explicit_token = explicit_token.map(str::trim).filter(|s| !s.is_empty());
+    let token = if let Some(tok) = explicit_token {
+        validate_gateway_token(tok)?;
+        Zeroizing::new(tok.to_string())
+    } else if used_companion && let Some(path) = companion_token_file.filter(|p| !p.as_os_str().is_empty()) {
+        read_companion_token(path)?
+    } else {
+        return Err(ConfigError::ConfigKey { key: "gateway_token" });
+    };
+
+    Ok((gateway, token))
+}
+
+fn read_companion_token(path: &Path) -> Result<Zeroizing<String>, ConfigError> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|source| ConfigError::Read {
+        what: "the companion token file",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut raw = String::new();
+    let max_read = (MAX_GATEWAY_TOKEN_BYTES + 64) as u64;
+    file.take(max_read).read_to_string(&mut raw).map_err(|source| ConfigError::Read {
+        what: "the companion token file",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let token = raw.trim();
+    validate_gateway_token(token)?;
+    Ok(Zeroizing::new(token.to_string()))
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+fn companion_endpoints(raw: &str) -> Result<Endpoints, ConfigError> {
+    let url = Url::parse(raw).map_err(|_| ConfigError::GatewayUrl("STEVE_PLUGIN_COMPANION_ENDPOINT is not a URL"))?;
+    if url.scheme() == "unix" {
+        return Err(ConfigError::GatewayUrl(
+            "unix:// companion endpoints are not supported; configure an HTTP loopback companion endpoint",
+        ));
+    }
+    let ep = endpoints(raw)?;
+    if !is_loopback_host(&ep.agent) {
+        return Err(ConfigError::GatewayUrl("STEVE_PLUGIN_COMPANION_ENDPOINT must be a loopback address"));
+    }
+    Ok(ep)
+}
+
+/// Derives the gateway's agent WebSocket URL and HTTP media base URL.
 ///
-/// `ws://` and `http://` are accepted only towards this machine, because the credential would
-/// cross the network in the clear otherwise; `wss://` and `https://` go anywhere.
+/// `ws://` and `http://` are accepted only for loopback / `localhost` so credentials never cross
+/// the network in cleartext; `wss://` and `https://` are allowed for any host.
 pub fn endpoints(raw: &str) -> Result<Endpoints, ConfigError> {
     let url = Url::parse(raw).map_err(|_| ConfigError::GatewayUrl("it is not a URL"))?;
     let secure = match url.scheme() {
@@ -243,20 +418,22 @@ pub fn endpoints(raw: &str) -> Result<Endpoints, ConfigError> {
     if !secure && !local {
         return Err(ConfigError::GatewayUrl("without TLS only a gateway on this machine is accepted"));
     }
-    // a prefix in front of the gateway's own routes is kept (a reverse proxy)
     let path = url.path().trim_end_matches('/');
     let prefix = path.strip_suffix("/v0/agent").unwrap_or(path).to_string();
     let mut agent = url.clone();
-    let mut media = url;
+    let mut media = url.clone();
+    let mut uploads = url;
     let schemes = if secure { ("wss", "https") } else { ("ws", "http") };
     agent.set_scheme(schemes.0).map_err(|()| ConfigError::GatewayUrl("it is not a URL"))?;
     media.set_scheme(schemes.1).map_err(|()| ConfigError::GatewayUrl("it is not a URL"))?;
+    uploads.set_scheme(schemes.1).map_err(|()| ConfigError::GatewayUrl("it is not a URL"))?;
     agent.set_path(&format!("{prefix}/v0/agent"));
     media.set_path(&format!("{prefix}/v0/media/"));
-    Ok(Endpoints { agent, media })
+    uploads.set_path(&format!("{prefix}/v0/uploads"));
+    Ok(Endpoints { agent, media, uploads })
 }
 
-/// The data directory exists and can be written to.
+/// Ensures the data directory exists and is writable.
 pub fn prepare_data(dir: &Path) -> Result<(), ConfigError> {
     let fail = |source| ConfigError::Data { path: dir.to_path_buf(), source };
     std::fs::create_dir_all(dir).map_err(fail)?;
@@ -268,6 +445,8 @@ pub fn prepare_data(dir: &Path) -> Result<(), ConfigError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
@@ -293,9 +472,11 @@ mod tests {
         let e = endpoints("ws://127.0.0.1:7788").unwrap();
         assert_eq!(e.agent.as_str(), "ws://127.0.0.1:7788/v0/agent");
         assert_eq!(e.media.as_str(), "http://127.0.0.1:7788/v0/media/");
+        assert_eq!(e.uploads.as_str(), "http://127.0.0.1:7788/v0/uploads");
         let e = endpoints("https://gateway.example.com/lark/v0/agent").unwrap();
         assert_eq!(e.agent.as_str(), "wss://gateway.example.com/lark/v0/agent");
         assert_eq!(e.media.as_str(), "https://gateway.example.com/lark/v0/media/");
+        assert_eq!(e.uploads.as_str(), "https://gateway.example.com/lark/v0/uploads");
         assert_eq!(endpoints("http://localhost:1/").unwrap().agent.as_str(), "ws://localhost:1/v0/agent");
     }
 
@@ -316,25 +497,126 @@ mod tests {
             .unwrap();
         let (e, t) = read_gateway(&path).unwrap();
         assert_eq!(e.agent.as_str(), "ws://127.0.0.1:9/v0/agent");
-        assert_eq!(t, "olk_example");
+        assert_eq!(t.as_str(), "olk_example");
         std::fs::write(&path, r#"{"gateway_url":"ws://127.0.0.1:9"}"#).unwrap();
-        assert!(matches!(read_gateway(&path), Err(ConfigError::ConfigKey { key: "gateway_token", .. })));
+        assert!(matches!(read_gateway(&path), Err(ConfigError::ConfigKey { key: "gateway_token" })));
         std::fs::write(&path, r#"{"gateway_url":7,"gateway_token":"x"}"#).unwrap();
-        assert!(matches!(read_gateway(&path), Err(ConfigError::ConfigKey { key: "gateway_url", .. })));
+        assert!(matches!(read_gateway(&path), Err(ConfigError::ConfigKey { key: "gateway_url" })));
         std::fs::write(&path, "[]").unwrap();
         assert!(matches!(read_gateway(&path), Err(ConfigError::ConfigShape(_))));
     }
 
     #[test]
-    fn cli_help_reflects_binary_mode() {
-        let ch = Args::command_for(Mode::Channel).render_help().to_string();
-        assert!(ch.contains("steve-plugin-openlark"));
-        assert!(ch.contains("Steve channel plugin"));
-        assert!(!ch.contains("steve-plugin-openlark-connector"));
+    fn startup_bootstrap_keeps_secrets_in_memory_and_validates_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = BTreeMap::new();
+        config.insert("gateway_url".to_string(), "ws://127.0.0.1:7788".to_string());
+        let mut secrets = BTreeMap::new();
+        secrets.insert("gateway_token".to_string(), "olk_secret_123456".to_string());
+        let bootstrap = StartupBootstrap {
+            protocol_version: CHANNEL_PROTOCOL_VERSION,
+            socket_path: dir.path().join("plugin.sock").display().to_string(),
+            data_dir: dir.path().display().to_string(),
+            config,
+            secrets,
+            enabled_capabilities: vec![CapabilityKey::History, CapabilityKey::Reactions],
+        };
+        let (target, settings) = Settings::from_bootstrap(bootstrap.clone()).unwrap();
+        assert!(matches!(target, BindTarget::Unix(_)));
+        assert_eq!(settings.gateway_token.as_str(), "olk_secret_123456");
+        assert!(!format!("{settings:?}").contains("olk_secret_123456"));
+        assert_eq!(settings.enabled_capabilities, Some(vec![CapabilityKey::History, CapabilityKey::Reactions]));
 
-        let conn = Args::command_for(Mode::Connector).render_help().to_string();
-        assert!(conn.contains("steve-plugin-openlark-connector"));
-        assert!(conn.contains("Steve connector plugin"));
-        assert!(!conn.contains("Steve channel plugin"));
+        let mut bad_v = bootstrap;
+        bad_v.protocol_version = 1;
+        assert!(matches!(Settings::from_bootstrap(bad_v), Err(ConfigError::Bootstrap(_))));
+    }
+
+    #[test]
+    fn companion_endpoint_fallback_precedence_and_fail_closed_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        let comp_tok = dir.path().join("companion.token");
+        std::fs::write(&comp_tok, "olk_companion_internal_token_123456\n").unwrap();
+
+        // 1. Omitted or blank `gateway_url` falls back to `STEVE_PLUGIN_COMPANION_ENDPOINT` with explicit `gateway_token`.
+        std::fs::write(&cfg, r#"{"gateway_token":"olk_user_tok"}"#).unwrap();
+        let (ep, tok) = read_gateway_with_companion(&cfg, Some("http://127.0.0.1:18765"), Some(&comp_tok)).unwrap();
+        assert_eq!(ep.agent.as_str(), "ws://127.0.0.1:18765/v0/agent");
+        assert_eq!(ep.media.as_str(), "http://127.0.0.1:18765/v0/media/");
+        assert_eq!(ep.uploads.as_str(), "http://127.0.0.1:18765/v0/uploads");
+        assert_eq!(tok.as_str(), "olk_user_tok", "explicit gateway_token must take precedence");
+
+        std::fs::write(&cfg, r#"{"gateway_url":"   ","gateway_token":"olk_user_tok"}"#).unwrap();
+        let (ep, tok) = read_gateway_with_companion(&cfg, Some("http://127.0.0.1:18766"), None).unwrap();
+        assert_eq!(ep.agent.as_str(), "ws://127.0.0.1:18766/v0/agent");
+        assert_eq!(tok.as_str(), "olk_user_tok");
+
+        // 2. Empty config `{}` falls back to companion endpoint + companion token file.
+        std::fs::write(&cfg, "{}").unwrap();
+        let (ep, tok) = read_gateway_with_companion(&cfg, Some("http://127.0.0.1:18767"), Some(&comp_tok)).unwrap();
+        assert_eq!(ep.agent.as_str(), "ws://127.0.0.1:18767/v0/agent");
+        assert_eq!(tok.as_str(), "olk_companion_internal_token_123456");
+
+        // 3. Explicit `gateway_url` ALWAYS overrides `STEVE_PLUGIN_COMPANION_ENDPOINT`.
+        std::fs::write(&cfg, r#"{"gateway_url":"https://gw.example.test","gateway_token":"olk_ext_tok"}"#).unwrap();
+        let (ep, tok) = read_gateway_with_companion(&cfg, Some("http://127.0.0.1:18765"), Some(&comp_tok)).unwrap();
+        assert_eq!(ep.agent.as_str(), "wss://gw.example.test/v0/agent");
+        assert_eq!(tok.as_str(), "olk_ext_tok");
+
+        // 4. Security invariant: explicit `gateway_url` MUST NEVER fall back to `STEVE_PLUGIN_COMPANION_TOKEN_FILE`.
+        std::fs::write(&cfg, r#"{"gateway_url":"https://gw.example.test"}"#).unwrap();
+        assert!(matches!(
+            read_gateway_with_companion(&cfg, Some("http://127.0.0.1:18765"), Some(&comp_tok)),
+            Err(ConfigError::ConfigKey { key: "gateway_token" })
+        ));
+
+        // 5. Missing BOTH `gateway_url` and `STEVE_PLUGIN_COMPANION_ENDPOINT` fails closed explicitly.
+        std::fs::write(&cfg, r#"{"gateway_token":"olk_user_tok"}"#).unwrap();
+        let err = read_gateway_with_companion(&cfg, None, None).unwrap_err();
+        assert!(matches!(err, ConfigError::GatewayEndpointMissing));
+        assert!(err.to_string().contains(COMPANION_ENDPOINT_ENV));
+        assert!(matches!(
+            read_gateway_with_companion(&cfg, Some("   "), None),
+            Err(ConfigError::GatewayEndpointMissing)
+        ));
+
+        // 6. Malformed `gateway_url` type in JSON is rejected instead of silently falling back.
+        std::fs::write(&cfg, r#"{"gateway_url":123,"gateway_token":"olk_user_tok"}"#).unwrap();
+        assert!(matches!(
+            read_gateway_with_companion(&cfg, Some("http://127.0.0.1:18765"), None),
+            Err(ConfigError::ConfigKey { key: "gateway_url" })
+        ));
+
+        // 7. `unix://` and non-loopback `STEVE_PLUGIN_COMPANION_ENDPOINT` are rejected explicitly.
+        std::fs::write(&cfg, r#"{"gateway_token":"olk_user_tok"}"#).unwrap();
+        assert!(matches!(
+            read_gateway_with_companion(&cfg, Some("unix:///tmp/companion.sock"), None),
+            Err(ConfigError::GatewayUrl(_))
+        ));
+        assert!(matches!(
+            read_gateway_with_companion(&cfg, Some("https://remote.example.test"), None),
+            Err(ConfigError::GatewayUrl(_))
+        ));
+
+        // 8. `StartupBootstrap` also supports companion fallback when `gateway_url` is omitted.
+        let mut secrets = BTreeMap::new();
+        secrets.insert("gateway_token".to_string(), "olk_boot_tok".to_string());
+        let bootstrap = StartupBootstrap {
+            protocol_version: CHANNEL_PROTOCOL_VERSION,
+            socket_path: dir.path().join("boot.sock").display().to_string(),
+            data_dir: dir.path().join("boot-data").display().to_string(),
+            config: BTreeMap::new(),
+            secrets,
+            enabled_capabilities: Vec::new(),
+        };
+        let (_, settings) =
+            Settings::from_bootstrap_with_companion(bootstrap.clone(), Some("http://127.0.0.1:18768"), None).unwrap();
+        assert_eq!(settings.gateway.agent.as_str(), "ws://127.0.0.1:18768/v0/agent");
+        assert_eq!(settings.gateway_token.as_str(), "olk_boot_tok");
+        assert!(matches!(
+            Settings::from_bootstrap_with_companion(bootstrap, None, None),
+            Err(ConfigError::GatewayEndpointMissing)
+        ));
     }
 }

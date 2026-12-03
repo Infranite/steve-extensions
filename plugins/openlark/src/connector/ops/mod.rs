@@ -4,53 +4,98 @@ pub mod catalog;
 pub mod refs;
 
 use serde_json::{Map, Value};
+use steve_channel_api::{
+    CapabilityGapReason, CapabilityKey, ChannelError, ChannelErrorCode, ErrorScope, MAX_FRAME_BYTES_CEILING,
+    RetryDirective,
+};
 
-use crate::bridge::Bridge;
-use crate::ext::proto::{MAX_FRAME_BYTES, Reason, Rpc, RpcError};
+use crate::driver::OpenLarkDriver;
 use crate::gateway::client::GwError;
 use crate::gateway::link::LinkState;
 
-/// Reserve headroom for the surrounding JSON-RPC response envelope inside `MAX_FRAME_BYTES`.
-const MAX_RESULT_BYTES: usize = MAX_FRAME_BYTES - 4096;
+/// Reserve headroom for the surrounding JSON-RPC response envelope inside `MAX_FRAME_BYTES_CEILING`.
+const MAX_RESULT_BYTES: usize = MAX_FRAME_BYTES_CEILING - 4096;
 
-/// Lists all read-only Connector v2 operations active for `st`.
+/// Profile identifier for read-only multi-domain workplace ops on `channel.v2` `profile.call`.
+pub const PROFILE_ID: &str = "workspace_ops.v1";
+
+type OpResult<T = Value> = Result<T, ChannelError>;
+
+/// Lists all read-only multi-domain operations active for `st`.
 pub fn operations(st: &LinkState) -> Vec<Value> {
     catalog::manifest_operations(st)
 }
 
-impl Bridge {
-    /// Dispatches Steve Connector v2 `connector.call {name, arguments}` for read-only multi-domain ops.
-    pub async fn connector_call(&self, params: &Value) -> Rpc {
-        let Some(name) = params.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            return Err(RpcError::invalid("`name` must be a non-empty string"));
-        };
-        let arguments = match params.get("arguments") {
-            None | Some(Value::Null) => Value::Object(Map::new()),
-            Some(v @ Value::Object(_)) => v.clone(),
-            Some(_) => return Err(RpcError::invalid("`arguments` must be an object")),
-        };
+/// Lists active operation names advertised in `ChannelHello.profiles` for `workspace_ops.v1`.
+pub fn active_op_names(st: &LinkState) -> Vec<String> {
+    catalog::ALL.iter().filter(|spec| spec.available(st)).map(|spec| spec.name.to_string()).collect()
+}
 
-        let Some(spec) = catalog::find(name) else {
-            return Err(RpcError::new(Reason::Unsupported, "this connector does not offer that operation"));
+impl OpenLarkDriver {
+    /// Dispatches `profile.call` for `workspace_ops.v1` (`ops.manifest`, `ops.call`, or direct op name).
+    pub(crate) async fn workspace_ops_profile(&self, method: &str, args: &Value) -> OpResult {
+        if method == "ops.manifest" {
+            let st = self.link.state();
+            return Ok(serde_json::json!({ "operations": operations(&st) }));
+        }
+        let (name, arguments) = if method == "ops.call" {
+            let Some(name) = args.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                return Err(ChannelError::invalid_field("name", "expected_non_empty_string"));
+            };
+            let arguments = match args.get("arguments") {
+                None | Some(Value::Null) => Value::Object(Map::new()),
+                Some(v @ Value::Object(_)) => v.clone(),
+                Some(_) => return Err(ChannelError::invalid_field("arguments", "expected_object")),
+            };
+            (name, arguments)
+        } else {
+            let arguments = match args {
+                Value::Null => Value::Object(Map::new()),
+                v @ Value::Object(_) => v.clone(),
+                _ => return Err(ChannelError::invalid_field("arguments", "expected_object")),
+            };
+            (method, arguments)
         };
-        if !spec.available(&self.link.state()) {
-            return Err(RpcError::new(
-                Reason::Unsupported,
-                "the gateway or its credential does not offer this operation",
+        self.call_workspace_op(name, &arguments).await
+    }
+
+    pub(crate) async fn call_workspace_op(&self, name: &str, arguments: &Value) -> OpResult {
+        let Some(spec) = catalog::find(name) else {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::Signals,
+                CapabilityGapReason::PlatformUnsupported,
             ));
+        };
+        let st = self.link.state();
+        if !spec.available(&st) {
+            let reason = if !st.has_feature(spec.feature) {
+                CapabilityGapReason::PlatformUnsupported
+            } else {
+                CapabilityGapReason::MissingPermission { scope_code: spec.scope.to_string() }
+            };
+            return Err(ChannelError::capability_unsupported(CapabilityKey::Signals, reason));
         }
 
-        let gw_params = build_gateway_params(spec.name, &arguments)?;
+        let gw_params = build_gateway_params(spec.name, arguments)?;
         let mut result = match self.link.call::<Value>(spec.gw_method, gw_params).await {
             Ok(v) => v,
             Err(GwError::Rpc { code, .. }) if code == "forbidden" => {
-                return Err(RpcError::new(Reason::Forbidden, "access or export is forbidden for this resource"));
+                return Err(ChannelError::simple(
+                    ChannelErrorCode::PermissionDenied,
+                    RetryDirective::Never,
+                    ErrorScope::Operation,
+                )
+                .with_platform_raw_code("forbidden"));
             }
-            Err(e) => return Err(self.gw_err(e).await),
+            Err(e) => return Err(self.gw_err_with(e, crate::map::NotFoundKind::Message, Some(spec.scope)).await),
         };
 
         let Some(obj) = result.as_object_mut() else {
-            return Err(RpcError::new(Reason::Internal, "the openlark gateway gave a non-object operation result"));
+            return Err(ChannelError::simple(
+                ChannelErrorCode::InternalError,
+                RetryDirective::Never,
+                ErrorScope::Operation,
+            ));
         };
         obj.remove("references");
 
@@ -96,103 +141,103 @@ fn json_byte_len(obj: &Map<String, Value>) -> usize {
     serde_json::to_string(obj).map_or(usize::MAX, |s| s.len())
 }
 
-fn reject_unknown(obj: &Map<String, Value>, allowed: &[&str]) -> Rpc<()> {
+fn reject_unknown(obj: &Map<String, Value>, allowed: &[&str]) -> OpResult<()> {
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
-            return Err(RpcError::invalid(format!("unknown argument `{key}`")));
+            return Err(ChannelError::invalid_field(key.clone(), "unknown_argument"));
         }
     }
     Ok(())
 }
 
-fn req_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Rpc<&'a str> {
+fn req_str<'a>(obj: &'a Map<String, Value>, key: &str) -> OpResult<&'a str> {
     match obj.get(key) {
         Some(Value::String(s)) => Ok(s.as_str()),
-        _ => Err(RpcError::invalid(format!("`{key}` must be a string"))),
+        _ => Err(ChannelError::invalid_field(key, "expected_string")),
     }
 }
 
-fn opt_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Rpc<Option<&'a str>> {
+fn opt_str<'a>(obj: &'a Map<String, Value>, key: &str) -> OpResult<Option<&'a str>> {
     match obj.get(key) {
         None => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(RpcError::invalid(format!("`{key}` must be a string"))),
+        Some(_) => Err(ChannelError::invalid_field(key, "expected_string")),
     }
 }
 
-fn opt_bool(obj: &Map<String, Value>, key: &str) -> Rpc<Option<bool>> {
+fn opt_bool(obj: &Map<String, Value>, key: &str) -> OpResult<Option<bool>> {
     match obj.get(key) {
         None => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(RpcError::invalid(format!("`{key}` must be a boolean"))),
+        Some(_) => Err(ChannelError::invalid_field(key, "expected_boolean")),
     }
 }
 
-fn opt_i64(obj: &Map<String, Value>, key: &str) -> Rpc<Option<i64>> {
+fn opt_i64(obj: &Map<String, Value>, key: &str) -> OpResult<Option<i64>> {
     match obj.get(key) {
         None => Ok(None),
-        Some(v) => v.as_i64().map(Some).ok_or_else(|| RpcError::invalid(format!("`{key}` must be an integer"))),
+        Some(v) => v.as_i64().map(Some).ok_or_else(|| ChannelError::invalid_field(key, "expected_integer")),
     }
 }
 
-fn opt_u64_range(obj: &Map<String, Value>, key: &str, min: u64, max: u64) -> Rpc<Option<u64>> {
+fn opt_u64_range(obj: &Map<String, Value>, key: &str, min: u64, max: u64) -> OpResult<Option<u64>> {
     match obj.get(key) {
         None => Ok(None),
         Some(v) => match v.as_u64() {
             Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
-            _ => Err(RpcError::invalid(format!("`{key}` must be an integer between {min} and {max}"))),
+            _ => Err(ChannelError::invalid_field(key, "out_of_range")),
         },
     }
 }
 
-fn opt_enum<'a>(obj: &'a Map<String, Value>, key: &str, allowed: &[&str]) -> Rpc<Option<&'a str>> {
+fn opt_enum<'a>(obj: &'a Map<String, Value>, key: &str, allowed: &[&str]) -> OpResult<Option<&'a str>> {
     match opt_str(obj, key)? {
         None => Ok(None),
         Some(s) if allowed.contains(&s) => Ok(Some(s)),
-        Some(_) => Err(RpcError::invalid(format!("`{key}` has an unsupported value"))),
+        Some(_) => Err(ChannelError::invalid_field(key, "unsupported_enum_value")),
     }
 }
 
-fn req_enum<'a>(obj: &'a Map<String, Value>, key: &str, allowed: &[&str]) -> Rpc<&'a str> {
+fn req_enum<'a>(obj: &'a Map<String, Value>, key: &str, allowed: &[&str]) -> OpResult<&'a str> {
     let s = req_str(obj, key)?;
-    if allowed.contains(&s) { Ok(s) } else { Err(RpcError::invalid(format!("`{key}` has an unsupported value"))) }
+    if allowed.contains(&s) { Ok(s) } else { Err(ChannelError::invalid_field(key, "unsupported_enum_value")) }
 }
 
-fn str_array_items(val: &Value, key: &str) -> Rpc<Vec<String>> {
+fn str_array_items(val: &Value, key: &str) -> OpResult<Vec<String>> {
     let Some(arr) = val.as_array() else {
-        return Err(RpcError::invalid(format!("`{key}` must be an array of strings")));
+        return Err(ChannelError::invalid_field(key, "expected_string_array"));
     };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(s) = item.as_str() else {
-            return Err(RpcError::invalid(format!("`{key}` entries must be strings")));
+            return Err(ChannelError::invalid_field(key, "expected_string_array_element"));
         };
         out.push(s.to_string());
     }
     Ok(out)
 }
 
-fn opt_str_array(obj: &Map<String, Value>, key: &str) -> Rpc<Option<Vec<String>>> {
+fn opt_str_array(obj: &Map<String, Value>, key: &str) -> OpResult<Option<Vec<String>>> {
     obj.get(key).map(|v| str_array_items(v, key)).transpose()
 }
 
-fn req_str_array(obj: &Map<String, Value>, key: &str, min: usize, max: usize) -> Rpc<Vec<String>> {
+fn req_str_array(obj: &Map<String, Value>, key: &str, min: usize, max: usize) -> OpResult<Vec<String>> {
     let Some(val) = obj.get(key) else {
-        return Err(RpcError::invalid(format!("`{key}` is required")));
+        return Err(ChannelError::invalid_field(key, "required"));
     };
     let items = str_array_items(val, key)?;
     if !(min..=max).contains(&items.len()) || items.iter().any(|s| s.trim().is_empty()) {
-        return Err(RpcError::invalid(format!("`{key}` must contain {min}..={max} non-empty entries")));
+        return Err(ChannelError::invalid_field(key, "invalid_array_length_or_empty_entry"));
     }
     Ok(items)
 }
 
-fn opt_enum_array(obj: &Map<String, Value>, key: &str, allowed: &[&str]) -> Rpc<Option<Vec<String>>> {
+fn opt_enum_array(obj: &Map<String, Value>, key: &str, allowed: &[&str]) -> OpResult<Option<Vec<String>>> {
     let Some(items) = opt_str_array(obj, key)? else {
         return Ok(None);
     };
     if items.iter().any(|s| !allowed.contains(&s.as_str())) {
-        return Err(RpcError::invalid(format!("`{key}` contains an unsupported value")));
+        return Err(ChannelError::invalid_field(key, "unsupported_enum_value"));
     }
     Ok(Some(items))
 }
@@ -217,8 +262,8 @@ fn doc_target_map(target: refs::DocTarget) -> Map<String, Value> {
     out
 }
 
-fn build_gateway_params(op_name: &str, arguments: &Value) -> Rpc {
-    let obj = arguments.as_object().ok_or_else(|| RpcError::invalid("`arguments` must be an object"))?;
+pub(crate) fn build_gateway_params(op_name: &str, arguments: &Value) -> OpResult {
+    let obj = arguments.as_object().ok_or_else(|| ChannelError::invalid_field("arguments", "expected_object"))?;
     let mut out = Map::new();
     match op_name {
         // --- search ---
@@ -330,17 +375,22 @@ fn build_gateway_params(op_name: &str, arguments: &Value) -> Rpc {
                 (Some(r), None, None, None) => {
                     out = doc_target_map(refs::decode_doc_target(r)?);
                 }
-                (None, Some(u), None, None) if !u.trim().is_empty() => {
-                    out.insert("url".into(), u.into());
+                (None, Some(u), None, None) => {
+                    let valid = refs::safe_url(u).ok_or_else(|| ChannelError::invalid_field("url", "invalid_url"))?;
+                    out.insert("url".into(), valid.into());
                 }
-                (None, None, Some(k), Some(t)) if !k.trim().is_empty() && !t.trim().is_empty() => {
-                    out.insert("kind".into(), k.into());
-                    out.insert("token".into(), t.into());
+                (None, None, Some(k), Some(t)) => {
+                    let canonical = refs::doc_link_kind(k)
+                        .ok_or_else(|| ChannelError::invalid_field("kind", "unsupported_doc_kind"))?;
+                    let token = t.trim();
+                    if !refs::component_ok(token) {
+                        return Err(ChannelError::invalid_field("token", "invalid_token"));
+                    }
+                    out.insert("kind".into(), canonical.into());
+                    out.insert("token".into(), token.into());
                 }
                 _ => {
-                    return Err(RpcError::invalid(
-                        "provide exactly one of `reference`, `url`, or both `kind` and `token`",
-                    ));
+                    return Err(ChannelError::invalid_field("arguments", "expected_one_doc_target"));
                 }
             }
         }
@@ -458,14 +508,7 @@ fn build_gateway_params(op_name: &str, arguments: &Value) -> Rpc {
         }
         "meetings_ai_summary" => {
             reject_unknown(obj, &["reference"])?;
-            match refs::decode_meeting_ai(req_str(obj, "reference")?)? {
-                refs::MeetingAiTarget::History(id) => {
-                    out.insert("history_id".into(), id.into());
-                }
-                refs::MeetingAiTarget::Meeting(id) => {
-                    out.insert("meeting_id".into(), id.into());
-                }
-            }
+            out.insert("history_id".into(), refs::decode_meeting_history(req_str(obj, "reference")?)?.into());
         }
         "minutes_list" => {
             reject_unknown(obj, &["scope", "cursor"])?;
@@ -521,7 +564,7 @@ fn build_gateway_params(op_name: &str, arguments: &Value) -> Rpc {
             reject_unknown(obj, &["label", "unread_only", "limit", "cursor"])?;
             let label = req_str(obj, "label")?;
             if label.trim().is_empty() {
-                return Err(RpcError::invalid("`label` must not be empty"));
+                return Err(ChannelError::invalid_field("label", "empty"));
             }
             out.insert("label".into(), label.into());
             put_opt(&mut out, "unread_only", opt_bool(obj, "unread_only")?);
@@ -611,7 +654,12 @@ fn build_gateway_params(op_name: &str, arguments: &Value) -> Rpc {
             out.insert("team".into(), refs::decode_team(req_str(obj, "reference")?)?.into());
             put_opt(&mut out, "cursor", opt_str(obj, "cursor")?);
         }
-        _ => return Err(RpcError::new(Reason::Unsupported, "this connector does not offer that operation")),
+        _ => {
+            return Err(ChannelError::capability_unsupported(
+                CapabilityKey::Signals,
+                CapabilityGapReason::PlatformUnsupported,
+            ));
+        }
     }
     Ok(Value::Object(out))
 }
@@ -630,10 +678,12 @@ mod tests {
         LinkState {
             status: LinkStatus::Up,
             session: Session::Ok,
+            upstream: None,
             push_connected: Some(true),
             identity: Some(Identity {
                 user: User { id: "100".into(), name: Some("Ada".into()), ..Default::default() },
                 tenant_id: "t1".into(),
+                tenant_name: Some("Acme".into()),
             }),
             features: vec![
                 "calendar.v1",
@@ -850,6 +900,20 @@ mod tests {
         assert_eq!(m1, json!({"kind": "wiki", "token": "wik1"}));
         let m2 = build_gateway_params("docs_meta", &json!({"url": "https://a.feishu.cn/docx/1"})).unwrap();
         assert_eq!(m2, json!({"url": "https://a.feishu.cn/docx/1"}));
+        let m3 = build_gateway_params("docs_meta", &json!({"kind": "sheet", "token": "shtcn1"})).unwrap();
+        assert_eq!(m3, json!({"kind": "sheets", "token": "shtcn1"}));
+
+        // PR #10 follow-up: docs_meta rejects unsafe URLs, unknown kinds, and invalid tokens.
+        assert!(build_gateway_params("docs_meta", &json!({"url": "javascript:alert(1)"})).is_err());
+        assert!(build_gateway_params("docs_meta", &json!({"url": "http://user:pass@acme.feishu.cn/docx/1"})).is_err());
+        assert!(build_gateway_params("docs_meta", &json!({"kind": "evil", "token": "doccn1"})).is_err());
+        assert!(build_gateway_params("docs_meta", &json!({"kind": "docx", "token": "doc:bad"})).is_err());
+        assert!(build_gateway_params("docs_meta", &json!({"kind": "docx", "token": "doc bad"})).is_err());
+        assert!(build_gateway_params("meetings_ai_summary", &json!({"reference": "meeting_id:99"})).is_err());
+        assert_eq!(
+            build_gateway_params("meetings_ai_summary", &json!({"reference": "meeting:h1"})).unwrap(),
+            json!({"history_id": "h1"})
+        );
 
         assert!(build_gateway_params("approval_get", &json!({"reference": "approval:1", "file_urls": true})).is_err());
         assert!(build_gateway_params("people_batch", &json!({"users": []})).is_err());

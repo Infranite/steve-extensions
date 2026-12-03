@@ -1,5 +1,5 @@
 //! The bridge's standing connection to the gateway: it reconnects, knows who is signed in and
-//! keeps the session and push state the Hub is told about.
+//! keeps the session, upstream health, and push state the Hub is told about.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,11 +7,11 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
 
 use super::client::{self, GwConn, GwError};
-use super::wire::{Me, PushStatus, User};
+use super::wire::{Change, GwUpstreamStatus, Me, PushStatus, User};
 use crate::config::Settings;
 use crate::store;
 
@@ -43,11 +43,13 @@ pub enum LinkStatus {
     Refused,
 }
 
-/// Who is signed in at the gateway.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Who is signed in at the gateway (strictly real `openlark-protocol::hello` / `me.get` fields).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub user: User,
     pub tenant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_name: Option<String>,
 }
 
 impl Identity {
@@ -62,6 +64,8 @@ pub struct LinkState {
     pub session: Session,
     /// Whether the gateway's push stream from Lark is connected, when it says.
     pub push_connected: Option<bool>,
+    /// Upstream health from `hello.upstream`, `upstream.status` notifications, or `push.status`.
+    pub upstream: Option<GwUpstreamStatus>,
     pub identity: Option<Identity>,
     /// The gateway's features and the credential's scopes, as last seen.
     pub features: Vec<String>,
@@ -107,8 +111,12 @@ pub struct Link {
 }
 
 impl Link {
-    /// Loads what the last run knew and starts connecting.
-    pub fn start(settings: &Settings, stop: watch::Receiver<bool>) -> Arc<Link> {
+    /// Loads what the last run knew and starts connecting over a single shared gateway socket.
+    pub fn start(
+        settings: &Settings,
+        stop: watch::Receiver<bool>,
+        changes: Option<mpsc::Sender<Vec<Change>>>,
+    ) -> Arc<Link> {
         let saved_path = settings.data.join("state.json");
         let saved: Option<Saved> = store::read_json(&saved_path);
         let (identity, features, scopes) = match saved {
@@ -119,6 +127,7 @@ impl Link {
             status: LinkStatus::Connecting,
             session: Session::Ok,
             push_connected: None,
+            upstream: None,
             identity,
             features,
             scopes,
@@ -131,7 +140,7 @@ impl Link {
             saved_path,
             saved_last: std::sync::Mutex::new(String::new()),
         });
-        tokio::spawn(link.clone().supervise(stop));
+        tokio::spawn(link.clone().supervise(stop, changes));
         link
     }
 
@@ -156,16 +165,18 @@ impl Link {
         conn.call(method, params).await
     }
 
-    async fn supervise(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+    async fn supervise(self: Arc<Self>, mut stop: watch::Receiver<bool>, changes: Option<mpsc::Sender<Vec<Change>>>) {
         let timing = self.settings.timing.clone();
         let mut backoff = timing.reconnect_min;
         loop {
-            let attempt = client::connect(&self.settings.gateway, &self.settings.gateway_token, &timing, None);
+            let attempt =
+                client::connect(&self.settings.gateway, &self.settings.gateway_token, &timing, changes.clone());
             let ended = tokio::select! {
                 r = attempt => match r {
                     Ok(conn) => {
                         backoff = timing.reconnect_min;
                         let conn = Arc::new(conn);
+                        let mut upstream_rx = conn.upstream_watch();
                         self.adopt(conn.clone()).await;
                         tracing::info!("connected to the gateway");
                         let mut tick = tokio::time::interval(timing.health_tick);
@@ -174,6 +185,20 @@ impl Link {
                         loop {
                             tokio::select! {
                                 e = conn.closed() => break e,
+                                changed = upstream_rx.changed() => {
+                                    if changed.is_ok()
+                                        && let Some(u) = upstream_rx.borrow_and_update().clone()
+                                    {
+                                        self.state.send_modify(|st| {
+                                            st.push_connected = match u.status.as_str() {
+                                                "ok" => Some(true),
+                                                "degraded" | "down" => Some(false),
+                                                _ => st.push_connected,
+                                            };
+                                            st.upstream = Some(u);
+                                        });
+                                    }
+                                }
                                 _ = tick.tick() => {
                                     if let Err(e) = self.check().await {
                                         break e;
@@ -213,7 +238,7 @@ impl Link {
         let session = Session::parse(&hello.account.session);
         let mut identity = match (hello.account.user, hello.account.tenant) {
             (Some(user), Some(tenant)) if !user.id.is_empty() && !tenant.id.is_empty() => {
-                Some(Identity { user, tenant_id: tenant.id })
+                Some(Identity { user, tenant_id: tenant.id, tenant_name: tenant.name })
             }
             _ => None,
         };
@@ -221,14 +246,26 @@ impl Link {
         if session == Session::Ok
             && let Ok(me) = conn.call::<Me>("me.get", json!({})).await
         {
-            identity = Some(Identity { user: me.user, tenant_id: me.tenant.id });
+            let prev = identity.as_ref();
+            identity = Some(Identity {
+                user: me.user,
+                tenant_id: me.tenant.id,
+                tenant_name: me.tenant.name.or_else(|| prev.and_then(|i| i.tenant_name.clone())),
+            });
             from_me = true;
         }
-        let push_connected = self.push_status(&conn, &hello.features, &hello.scopes).await.ok().flatten();
+        let push = self.push_status(&conn, &hello.features, &hello.scopes).await.ok().flatten();
+        let push_connected = push.as_ref().map(|p| p.connected);
+        let upstream = hello.upstream.or_else(|| {
+            push.and_then(|p| {
+                p.status.map(|status| GwUpstreamStatus { status, reason: p.reason, since_ms: None, duration_ms: None })
+            })
+        });
         self.state.send_modify(|st| {
             st.status = LinkStatus::Up;
             st.session = session;
             st.push_connected = push_connected;
+            st.upstream = upstream;
             st.features = hello.features;
             st.scopes = hello.scopes;
             st.conn = Some(conn);
@@ -259,7 +296,12 @@ impl Link {
         match conn.call::<Me>("me.get", json!({})).await {
             Ok(me) => {
                 session = Session::Ok;
-                identity = Some(Identity { user: me.user, tenant_id: me.tenant.id });
+                let prev = st.identity.as_ref();
+                identity = Some(Identity {
+                    user: me.user,
+                    tenant_id: me.tenant.id,
+                    tenant_name: me.tenant.name.or_else(|| prev.and_then(|i| i.tenant_name.clone())),
+                });
             }
             Err(e) if e.code() == Some("session") => {
                 let probe =
@@ -276,8 +318,12 @@ impl Link {
         let push = self.push_status(&conn, &st.features, &st.scopes).await?;
         self.state.send_modify(|now| {
             now.session = session;
-            if push.is_some() {
-                now.push_connected = push;
+            if let Some(p) = push {
+                now.push_connected = Some(p.connected);
+                if let Some(status) = p.status {
+                    now.upstream =
+                        Some(GwUpstreamStatus { status, reason: p.reason, since_ms: None, duration_ms: None });
+                }
             }
             if identity.is_some() {
                 now.identity = identity;
@@ -294,12 +340,12 @@ impl Link {
         conn: &GwConn,
         features: &[String],
         scopes: &[String],
-    ) -> Result<Option<bool>, GwError> {
+    ) -> Result<Option<PushStatus>, GwError> {
         if !features.iter().any(|f| f == "push_status.v1") || !scopes.iter().any(|s| s == "messages.read") {
             return Ok(None);
         }
         match conn.call::<PushStatus>("push.status", json!({})).await {
-            Ok(p) => Ok(Some(p.connected)),
+            Ok(p) => Ok(Some(p)),
             Err(GwError::Rpc { .. }) => Ok(None),
             Err(e) => Err(e),
         }

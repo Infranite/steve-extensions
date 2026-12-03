@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""The library's index, `steve-store.json`, release planning, linting, and archives.
+"""The library's index (`steve-store.json`, format v2), release planning, linting, and archives.
 
 A plugin is a directory `plugins/<id>/` with
 
-- `plugin.json`: its static metadata (id, name, summary, kind, contract, entry, homepage, config;
-  no `version` or `artifacts`, both of which are produced at release time), and
+- `plugin.json`: its static metadata (id, kind, platform, platform_name, identities, name, summary,
+  capabilities, homepage, revoke_hint, protocol, min_hub, entry, config, companion; no version,
+  latest, versions, released_at, changelog, or artifacts, all of which are produced at release
+  time), and
 - `package.sh`: builds it for `$TARGET` with `$VERSION` / `$STEVE_PLUGIN_VERSION` and puts the
   archive's files under `$STAGE`.
 
@@ -14,9 +16,9 @@ A plugin is a directory `plugins/<id>/` with
                                         compute plugins to release, next SemVer, and changelogs
     store.py package <id> --target T --out DIR [--version V]
                                         build DIR/<id>-<version>-<T>.tar.gz
-    store.py index <id> --version V --dist DIR --base URL [--changelog-file FILE]
-                                        update steve-store.json for a released plugin
-    store.py local DIR                  build a directory library of every plugin for this machine
+    store.py index <id> --version V --dist DIR --base URL [--changelog-file FILE] [--released-at MS]
+                                        update steve-store.json (format v2) for a released plugin
+    store.py local DIR                  build a directory library (format v2) for this machine
 
 Needs Python 3.9 and nothing else; `package.sh` needs what the plugin builds with.
 """
@@ -38,6 +40,8 @@ import sys
 import tarfile
 import tempfile
 import textwrap
+import time
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -45,21 +49,80 @@ ROOT = Path(__file__).resolve().parent.parent
 INDEX = ROOT / "steve-store.json"
 PLUGINS = ROOT / "plugins"
 
-# The targets Steve itself is released for; a release of a plugin has an archive for each.
-TARGETS = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+# Store index format version (v2; matches Hub `plugins/index.rs::STORE_FORMAT`).
+STORE_FORMAT = 2
 
-ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}\Z")
-SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?\Z")
+# The targets Steve itself is released for; executable releases publish an archive for each.
+TARGETS = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+ANY_TARGET = "any"
+
+# Validation limits — kept 1:1 with `hub-rs/crates/steve-hub/src/plugins/index.rs`.
+MAX_INDEX_BYTES = 1024 * 1024
+MAX_PLUGINS = 200
+MAX_VERSIONS = 5
+MAX_FIELDS = 20
+MAX_CAPABILITIES = 64
+MAX_CAP_ID_BYTES = 64
+MAX_CHANGELOG_BYTES = 2000
+MAX_REVOKE_HINT_BYTES = 256
+MAX_COMPANION_ARGS = 16
+MAX_COMPANION_ARG_BYTES = 256
+MAX_SOCKET_NAME_BYTES = 80
+MAX_HEALTH_PATH_BYTES = 128
+MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
+MAX_URL_BYTES = 1000
+MAX_TARGET_BYTES = 80
+
+ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}\Z")
+CAP_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
+SOCKET_NAME = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,79}\Z")
+SEMVER = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z"
+)
 RELEASE_SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\Z")
 DEV_CARGO_VERSION = "0.0.0-dev"
 
-KINDS = {"channel": {1}, "connector": {1}}
-MANIFEST_KEYS = ["id", "name", "summary", "kind", "contract", "entry", "homepage", "config"]
-MAX_PLUGINS, MAX_FIELDS, MAX_CHANGELOG_BYTES = 200, 20, 16384
+KINDS = {"provider": {1, 2}, "driver": {1}, "theme": {1}}
+EXECUTABLE_KINDS = ("provider", "driver")
+IDENTITIES = ("self", "bot")
+CAPABILITY_RISKS = ("read", "write", "act_as_user")
+COMPANION_SCOPES = ("shared", "per_instance")
 
-# Plugins whose binary is built from another plugin's Cargo.toml. Plugins sharing a Cargo package
-# are released together at the exact same version.
-SHARED_CARGO = {"openlark-connector": "openlark"}
+PLUGIN_META_KEYS = (
+    "id",
+    "kind",
+    "platform",
+    "platform_name",
+    "identities",
+    "name",
+    "summary",
+    "capabilities",
+    "homepage",
+    "revoke_hint",
+)
+VERSION_MANIFEST_KEYS = (
+    "protocol",
+    "min_hub",
+    "entry",
+    "config",
+    "companion",
+)
+MANIFEST_KEYS = PLUGIN_META_KEYS + VERSION_MANIFEST_KEYS
+VERSION_ENTRY_KEYS = (
+    "version",
+    "released_at",
+    "protocol",
+    "min_hub",
+    "entry",
+    "changelog",
+    "config",
+    "companion",
+    "artifacts",
+)
+PLUGIN_INDEX_KEYS = PLUGIN_META_KEYS + ("latest", "versions")
+RELEASE_TIME_KEYS = ("version", "latest", "versions", "released_at", "changelog", "artifacts")
 
 ALLOWED_TYPES = ("feat", "fix", "perf", "refactor", "docs", "test", "build", "ci", "chore", "revert")
 HEADER_RE = re.compile(
@@ -109,87 +172,294 @@ class ChangeEntry:
     release_note: str | None = None
 
 
+def is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def has_control_char(s: str) -> bool:
+    return any(unicodedata.category(c) == "Cc" for c in s)
+
+
 def text_ok(v, limit: int) -> bool:
     def one(s) -> bool:
-        return isinstance(s, str) and bool(s.strip()) and len(s.encode()) <= limit
+        return isinstance(s, str) and bool(s.strip()) and len(s.encode("utf-8")) <= limit
 
     if isinstance(v, dict):
         return 0 < len(v) <= 20 and all(isinstance(k, str) and one(s) for k, s in v.items())
     return one(v)
 
 
-def path_ok(s) -> bool:
-    return isinstance(s, str) and 0 < len(s) <= 200 and not s.startswith("/") and all(
-        part not in ("", ".", "..") for part in s.split("/")
+def id_ok(s) -> bool:
+    return isinstance(s, str) and bool(ID.match(s))
+
+
+def cap_id_ok(s) -> bool:
+    return (
+        isinstance(s, str)
+        and len(s.encode("utf-8")) <= MAX_CAP_ID_BYTES
+        and bool(CAP_ID.match(s))
+        and not s.endswith(".")
+        and ".." not in s
     )
+
+
+def path_ok(s) -> bool:
+    return (
+        isinstance(s, str)
+        and 0 < len(s.encode("utf-8")) <= 200
+        and not s.startswith("/")
+        and all(part not in ("", ".", "..") for part in s.split("/"))
+    )
+
+
+def socket_name_ok(s) -> bool:
+    return isinstance(s, str) and len(s.encode("utf-8")) <= MAX_SOCKET_NAME_BYTES and bool(SOCKET_NAME.match(s))
+
+
+def health_path_ok(s) -> bool:
+    return (
+        isinstance(s, str)
+        and s.startswith("/")
+        and len(s.encode("utf-8")) <= MAX_HEALTH_PATH_BYTES
+        and not has_control_char(s)
+        and not any(c.isspace() for c in s)
+    )
+
+
+def semver_ok(s) -> bool:
+    if not isinstance(s, str):
+        return False
+    m = SEMVER.match(s)
+    if not m:
+        return False
+    pre = m.group(4)
+    if pre:
+        for ident in pre.split("."):
+            if ident.isdigit() and len(ident) > 1 and ident.startswith("0"):
+                return False
+    return True
+
+
+def semver_key(s: str) -> tuple:
+    """Sort key following SemVer 2.0.0 precedence (higher key = newer version)."""
+    m = SEMVER.match(s)
+    if not m:
+        return (0, 0, 0, 0, ())
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    pre = m.group(4)
+    if pre is None:
+        return (major, minor, patch, 1, ())
+    parts = tuple((0, int(p)) if p.isdigit() else (1, p) for p in pre.split("."))
+    return (major, minor, patch, 0, parts)
 
 
 def parse_release_version(text: str) -> tuple[int, int, int] | None:
     m = RELEASE_SEMVER.match(text)
     if not m:
         return None
-    return tuple(int(x) for x in m.groups())  # type: ignore[return-value]
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
 def format_version(ver: tuple[int, int, int]) -> str:
     return f"{ver[0]}.{ver[1]}.{ver[2]}"
 
 
-def check_manifest(m: dict, where: str, *, require_version: bool) -> None:
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def check_fields(fields, where: str) -> None:
     def need(ok: bool, what: str) -> None:
         if not ok:
             raise Wrong(f"{where}: {what}")
 
-    need(isinstance(m, dict), "not an object")
-    need(
-        isinstance(m.get("id"), str) and bool(ID.match(m["id"])),
-        "id is a lowercase letter or digit, then a-z 0-9 - _ (40 at most)",
-    )
-    need(text_ok(m.get("name"), 100), "name is a string or a map from language to string")
-    need(text_ok(m.get("summary"), 500), "summary is a string or a map from language to string")
-    if require_version:
-        need(isinstance(m.get("version"), str) and bool(SEMVER.match(m["version"])), "version is a semantic version")
-    kind, contract = m.get("kind"), m.get("contract")
-    need(kind in KINDS, f"kind is one of {sorted(KINDS)}")
-    need(
-        isinstance(contract, int) and contract in KINDS[kind],
-        f"contract of a {kind} plugin is one of {sorted(KINDS[kind])}",
-    )
-    need(path_ok(m.get("entry")), "entry is a path inside the archive")
-    home = m.get("homepage")
-    need(home is None or (isinstance(home, str) and home.startswith("https://")), "homepage is https://")
-    config = m.get("config", [])
-    need(isinstance(config, list) and len(config) <= MAX_FIELDS, f"config is a list of at most {MAX_FIELDS} settings")
-    seen = set()
-    for f in config:
-        need(
-            isinstance(f, dict) and isinstance(f.get("key"), str) and bool(ID.match(f["key"])),
-            "a setting's key is like an id",
-        )
+    need(isinstance(fields, list) and len(fields) <= MAX_FIELDS, f"config is a list of at most {MAX_FIELDS} settings")
+    seen: set[str] = set()
+    allowed_keys = {"key", "label", "hint", "secret", "required"}
+    for f in fields:
+        need(isinstance(f, dict) and id_ok(f.get("key")), "a setting's key is like an id")
+        extra = sorted(set(f) - allowed_keys)
+        need(not extra, f"setting {f['key']}: unexpected field(s) {', '.join(extra)}")
         need(f["key"] not in seen, f"setting {f['key']} twice")
         seen.add(f["key"])
         need(text_ok(f.get("label"), 100), f"setting {f['key']}: label")
-        need("hint" not in f or text_ok(f["hint"], 300), f"setting {f['key']}: hint")
+        need("hint" not in f or f["hint"] is None or text_ok(f["hint"], 300), f"setting {f['key']}: hint")
         need(
             all(isinstance(f.get(k, False), bool) for k in ("secret", "required")),
             f"setting {f['key']}: secret and required are true or false",
         )
 
 
-def cargo_owner(plugin: str) -> str:
-    return SHARED_CARGO.get(plugin, plugin)
+def check_companion(comp, kind: str, where: str) -> None:
+    def need(ok: bool, what: str) -> None:
+        if not ok:
+            raise Wrong(f"{where}: {what}")
+
+    need(kind != "theme", "a theme plugin cannot declare a companion daemon")
+    need(isinstance(comp, dict), "companion must be an object")
+    extra = sorted(set(comp) - {"id", "entry", "args", "scope", "health", "config"})
+    need(not extra, f"companion has unexpected field(s): {', '.join(extra)}")
+    need(id_ok(comp.get("id")), "companion id is invalid")
+    need(path_ok(comp.get("entry")), "companion entry is a path inside the archive")
+    args = comp.get("args", [])
+    need(isinstance(args, list) and len(args) <= MAX_COMPANION_ARGS, f"companion args accepts at most {MAX_COMPANION_ARGS} items")
+    for arg in args:
+        need(
+            isinstance(arg, str) and len(arg.encode("utf-8")) <= MAX_COMPANION_ARG_BYTES and not has_control_char(arg),
+            "companion args must be strings without control characters",
+        )
+    scope = comp.get("scope", "shared")
+    need(scope in COMPANION_SCOPES, f"companion scope must be one of {list(COMPANION_SCOPES)}")
+    health = comp.get("health")
+    need(isinstance(health, dict), "companion health must be an object")
+    hkind = health.get("kind")
+    if hkind == "unix_socket":
+        hextra = sorted(set(health) - {"kind", "socket"})
+        need(not hextra, f"companion health has unexpected field(s): {', '.join(hextra)}")
+        sock = health.get("socket", "companion.sock")
+        need(socket_name_ok(sock), "companion unix socket name is invalid")
+    elif hkind == "http":
+        hextra = sorted(set(health) - {"kind", "path"})
+        need(not hextra, f"companion health has unexpected field(s): {', '.join(hextra)}")
+        need(health_path_ok(health.get("path")), "companion http health path must start with '/'")
+    else:
+        need(False, "companion health kind must be 'unix_socket' or 'http'")
+    if "config" in comp:
+        check_fields(comp["config"], f"{where} (companion)")
+
+
+def check_plugin_meta(m: dict, where: str) -> str:
+    def need(ok: bool, what: str) -> None:
+        if not ok:
+            raise Wrong(f"{where}: {what}")
+
+    need(isinstance(m, dict), "not an object")
+    need(id_ok(m.get("id")), "id is a lowercase letter or digit, then a-z 0-9 - _ (40 at most)")
+    need(text_ok(m.get("name"), 100), "name is a string or a map from language to string")
+    need(text_ok(m.get("summary"), 500), "summary is a string or a map from language to string")
+    kind = m.get("kind")
+    need(isinstance(kind, str) and kind in KINDS, f"kind is one of {sorted(KINDS)}")
+
+    platform = m.get("platform")
+    identities = m.get("identities")
+    if kind == "provider":
+        need(id_ok(platform), "a provider plugin requires a valid platform id")
+        need(isinstance(identities, list) and len(identities) > 0, "a provider plugin must declare at least one identity")
+    else:
+        need(platform is None or id_ok(platform), "platform id is invalid")
+        need(identities is None or isinstance(identities, list), "identities must be a list")
+
+    if identities is not None:
+        seen_idents: set[str] = set()
+        for ident in identities:
+            need(isinstance(ident, str) and ident in IDENTITIES, f"identity must be one of {list(IDENTITIES)}")
+            need(ident not in seen_idents, f"duplicate identity {ident!r}")
+            seen_idents.add(ident)
+
+    if "platform_name" in m and m["platform_name"] is not None:
+        need(text_ok(m["platform_name"], 100), "platform_name is a string or a map from language to string")
+
+    caps = m.get("capabilities", [])
+    need(isinstance(caps, list) and len(caps) <= MAX_CAPABILITIES, f"capabilities accepts at most {MAX_CAPABILITIES} items")
+    seen_caps: set[str] = set()
+    for cap in caps:
+        need(isinstance(cap, dict), "each capability must be an object")
+        cextra = sorted(set(cap) - {"id", "risk", "label"})
+        need(not cextra, f"capability has unexpected field(s): {', '.join(cextra)}")
+        cid = cap.get("id")
+        need(cap_id_ok(cid) and cid not in seen_caps, f"invalid or duplicate capability {cid!r}")
+        seen_caps.add(cid)
+        risk = cap.get("risk", "read")
+        need(risk in CAPABILITY_RISKS, f"capability {cid!r}: risk must be one of {list(CAPABILITY_RISKS)}")
+        if "label" in cap and cap["label"] is not None:
+            need(text_ok(cap["label"], 100), f"capability {cid!r}: label is invalid")
+
+    home = m.get("homepage")
+    need(
+        home is None or (isinstance(home, str) and home.startswith("https://") and len(home.encode("utf-8")) <= 500),
+        "homepage is https:// (at most 500 bytes)",
+    )
+
+    revoke_hint = m.get("revoke_hint")
+    if revoke_hint is not None:
+        need(isinstance(revoke_hint, str), "revoke_hint must be a string")
+        trimmed = revoke_hint.strip()
+        need(
+            bool(trimmed)
+            and len(trimmed.encode("utf-8")) <= MAX_REVOKE_HINT_BYTES
+            and not has_control_char(trimmed),
+            f"revoke_hint must be non-empty single-line text up to {MAX_REVOKE_HINT_BYTES} bytes",
+        )
+    return kind
+
+
+def check_version_fields(
+    v: dict,
+    kind: str,
+    where: str,
+    *,
+    require_release_fields: bool,
+    allow_relative_artifacts: bool = False,
+) -> None:
+    def need(ok: bool, what: str) -> None:
+        if not ok:
+            raise Wrong(f"{where}: {what}")
+
+    need(isinstance(v, dict), "version entry must be an object")
+    if require_release_fields:
+        extra = sorted(set(v) - set(VERSION_ENTRY_KEYS))
+        need(not extra, f"unexpected version field(s): {', '.join(extra)}")
+        need(semver_ok(v.get("version")), "version is not a semantic version")
+        if "released_at" in v and v["released_at"] is not None:
+            need(is_int(v["released_at"]) and v["released_at"] >= 0, "released_at must be a non-negative integer epoch ms")
+        if "changelog" in v and v["changelog"] is not None:
+            need(
+                text_ok(v["changelog"], MAX_CHANGELOG_BYTES),
+                f"changelog is a non-empty string (at most {MAX_CHANGELOG_BYTES} bytes) or language map",
+            )
+
+    protocol = v.get("protocol")
+    need(
+        is_int(protocol) and protocol in KINDS[kind],
+        f"protocol of a {kind} plugin is one of {sorted(KINDS[kind])}",
+    )
+    if "min_hub" in v and v["min_hub"] is not None:
+        need(semver_ok(v["min_hub"]), "min_hub is not a semantic version")
+    need(path_ok(v.get("entry")), "entry is a path inside the archive")
+    if "config" in v:
+        check_fields(v["config"], where)
+    if "companion" in v and v["companion"] is not None:
+        check_companion(v["companion"], kind, where)
+
+    if require_release_fields:
+        artifacts = v.get("artifacts")
+        need(isinstance(artifacts, dict) and bool(artifacts), "has no artifacts")
+        for target, a in artifacts.items():
+            need(isinstance(target, str) and 0 < len(target.encode("utf-8")) <= MAX_TARGET_BYTES, "an artifact without a target")
+            need(isinstance(a, dict), f"artifact for {target} must be an object")
+            aextra = sorted(set(a) - {"url", "sha256", "size_bytes"})
+            need(not aextra, f"artifact for {target} has unexpected field(s): {', '.join(aextra)}")
+            url = a.get("url")
+            need(isinstance(url, str) and 0 < len(url.encode("utf-8")) <= MAX_URL_BYTES, f"artifact for {target} needs a url")
+            if allow_relative_artifacts:
+                need(path_ok(url), f"local artifact for {target} must be a relative path")
+            else:
+                need(url.startswith("https://"), f"artifact for {target} needs an https:// url")
+            need(
+                isinstance(a.get("sha256"), str) and bool(re.fullmatch(r"[0-9a-fA-F]{64}", a["sha256"])),
+                f"artifact for {target} needs a 64-hex sha256",
+            )
+            if "size_bytes" in a and a["size_bytes"] is not None:
+                sz = a["size_bytes"]
+                need(
+                    is_int(sz) and 1 <= sz <= MAX_ARCHIVE_BYTES,
+                    f"artifact size_bytes for {target} must be between 1 and {MAX_ARCHIVE_BYTES}",
+                )
 
 
 def cargo_toml_for(plugin: str) -> Path | None:
     direct = PLUGINS / plugin / "Cargo.toml"
-    if direct.is_file():
-        return direct
-    owner = SHARED_CARGO.get(plugin)
-    if owner:
-        shared = PLUGINS / owner / "Cargo.toml"
-        if shared.is_file():
-            return shared
-    return None
+    return direct if direct.is_file() else None
 
 
 def cargo_package_version(cargo: Path) -> str | None:
@@ -206,16 +476,6 @@ def cargo_package_version(cargo: Path) -> str | None:
     return None
 
 
-def cargo_groups(ids: list[str]) -> list[list[str]]:
-    known = set(ids)
-    grouped: dict[str, list[str]] = {}
-    for plugin in ids:
-        owner = cargo_owner(plugin)
-        key = owner if owner in known else plugin
-        grouped.setdefault(key, []).append(plugin)
-    return sorted((sorted(members) for members in grouped.values()), key=lambda g: g[0])
-
-
 def manifest(plugin: str) -> dict:
     path = PLUGINS / plugin / "plugin.json"
     if not path.is_file():
@@ -224,20 +484,26 @@ def manifest(plugin: str) -> dict:
         m = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as e:
         raise Wrong(f"plugins/{plugin}/plugin.json: {e}") from None
-    if isinstance(m, dict) and "version" in m:
+    if not isinstance(m, dict):
+        raise Wrong(f"plugins/{plugin}/plugin.json: not an object")
+    if "version" in m or "latest" in m or "versions" in m:
         raise Wrong(
             f"plugins/{plugin}/plugin.json: version is derived from Conventional Commits at release time; "
-            "remove it from plugin.json"
+            "remove version/latest/versions from plugin.json"
         )
-    check_manifest(m, f"plugins/{plugin}/plugin.json", require_version=False)
-    if m["id"] != plugin:
-        raise Wrong(f"plugins/{plugin}/plugin.json: id is {m['id']!r}, the directory is {plugin!r}")
+    if "contract" in m:
+        raise Wrong(f"plugins/{plugin}/plugin.json: 'contract' was replaced by 'protocol' in store format v2")
     extra = sorted(set(m) - set(MANIFEST_KEYS))
     if extra:
         raise Wrong(
             f"plugins/{plugin}/plugin.json: {', '.join(extra)} is not part of a manifest "
-            "(version, changelog and artifacts are written by a release)"
+            "(version, released_at, changelog and artifacts are written by a release)"
         )
+    where = f"plugins/{plugin}/plugin.json"
+    kind = check_plugin_meta(m, where)
+    check_version_fields(m, kind, where, require_release_fields=False)
+    if m["id"] != plugin:
+        raise Wrong(f"plugins/{plugin}/plugin.json: id is {m['id']!r}, the directory is {plugin!r}")
     cargo = cargo_toml_for(plugin)
     if cargo is not None:
         found = cargo_package_version(cargo)
@@ -256,60 +522,99 @@ def plugin_ids() -> list[str]:
     return sorted(p.name for p in PLUGINS.iterdir() if p.is_dir() and not p.name.startswith("."))
 
 
-def read_index() -> dict:
+def read_index(path: Path = INDEX) -> dict:
     try:
-        index = json.loads(INDEX.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        raise Wrong(f"steve-store.json: {e}") from None
-    if index.get("store") != 1 or not text_ok(index.get("name"), 100) or not isinstance(index.get("plugins"), list):
-        raise Wrong('steve-store.json: needs "store": 1, a name and a list of plugins')
+        raw = path.read_bytes()
+    except OSError as e:
+        raise Wrong(f"{path.name}: {e}") from None
+    if len(raw) > MAX_INDEX_BYTES:
+        raise Wrong(f"{path.name}: index is larger than {MAX_INDEX_BYTES} bytes")
+    try:
+        index = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as e:
+        raise Wrong(f"{path.name}: {e}") from None
+    if not isinstance(index, dict):
+        raise Wrong(f"{path.name}: not a JSON object")
+    if index.get("store") != STORE_FORMAT or not text_ok(index.get("name"), 100) or not isinstance(index.get("plugins"), list):
+        raise Wrong(f'{path.name}: needs "store": {STORE_FORMAT}, a name and a list of plugins')
+    if "updated_at" in index and index["updated_at"] is not None:
+        if not (is_int(index["updated_at"]) and index["updated_at"] >= 0):
+            raise Wrong(f"{path.name}: updated_at must be a non-negative integer epoch ms")
+    extra = sorted(set(index) - {"store", "name", "updated_at", "plugins"})
+    if extra:
+        raise Wrong(f"{path.name}: unexpected top-level field(s): {', '.join(extra)}")
     return index
 
 
 def write_index(index: dict, to: Path = INDEX) -> None:
-    to.write_text(json.dumps(index, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    encoded = (json.dumps(index, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(encoded) > MAX_INDEX_BYTES:
+        raise Wrong(f"{to.name}: index exceeds {MAX_INDEX_BYTES} bytes")
+    to.write_bytes(encoded)
 
 
 def released(index: dict, plugin: str) -> dict | None:
     return next((p for p in index["plugins"] if p.get("id") == plugin), None)
 
 
-def check() -> None:
-    index = read_index()
-    ids = plugin_ids()
+def released_version(entry: dict | None) -> str | None:
+    if not isinstance(entry, dict):
+        return None
+    latest = entry.get("latest")
+    if isinstance(latest, str):
+        return latest
+    legacy = entry.get("version")
+    return legacy if isinstance(legacy, str) else None
+
+
+def check_index(index: dict, *, known_plugin_ids: list[str] | None = None, allow_relative_artifacts: bool = False) -> None:
     if len(index["plugins"]) > MAX_PLUGINS:
         raise Wrong(f"steve-store.json lists more than {MAX_PLUGINS} plugins")
-    for plugin in ids:
-        if plugin in SHARED_CARGO and SHARED_CARGO[plugin] not in ids:
-            raise Wrong(f"plugins/{plugin}: SHARED_CARGO points to missing plugins/{SHARED_CARGO[plugin]}")
-        manifest(plugin)
-        if not (PLUGINS / plugin / "package.sh").is_file():
-            raise Wrong(f"no plugins/{plugin}/package.sh")
-    seen = set()
-    by_id: dict[str, dict] = {}
+    seen: set[str] = set()
     for entry in index["plugins"]:
-        where = f"steve-store.json: {entry.get('id')!r}"
-        check_manifest(entry, where, require_version=True)
+        where = f"steve-store.json: {entry.get('id')!r}" if isinstance(entry, dict) else "steve-store.json"
+        if not isinstance(entry, dict):
+            raise Wrong(f"{where}: plugin entry must be an object")
+        extra = sorted(set(entry) - set(PLUGIN_INDEX_KEYS))
+        if extra:
+            raise Wrong(f"{where}: unexpected field(s): {', '.join(extra)}")
+        kind = check_plugin_meta(entry, where)
         if entry["id"] in seen:
             raise Wrong(f"{where} is listed twice")
         seen.add(entry["id"])
-        by_id[entry["id"]] = entry
-        if entry["id"] not in ids:
+        if known_plugin_ids is not None and entry["id"] not in known_plugin_ids:
             raise Wrong(f"{where} has no directory under plugins/")
-        if "changelog" in entry and not text_ok(entry["changelog"], MAX_CHANGELOG_BYTES):
-            raise Wrong(f"{where}: changelog is a non-empty string (at most {MAX_CHANGELOG_BYTES} bytes) or language map")
-        artifacts = entry.get("artifacts")
-        if not isinstance(artifacts, dict) or not artifacts:
-            raise Wrong(f"{where} has no artifacts")
-        for target, a in artifacts.items():
-            ok = isinstance(a, dict) and isinstance(a.get("url"), str) and a["url"].startswith("https://")
-            if not ok or not re.fullmatch(r"[0-9a-f]{64}", str(a.get("sha256"))):
-                raise Wrong(f"{where}: artifact for {target} needs an https:// url and a sha256")
-    for group in cargo_groups(ids):
-        versions = {p: by_id[p]["version"] for p in group if p in by_id}
-        if len(set(versions.values())) > 1:
-            detail = ", ".join(f"{p}={v}" for p, v in sorted(versions.items()))
-            raise Wrong(f"steve-store.json: plugins sharing a Cargo package must have the same version ({detail})")
+        latest = entry.get("latest")
+        if not semver_ok(latest):
+            raise Wrong(f"{where}: latest is not a semantic version")
+        versions = entry.get("versions")
+        if not isinstance(versions, list) or not (1 <= len(versions) <= MAX_VERSIONS):
+            raise Wrong(f"{where}: must list between 1 and {MAX_VERSIONS} versions")
+        seen_versions: set[str] = set()
+        for v in versions:
+            v_label = v.get("version") if isinstance(v, dict) else None
+            check_version_fields(
+                v,
+                kind,
+                f"{where}@{v_label!r}",
+                require_release_fields=True,
+                allow_relative_artifacts=allow_relative_artifacts,
+            )
+            if v["version"] in seen_versions:
+                raise Wrong(f"{where}: version {v['version']!r} listed twice")
+            seen_versions.add(v["version"])
+        if latest not in seen_versions:
+            raise Wrong(f"{where}: latest {latest!r} is not present in versions")
+
+
+def check() -> None:
+    index = read_index()
+    ids = plugin_ids()
+    for plugin in ids:
+        manifest(plugin)
+        if not (PLUGINS / plugin / "package.sh").is_file():
+            raise Wrong(f"no plugins/{plugin}/package.sh")
+    check_index(index, known_plugin_ids=ids, allow_relative_artifacts=False)
     print(f"{len(ids)} plugin(s), {len(index['plugins'])} released")
 
 
@@ -449,7 +754,6 @@ def extract_release_note(pr_body: str) -> str | None:
     if not collected:
         return None
 
-    # Strip trailers and collapse consecutive blank lines outside fences.
     out: list[str] = []
     i, fence, blank_run = 0, None, 0
     while i < len(collected):
@@ -734,7 +1038,6 @@ def _entries_for_commit(
             bodies = [body, *_branch_commit_bodies(parents[0], parents[1])]
             return [_entry_from_text(sha, pr_num, title, bodies)]
 
-        # Local non-PR merge commit: expand non-merge commits from the merged branch that touched `prefixes`.
         branch_shas = git("rev-list", "--no-merges", "--reverse", f"{parents[0]}..{parents[1]}").stdout.split()
         expanded: list[ChangeEntry] = []
         for bsha in branch_shas:
@@ -819,6 +1122,23 @@ def _format_entry(entry: ChangeEntry, *, include_type: bool) -> str:
     return f"- {head}\n\n{body}"
 
 
+def truncate_changelog(text: str, limit: int = MAX_CHANGELOG_BYTES) -> str:
+    text = text.strip()
+    if len(text.encode("utf-8")) <= limit:
+        return text
+    suffix = "\n\n- ... (truncated; see GitHub Release for full history)"
+    budget = limit - len(suffix.encode("utf-8"))
+    kept: list[str] = []
+    used = 0
+    for line in text.splitlines():
+        piece = (line + "\n").encode("utf-8")
+        if used + len(piece) > budget:
+            break
+        kept.append(line)
+        used += len(piece)
+    return ("\n".join(kept).rstrip() + suffix).strip()
+
+
 def render_changelog(entries: list[ChangeEntry]) -> str:
     sections: list[str] = []
 
@@ -865,20 +1185,8 @@ def render_changelog(entries: list[ChangeEntry]) -> str:
 
     text = "\n\n".join(sections).strip()
     if not text:
-        return "### Other changes\n\n- Synchronized release with shared package."
-    suffix = "\n\n- ... (truncated; see GitHub Release for full history)"
-    if len(text.encode("utf-8")) > MAX_CHANGELOG_BYTES:
-        budget = MAX_CHANGELOG_BYTES - len(suffix.encode("utf-8"))
-        kept: list[str] = []
-        used = 0
-        for line in text.splitlines():
-            piece = (line + "\n").encode("utf-8")
-            if used + len(piece) > budget:
-                break
-            kept.append(line)
-            used += len(piece)
-        text = ("\n".join(kept).rstrip() + suffix).strip()
-    return text
+        return "### Other changes\n\n- Maintenance release."
+    return truncate_changelog(text, MAX_CHANGELOG_BYTES)
 
 
 def read_index_at(ref: str) -> dict:
@@ -886,12 +1194,16 @@ def read_index_at(ref: str) -> dict:
         return read_index()
     r = git("show", f"{ref}:steve-store.json", check=False)
     if r.returncode != 0:
-        return {"store": 1, "name": "", "plugins": []}
+        return {"store": STORE_FORMAT, "name": "", "plugins": []}
     try:
         index = json.loads(r.stdout)
     except ValueError:
-        return {"store": 1, "name": "", "plugins": []}
-    return index if isinstance(index, dict) and isinstance(index.get("plugins"), list) else {"store": 1, "name": "", "plugins": []}
+        return {"store": STORE_FORMAT, "name": "", "plugins": []}
+    return (
+        index
+        if isinstance(index, dict) and isinstance(index.get("plugins"), list)
+        else {"store": STORE_FORMAT, "name": "", "plugins": []}
+    )
 
 
 def _dedupe_entries(entries: list[ChangeEntry]) -> list[ChangeEntry]:
@@ -915,97 +1227,59 @@ def plan_releases(ref: str = "HEAD", *, use_github: bool = False) -> list[dict]:
     pr_cache: dict[int, dict | None] = {}
     planned: list[dict] = []
 
-    for group in cargo_groups(ids):
-        prefixes = tuple(f"plugins/{m}/" for m in group)
-        member_tags: dict[str, tuple[tuple[int, int, int], str] | None] = {}
-        member_idx: dict[str, tuple[int, int, int] | None] = {}
-        member_entries: dict[str, list[ChangeEntry]] = {}
-
-        for plugin in group:
-            tag_info = latest_plugin_tag(plugin, ref)
-            idx_entry = released(index, plugin)
-            idx_ver = parse_release_version(idx_entry["version"]) if idx_entry else None
-            if idx_ver is not None and (tag_info is None or tag_info[0] < idx_ver):
-                raise Wrong(
-                    f"{plugin}: steve-store.json has {format_version(idx_ver)} but git is missing tag "
-                    f"{plugin}-v{format_version(idx_ver)} (shallow clone? run with fetch-depth: 0 and fetch-tags: true)"
-                )
-            member_tags[plugin] = tag_info
-            member_idx[plugin] = idx_ver
-            from_tag = tag_info[1] if tag_info else None
-            member_entries[plugin] = _collect_plugin_entries(
-                from_tag, ref, prefixes, use_github=use_github, pr_cache=pr_cache
+    for plugin in ids:
+        prefixes = (f"plugins/{plugin}/",)
+        tag_info = latest_plugin_tag(plugin, ref)
+        idx_entry = released(index, plugin)
+        idx_ver_str = released_version(idx_entry)
+        idx_ver = parse_release_version(idx_ver_str) if idx_ver_str else None
+        if idx_ver is not None and (tag_info is None or tag_info[0] < idx_ver):
+            raise Wrong(
+                f"{plugin}: steve-store.json has {format_version(idx_ver)} but git is missing tag "
+                f"{plugin}-v{format_version(idx_ver)} (shallow clone? run with fetch-depth: 0 and fetch-tags: true)"
             )
+        from_tag = tag_info[1] if tag_info else None
+        entries = _dedupe_entries(
+            _collect_plugin_entries(from_tag, ref, prefixes, use_github=use_github, pr_cache=pr_cache)
+        )
 
-        tagged = [(p, t) for p, t in member_tags.items() if t is not None]
-        if not tagged:
-            group_base = None
-            source_members = group
-            has_new_commits = True
-        else:
-            group_base = max(t[0] for _, t in tagged)
-            source_members = [p for p, t in tagged if t[0] == group_base]
-            has_new_commits = any(member_entries[p] for p in source_members)
-
-        if not has_new_commits:
-            assert group_base is not None
-            needs_resume = any(
-                member_tags[p] is None
-                or member_tags[p][0] < group_base
-                or member_idx[p] is None
-                or member_tags[p][0] > member_idx[p]
-                for p in group
-            )
-            if not needs_resume:
+        if tag_info is not None and not entries:
+            if idx_ver is not None and tag_info[0] <= idx_ver:
                 continue
-
-            version_str = format_version(group_base)
-            resume_entries: dict[str, list[ChangeEntry]] = {}
-            resume_prev: dict[str, tuple[tuple[int, int, int], str] | None] = {}
-            for plugin in group:
-                prev_tag = latest_plugin_tag(plugin, ref, below=group_base)
-                resume_prev[plugin] = prev_tag
-                tag_info = member_tags[plugin]
-                to_ref = tag_info[1] if (tag_info is not None and tag_info[0] == group_base) else ref
-                resume_entries[plugin] = _collect_plugin_entries(
+            version_str = format_version(tag_info[0])
+            prev_tag = latest_plugin_tag(plugin, ref, below=tag_info[0])
+            resume_entries = _dedupe_entries(
+                _collect_plugin_entries(
                     prev_tag[1] if prev_tag else None,
-                    to_ref,
+                    tag_info[1],
                     prefixes,
                     use_github=use_github,
                     pr_cache=pr_cache,
                 )
-            group_resume_entries = _dedupe_entries([e for p in group for e in resume_entries[p]])
-            for plugin in group:
-                entries = resume_entries[plugin] or group_resume_entries
-                prev_tag = resume_prev[plugin]
-                planned.append(
-                    {
-                        "id": plugin,
-                        "version": version_str,
-                        "previous": format_version(prev_tag[0]) if prev_tag else None,
-                        "bump": "resume",
-                        "changelog": render_changelog(entries),
-                        "commits": [e.sha[:7] for e in entries],
-                    }
-                )
-            continue
-
-        group_entries = _dedupe_entries([e for p in source_members for e in member_entries[p]])
-        next_version, bump = compute_next_version(group_base, group_entries)
-
-        for plugin in group:
-            entries = member_entries[plugin] or group_entries
-            tag_info = member_tags[plugin]
+            )
             planned.append(
                 {
                     "id": plugin,
-                    "version": next_version,
-                    "previous": format_version(tag_info[0]) if tag_info else None,
-                    "bump": bump,
-                    "changelog": render_changelog(entries),
-                    "commits": [e.sha[:7] for e in entries],
+                    "version": version_str,
+                    "previous": format_version(prev_tag[0]) if prev_tag else None,
+                    "bump": "resume",
+                    "changelog": render_changelog(resume_entries),
+                    "commits": [e.sha[:7] for e in resume_entries],
                 }
             )
+            continue
+
+        next_version, bump = compute_next_version(tag_info[0] if tag_info else None, entries)
+        planned.append(
+            {
+                "id": plugin,
+                "version": next_version,
+                "previous": format_version(tag_info[0]) if tag_info else None,
+                "bump": bump,
+                "changelog": render_changelog(entries),
+                "commits": [e.sha[:7] for e in entries],
+            }
+        )
 
     return sorted(planned, key=lambda item: item["id"])
 
@@ -1030,13 +1304,17 @@ def host_target() -> str:
     return f"{machine}-{system}"
 
 
+def default_targets_for(m: dict) -> list[str]:
+    return [ANY_TARGET] if m["kind"] == "theme" else list(TARGETS)
+
+
 def archive_name(plugin: str, version: str, target: str) -> str:
     return f"{plugin}-{version}-{target}.tar.gz"
 
 
-def pack(stage: Path, to: Path) -> str:
+def pack(stage: Path, to: Path) -> tuple[str, int]:
     """A `.tar.gz` of the regular files and directories under `stage`, the same bytes for the same
-    files; returns its sha256."""
+    files; returns `(sha256, size_bytes)`."""
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.GNU_FORMAT) as tar:
         for path in sorted(stage.rglob("*")):
@@ -1057,8 +1335,10 @@ def pack(stage: Path, to: Path) -> str:
     with gzip.GzipFile(fileobj=out, mode="wb", mtime=0, filename="") as gz:
         gz.write(raw.getvalue())
     data = out.getvalue()
+    if not (1 <= len(data) <= MAX_ARCHIVE_BYTES):
+        raise Wrong(f"{to.name}: archive size {len(data)} is out of bounds (1..={MAX_ARCHIVE_BYTES})")
     to.write_bytes(data)
-    return hashlib.sha256(data).hexdigest()
+    return hashlib.sha256(data).hexdigest(), len(data)
 
 
 def _best_effort_versions() -> tuple[dict[str, str], dict[str, str]]:
@@ -1075,18 +1355,18 @@ def _best_effort_versions() -> tuple[dict[str, str], dict[str, str]]:
     index = read_index()
     for plugin in plugin_ids():
         if plugin not in versions:
-            entry = released(index, plugin)
-            versions[plugin] = entry["version"] if entry and isinstance(entry.get("version"), str) else "0.1.0-dev"
+            ver = released_version(released(index, plugin))
+            versions[plugin] = ver if ver else "0.1.0-dev"
     return versions, changelogs
 
 
-def package(plugin: str, target: str, out: Path, version: str | None = None) -> tuple[str, str, str]:
-    """Builds and packs one plugin; returns `(version, archive_filename, sha256)`."""
+def package(plugin: str, target: str, out: Path, version: str | None = None) -> tuple[str, str, str, int]:
+    """Builds and packs one plugin; returns `(version, archive_filename, sha256, size_bytes)`."""
     m = manifest(plugin)
     if version is None:
         versions, _ = _best_effort_versions()
         version = versions[plugin]
-    if not SEMVER.match(version):
+    if not semver_ok(version):
         raise Wrong(f"--version {version!r} is not a semantic version")
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f"stage-{plugin}-") as tmp:
@@ -1094,22 +1374,55 @@ def package(plugin: str, target: str, out: Path, version: str | None = None) -> 
         env = dict(os.environ, TARGET=target, STAGE=str(stage), VERSION=version, STEVE_PLUGIN_VERSION=version)
         subprocess.run(["bash", "package.sh"], cwd=PLUGINS / plugin, env=env, check=True)
         entry = stage / m["entry"]
-        if not entry.is_file() or not os.access(entry, os.X_OK):
-            raise Wrong(f"plugins/{plugin}/package.sh left no executable {m['entry']} in $STAGE")
+        if m["kind"] in EXECUTABLE_KINDS:
+            if not entry.is_file() or not os.access(entry, os.X_OK):
+                raise Wrong(f"plugins/{plugin}/package.sh left no executable {m['entry']} in $STAGE")
+        elif not entry.is_file():
+            raise Wrong(f"plugins/{plugin}/package.sh left no file {m['entry']} in $STAGE")
+        comp = m.get("companion")
+        if comp is not None:
+            comp_entry = stage / comp["entry"]
+            if not comp_entry.is_file() or not os.access(comp_entry, os.X_OK):
+                raise Wrong(
+                    f"plugins/{plugin}/package.sh left no executable companion {comp['entry']} in $STAGE"
+                )
         name = archive_name(plugin, version, target)
-        return version, name, pack(stage, out / name)
+        sha, size_bytes = pack(stage, out / name)
+        return version, name, sha, size_bytes
 
 
-def entry_for(m: dict, version: str, artifacts: dict, changelog: str | None = None) -> dict:
-    entry: dict = {}
-    for k in MANIFEST_KEYS:
-        if k in m:
-            entry[k] = m[k]
-        if k == "kind":
-            entry["version"] = version
+def version_entry_for(
+    m: dict,
+    version: str,
+    artifacts: dict,
+    changelog: str | None = None,
+    released_at: int | None = None,
+) -> dict:
+    entry: dict = {"version": version}
+    if released_at is not None:
+        entry["released_at"] = released_at
+    entry["protocol"] = m["protocol"]
+    if "min_hub" in m and m["min_hub"] is not None:
+        entry["min_hub"] = m["min_hub"]
+    entry["entry"] = m["entry"]
     if changelog is not None and changelog.strip():
-        entry["changelog"] = changelog.strip()
+        entry["changelog"] = truncate_changelog(changelog.strip(), MAX_CHANGELOG_BYTES)
+    if "config" in m:
+        entry["config"] = m["config"]
+    if "companion" in m and m["companion"] is not None:
+        entry["companion"] = m["companion"]
     entry["artifacts"] = dict(sorted(artifacts.items()))
+    return entry
+
+
+def plugin_entry_for(m: dict, versions: list[dict]) -> dict:
+    ordered_versions = sorted(versions, key=lambda v: semver_key(v["version"]), reverse=True)[:MAX_VERSIONS]
+    entry: dict = {}
+    for k in PLUGIN_META_KEYS:
+        if k in m and m[k] is not None:
+            entry[k] = m[k]
+    entry["latest"] = ordered_versions[0]["version"]
+    entry["versions"] = ordered_versions
     return entry
 
 
@@ -1128,48 +1441,70 @@ def point_index(
     base: str,
     targets: list[str],
     changelog: str | None = None,
+    released_at: int | None = None,
 ) -> None:
     m = manifest(plugin)
-    if not SEMVER.match(version):
+    if not semver_ok(version):
         raise Wrong(f"--version {version!r} is not a semantic version")
     if not base.startswith("https://"):
         raise Wrong("--base is the https:// address the archives are served under")
     if changelog is not None and not text_ok(changelog, MAX_CHANGELOG_BYTES):
         raise Wrong(f"changelog must be a non-empty string of at most {MAX_CHANGELOG_BYTES} bytes")
+    if released_at is not None and not (is_int(released_at) and released_at >= 0):
+        raise Wrong("--released-at must be a non-negative integer epoch ms")
+    ts = now_ms() if released_at is None else released_at
     artifacts = {}
     for target in targets:
         archive = dist / archive_name(plugin, version, target)
         if not archive.is_file():
             raise Wrong(f"no {archive.name} in {dist}")
-        artifacts[target] = {"url": f"{base.rstrip('/')}/{archive.name}", "sha256": sha256_of(archive)}
+        sz = archive.stat().st_size
+        if not (1 <= sz <= MAX_ARCHIVE_BYTES):
+            raise Wrong(f"{archive.name}: size {sz} is out of bounds (1..={MAX_ARCHIVE_BYTES})")
+        artifacts[target] = {
+            "url": f"{base.rstrip('/')}/{archive.name}",
+            "sha256": sha256_of(archive),
+            "size_bytes": sz,
+        }
     index = read_index()
-    entry = entry_for(m, version, artifacts, changelog)
+    existing = released(index, plugin)
+    prev_versions = [v for v in existing.get("versions", []) if v.get("version") != version] if existing else []
+    new_ver = version_entry_for(m, version, artifacts, changelog, released_at=ts)
+    entry = plugin_entry_for(m, [new_ver, *prev_versions])
+    index["updated_at"] = ts
     index["plugins"] = sorted([p for p in index["plugins"] if p.get("id") != plugin] + [entry], key=lambda p: p["id"])
+    check_index(index, known_plugin_ids=plugin_ids(), allow_relative_artifacts=False)
     write_index(index)
     print(f"steve-store.json: {plugin} {version} for {', '.join(targets)}")
 
 
-def local(directory: Path, target: str, only: list[str]) -> None:
+def local(directory: Path, target: str | None, only: list[str]) -> None:
     directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
     dist = directory / "dist"
     if dist.exists():
         shutil.rmtree(dist)
     versions, changelogs = _best_effort_versions()
+    ts = now_ms()
     entries = []
     for plugin in only or plugin_ids():
-        ver, name, sha = package(plugin, target, dist, version=versions.get(plugin))
-        entries.append(
-            entry_for(
-                manifest(plugin),
-                ver,
-                {target: {"url": f"dist/{name}", "sha256": sha}},
-                changelogs.get(plugin),
-            )
+        m = manifest(plugin)
+        eff_target = target or (ANY_TARGET if m["kind"] == "theme" else host_target())
+        ver, name, sha, size_bytes = package(plugin, eff_target, dist, version=versions.get(plugin))
+        ver_entry = version_entry_for(
+            m,
+            ver,
+            {eff_target: {"url": f"dist/{name}", "sha256": sha, "size_bytes": size_bytes}},
+            changelogs.get(plugin),
+            released_at=ts,
         )
+        entries.append(plugin_entry_for(m, [ver_entry]))
     name = read_index()["name"]
-    write_index({"store": 1, "name": name, "plugins": entries}, directory / "steve-store.json")
-    print(f"{directory}: {len(entries)} plugin(s) for {target}. Add this directory as a library in Steve's Plugins page.")
+    local_index = {"store": STORE_FORMAT, "name": name, "updated_at": ts, "plugins": entries}
+    check_index(local_index, allow_relative_artifacts=True)
+    write_index(local_index, directory / "steve-store.json")
+    label = target or "host/any"
+    print(f"{directory}: {len(entries)} plugin(s) for {label}. Add this directory as a library in Steve's Plugins page.")
 
 
 def main() -> int:
@@ -1201,7 +1536,8 @@ def main() -> int:
     p.add_argument("--version", required=True, help="released version to record in steve-store.json")
     p.add_argument("--dist", type=Path, required=True)
     p.add_argument("--base", required=True)
-    p.add_argument("--target", action="append", help="instead of every released target")
+    p.add_argument("--target", action="append", help="instead of every default target for the plugin kind")
+    p.add_argument("--released-at", type=int, help="release timestamp in epoch milliseconds (defaults to now)")
     cl = p.add_mutually_exclusive_group()
     cl.add_argument("--changelog", help="release changelog text")
     cl.add_argument("--changelog-file", type=Path, help="file containing release changelog text")
@@ -1234,18 +1570,29 @@ def main() -> int:
                 args.out.write_text(rendered + "\n", encoding="utf-8")
             print(rendered)
         elif args.cmd == "package":
-            _, name, sha = package(args.plugin, args.target or host_target(), args.out, version=args.version)
-            print(f"{args.out / name}  sha256 {sha}")
+            m = manifest(args.plugin)
+            eff_target = args.target or (ANY_TARGET if m["kind"] == "theme" else host_target())
+            _, name, sha, size_bytes = package(args.plugin, eff_target, args.out, version=args.version)
+            print(f"{args.out / name}  sha256 {sha}  size {size_bytes}")
         elif args.cmd == "index":
+            m = manifest(args.plugin)
             changelog = args.changelog
             if args.changelog_file is not None:
                 try:
                     changelog = args.changelog_file.read_text(encoding="utf-8").strip()
                 except OSError as e:
                     raise Wrong(f"cannot read {args.changelog_file}: {e}") from None
-            point_index(args.plugin, args.version, args.dist, args.base, args.target or TARGETS, changelog)
+            point_index(
+                args.plugin,
+                args.version,
+                args.dist,
+                args.base,
+                args.target or default_targets_for(m),
+                changelog,
+                released_at=args.released_at,
+            )
         elif args.cmd == "local":
-            local(args.directory, args.target or host_target(), args.plugin)
+            local(args.directory, args.target, args.plugin)
     except Wrong as e:
         print(f"store.py: {e}", file=sys.stderr)
         return 1

@@ -10,4 +10,5 @@ cargo build --release --locked --target "$TARGET" --bin steve-plugin-openlark
 mkdir -p "$STAGE/bin"
 install -m 0755 "$TARGET_DIR/$TARGET/release/steve-plugin-openlark" "$STAGE/bin/steve-plugin-openlark"
 install -m 0644 README.md "$STAGE/README.md"
+install -m 0644 NOTICE "$STAGE/NOTICE"
 install -m 0644 ../../LICENSE "$STAGE/LICENSE"

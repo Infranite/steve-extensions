@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
+use steve_channel_api::ChannelError;
 
-use crate::ext::proto::RpcError;
 use crate::gateway::link::Identity;
 use crate::map;
 
@@ -13,6 +13,8 @@ pub const MAX_REFERENCES: usize = 200;
 const MAX_EXTERNAL_ID_BYTES: usize = 512;
 const MAX_LABEL_BYTES: usize = 1024;
 const MAX_URL_BYTES: usize = 2048;
+
+const RESERVED_WIKI_PATH_SEGMENTS: &[&str] = &["space", "spaces", "settings", "home", "search"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocTarget {
@@ -26,14 +28,12 @@ pub enum WikiTreeTarget {
     Node { space: String, token: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MeetingAiTarget {
-    History(String),
-    Meeting(String),
+fn invalid_ref(reason_code: &'static str) -> ChannelError {
+    ChannelError::invalid_field("reference", reason_code)
 }
 
-fn component_ok(s: &str) -> bool {
-    !s.is_empty() && !s.contains(':') && !s.chars().any(char::is_control)
+pub fn component_ok(s: &str) -> bool {
+    !s.is_empty() && !s.contains(':') && !s.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 pub fn external_id_ok(s: &str) -> bool {
@@ -70,8 +70,8 @@ pub fn clean_label(raw: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn doc_link_kind(raw: &str) -> Option<&'static str> {
-    match raw {
+pub fn doc_link_kind(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "wiki" => Some("wiki"),
         "docx" => Some("docx"),
         "doc" | "docs" => Some("docs"),
@@ -125,8 +125,8 @@ pub fn encode_approval(instance: &str, task: Option<&str>) -> Option<String> {
     }
 }
 
-fn decode_single<'a>(s: &'a str, prefix: &str, what: &str) -> Result<&'a str, RpcError> {
-    let invalid = || RpcError::invalid(format!("expected a {what} reference"));
+fn decode_single<'a>(s: &'a str, prefix: &str, reason_code: &'static str) -> Result<&'a str, ChannelError> {
+    let invalid = || invalid_ref(reason_code);
     let rest = s.strip_prefix(prefix).and_then(|r| r.strip_prefix(':')).ok_or_else(invalid)?;
     if !component_ok(rest) {
         return Err(invalid());
@@ -134,8 +134,8 @@ fn decode_single<'a>(s: &'a str, prefix: &str, what: &str) -> Result<&'a str, Rp
     Ok(rest)
 }
 
-fn decode_pair<'a>(s: &'a str, prefix: &str, what: &str) -> Result<(&'a str, &'a str), RpcError> {
-    let invalid = || RpcError::invalid(format!("expected a {what} reference"));
+fn decode_pair<'a>(s: &'a str, prefix: &str, reason_code: &'static str) -> Result<(&'a str, &'a str), ChannelError> {
+    let invalid = || invalid_ref(reason_code);
     let rest = s.strip_prefix(prefix).and_then(|r| r.strip_prefix(':')).ok_or_else(invalid)?;
     let (a, b) = rest.split_once(':').ok_or_else(invalid)?;
     if !component_ok(a) || !component_ok(b) {
@@ -144,42 +144,41 @@ fn decode_pair<'a>(s: &'a str, prefix: &str, what: &str) -> Result<(&'a str, &'a
     Ok((a, b))
 }
 
-pub fn decode_doc_target(s: &str) -> Result<DocTarget, RpcError> {
+pub fn decode_doc_target(s: &str) -> Result<DocTarget, ChannelError> {
     if let Some(url) = s.strip_prefix("doc:url:") {
-        let valid = safe_url(url).ok_or_else(|| RpcError::invalid("invalid document URL reference"))?;
+        let valid = safe_url(url).ok_or_else(|| invalid_ref("invalid_doc_url_reference"))?;
         return Ok(DocTarget::Url(valid.to_string()));
     }
     if let Some(rest) = s.strip_prefix("doc:kt:") {
-        let (kind, token) =
-            rest.split_once(':').ok_or_else(|| RpcError::invalid("invalid document token reference"))?;
-        let Some(canonical) = doc_link_kind(kind).filter(|_| component_ok(kind) && component_ok(token)) else {
-            return Err(RpcError::invalid("invalid document kind or token reference"));
+        let (kind, token) = rest.split_once(':').ok_or_else(|| invalid_ref("invalid_doc_token_reference"))?;
+        let Some(canonical) = doc_link_kind(kind).filter(|_| component_ok(token)) else {
+            return Err(invalid_ref("invalid_doc_kind_or_token_reference"));
         };
         return Ok(DocTarget::KindToken { kind: canonical.to_string(), token: token.to_string() });
     }
-    if let Ok((_, token)) = decode_pair(s, "wiki_node", "wiki node") {
+    if let Ok((_, token)) = decode_pair(s, "wiki_node", "expected_wiki_node_reference") {
         return Ok(DocTarget::KindToken { kind: "wiki".to_string(), token: token.to_string() });
     }
-    Err(RpcError::invalid("`reference` must identify a document or wiki node"))
+    Err(invalid_ref("expected_doc_or_wiki_node_reference"))
 }
 
-pub fn decode_wiki_tree(s: &str) -> Result<WikiTreeTarget, RpcError> {
-    if let Ok(space) = decode_single(s, "wiki_space", "wiki space") {
+pub fn decode_wiki_tree(s: &str) -> Result<WikiTreeTarget, ChannelError> {
+    if let Ok(space) = decode_single(s, "wiki_space", "expected_wiki_space_reference") {
         return Ok(WikiTreeTarget::Space(space.to_string()));
     }
-    if let Ok((space, token)) = decode_pair(s, "wiki_node", "wiki node") {
+    if let Ok((space, token)) = decode_pair(s, "wiki_node", "expected_wiki_node_reference") {
         return Ok(WikiTreeTarget::Node { space: space.to_string(), token: token.to_string() });
     }
-    Err(RpcError::invalid("`reference` must identify a wiki space or wiki node"))
+    Err(invalid_ref("expected_wiki_space_or_node_reference"))
 }
 
-pub fn decode_wiki_node(s: &str) -> Result<(String, String), RpcError> {
-    let (space, token) = decode_pair(s, "wiki_node", "wiki node")?;
+pub fn decode_wiki_node(s: &str) -> Result<(String, String), ChannelError> {
+    let (space, token) = decode_pair(s, "wiki_node", "expected_wiki_node_reference")?;
     Ok((space.to_string(), token.to_string()))
 }
 
-pub fn decode_wiki_path_token(s: &str) -> Result<String, RpcError> {
-    if let Ok((_, token)) = decode_pair(s, "wiki_node", "wiki node") {
+pub fn decode_wiki_path_token(s: &str) -> Result<String, ChannelError> {
+    if let Ok((_, token)) = decode_pair(s, "wiki_node", "expected_wiki_node_reference") {
         return Ok(token.to_string());
     }
     if let Some(rest) = s.strip_prefix("doc:kt:")
@@ -191,99 +190,88 @@ pub fn decode_wiki_path_token(s: &str) -> Result<String, RpcError> {
     }
     if let Some(url) = s.strip_prefix("doc:url:").and_then(safe_url)
         && let Ok(parsed) = url::Url::parse(url)
-        && let Some(mut segs) = parsed.path_segments()
+        && let Some(segs) = parsed.path_segments()
     {
-        while let Some(seg) = segs.next() {
-            if seg == "wiki"
-                && let Some(token) = segs.next()
-                && !token.is_empty()
-                && !token.chars().any(char::is_control)
-            {
-                return Ok(token.to_string());
-            }
+        let parts: Vec<&str> = segs.filter(|seg| !seg.is_empty()).collect();
+        if let ["wiki", token] = parts.as_slice()
+            && component_ok(token)
+            && !token.contains('%')
+            && !RESERVED_WIKI_PATH_SEGMENTS.iter().any(|r| r.eq_ignore_ascii_case(token))
+        {
+            return Ok((*token).to_string());
         }
     }
-    Err(RpcError::invalid("`reference` must identify a wiki node"))
+    Err(invalid_ref("expected_wiki_node_reference"))
 }
 
-pub fn decode_drive_folder(s: &str) -> Result<String, RpcError> {
-    decode_single(s, "drive_folder", "drive folder").map(str::to_string)
+pub fn decode_drive_folder(s: &str) -> Result<String, ChannelError> {
+    decode_single(s, "drive_folder", "expected_drive_folder_reference").map(str::to_string)
 }
 
-pub fn decode_task(s: &str) -> Result<String, RpcError> {
-    decode_single(s, "task", "task").map(str::to_string)
+pub fn decode_task(s: &str) -> Result<String, ChannelError> {
+    decode_single(s, "task", "expected_task_reference").map(str::to_string)
 }
 
-pub fn decode_task_list(s: &str) -> Result<String, RpcError> {
-    decode_single(s, "task_list", "task list").map(str::to_string)
+pub fn decode_task_list(s: &str) -> Result<String, ChannelError> {
+    decode_single(s, "task_list", "expected_task_list_reference").map(str::to_string)
 }
 
-pub fn decode_meeting_history(s: &str) -> Result<String, RpcError> {
-    decode_single(s, "meeting", "meeting").map(str::to_string)
+pub fn decode_meeting_history(s: &str) -> Result<String, ChannelError> {
+    decode_single(s, "meeting", "expected_meeting_reference").map(str::to_string)
 }
 
-pub fn decode_meeting_ai(s: &str) -> Result<MeetingAiTarget, RpcError> {
-    if let Ok(history_id) = decode_single(s, "meeting", "meeting") {
-        return Ok(MeetingAiTarget::History(history_id.to_string()));
-    }
-    if let Ok(meeting_id) = decode_single(s, "meeting_id", "meeting") {
-        return Ok(MeetingAiTarget::Meeting(meeting_id.to_string()));
-    }
-    Err(RpcError::invalid("`reference` must identify a meeting"))
+pub fn decode_minutes(s: &str) -> Result<String, ChannelError> {
+    decode_single(s, "minutes", "expected_minutes_reference").map(str::to_string)
 }
 
-pub fn decode_minutes(s: &str) -> Result<String, RpcError> {
-    decode_single(s, "minutes", "minutes recording").map(str::to_string)
-}
-
-pub fn decode_approval(s: &str) -> Result<(String, Option<String>), RpcError> {
-    if let Ok((inst, task)) = decode_pair(s, "approval", "approval") {
+pub fn decode_approval(s: &str) -> Result<(String, Option<String>), ChannelError> {
+    if let Ok((inst, task)) = decode_pair(s, "approval", "expected_approval_reference") {
         return Ok((inst.to_string(), Some(task.to_string())));
     }
-    let inst = decode_single(s, "approval", "approval")?;
+    let inst = decode_single(s, "approval", "expected_approval_reference")?;
     Ok((inst.to_string(), None))
 }
 
-pub fn decode_mail_thread(s: &str) -> Result<String, RpcError> {
-    decode_single(s, "mail_thread", "mail thread").map(str::to_string)
+pub fn decode_mail_thread(s: &str) -> Result<String, ChannelError> {
+    decode_single(s, "mail_thread", "expected_mail_thread_reference").map(str::to_string)
 }
 
-pub fn decode_mail_message(s: &str) -> Result<String, RpcError> {
-    decode_single(s, "mail_message", "mail message").map(str::to_string)
+pub fn decode_mail_message(s: &str) -> Result<String, ChannelError> {
+    decode_single(s, "mail_message", "expected_mail_message_reference").map(str::to_string)
 }
 
-pub fn decode_okr_owner(s: &str) -> Result<String, RpcError> {
-    decode_single(s, "okr_owner", "OKR owner").map(str::to_string)
+pub fn decode_okr_owner(s: &str) -> Result<String, ChannelError> {
+    decode_single(s, "okr_owner", "expected_okr_owner_reference").map(str::to_string)
 }
 
-pub fn decode_okr(s: &str) -> Result<String, RpcError> {
-    decode_single(s, "okr", "OKR").map(str::to_string)
+pub fn decode_okr(s: &str) -> Result<String, ChannelError> {
+    decode_single(s, "okr", "expected_okr_reference").map(str::to_string)
 }
 
-pub fn decode_okr_progress(s: &str) -> Result<(&'static str, String), RpcError> {
-    if let Ok(id) = decode_single(s, "okr_objective", "OKR objective") {
+pub fn decode_okr_progress(s: &str) -> Result<(&'static str, String), ChannelError> {
+    if let Ok(id) = decode_single(s, "okr_objective", "expected_okr_objective_reference") {
         return Ok(("objective", id.to_string()));
     }
-    if let Ok(id) = decode_single(s, "okr_kr", "OKR key result") {
+    if let Ok(id) = decode_single(s, "okr_kr", "expected_okr_kr_reference") {
         return Ok(("kr", id.to_string()));
     }
-    Err(RpcError::invalid("`reference` must identify an OKR objective or key result"))
+    Err(invalid_ref("expected_okr_objective_or_kr_reference"))
 }
 
-pub fn decode_person(s: &str) -> Result<String, RpcError> {
-    decode_single(s, "person", "person").map(str::to_string)
+pub fn decode_person(s: &str) -> Result<String, ChannelError> {
+    decode_single(s, "person", "expected_person_reference").map(str::to_string)
 }
 
-pub fn decode_department(s: &str) -> Result<String, RpcError> {
-    decode_single(s, "department", "department").map(str::to_string)
+pub fn decode_department(s: &str) -> Result<String, ChannelError> {
+    decode_single(s, "department", "expected_department_reference").map(str::to_string)
 }
 
-pub fn decode_user_group(s: &str) -> Result<String, RpcError> {
-    decode_single(s, "user_group", "user group").map(str::to_string)
+pub fn decode_user_group(s: &str) -> Result<String, ChannelError> {
+    decode_single(s, "user_group", "expected_user_group_reference").map(str::to_string)
 }
 
-pub fn decode_team(s: &str) -> Result<String, RpcError> {
-    decode_single(s, "team", "team").map(str::to_string)
+pub fn decode_team(s: &str) -> Result<String, ChannelError> {
+    decode_single(s, "team", "expected_team_reference").map(str::to_string)
 }
 
 #[derive(Default)]
@@ -474,13 +462,15 @@ pub fn extract_references(op_name: &str, result: &Value, me: Option<&Identity>) 
         }
         "search_docs" => {
             for item in arr_field(result, "items") {
-                let kind_hint = str_field(item, "doc_type").or_else(|| str_field(item, "kind"));
+                let raw_kinds = [str_field(item, "doc_type"), str_field(item, "obj_type"), str_field(item, "kind")];
+                let is_folder = raw_kinds.into_iter().flatten().any(|k| k.eq_ignore_ascii_case("folder"));
                 let url = str_field(item, "url");
                 let title = str_field(item, "title");
                 let token = str_field(item, "token");
-                if kind_hint == Some("folder") {
+                if is_folder {
                     c.single("drive_folder", "drive_folder", token, None, title, url);
                 } else {
+                    let kind_hint = raw_kinds.into_iter().flatten().find_map(doc_link_kind);
                     c.push(encode_doc(url, kind_hint, token), "doc", title, None, url);
                 }
             }
@@ -1014,7 +1004,11 @@ pub fn extract_references(op_name: &str, result: &Value, me: Option<&Identity>) 
 
 #[cfg(test)]
 mod tests {
-    use super::{DocTarget, decode_doc_target};
+    use serde_json::json;
+
+    use super::{
+        DocTarget, component_ok, decode_doc_target, decode_meeting_history, decode_wiki_path_token, extract_references,
+    };
 
     #[test]
     fn decode_doc_target_normalizes_alias_kinds() {
@@ -1033,5 +1027,51 @@ mod tests {
         assert!(decode_doc_target("doc:kt:unknown:tok1").is_err());
         assert!(decode_doc_target("doc:kt:sheet:tok:extra").is_err());
         assert!(decode_doc_target("doc:kt:sheet:").is_err());
+        assert!(decode_doc_target("doc:kt:sheet:tok with space").is_err());
+    }
+
+    #[test]
+    fn component_ok_rejects_whitespace_colons_and_controls() {
+        assert!(component_ok("wikcn_123-abc"));
+        assert!(!component_ok(""));
+        assert!(!component_ok("   "));
+        assert!(!component_ok("tok 1"));
+        assert!(!component_ok("tok\t1"));
+        assert!(!component_ok("tok:1"));
+        assert!(!component_ok("tok\n1"));
+    }
+
+    #[test]
+    fn decode_wiki_path_token_requires_exact_wiki_node_path() {
+        assert_eq!(decode_wiki_path_token("doc:url:https://acme.feishu.cn/wiki/wikcn123").unwrap(), "wikcn123");
+        assert_eq!(decode_wiki_path_token("doc:url:https://acme.feishu.cn/wiki/wikcn123/").unwrap(), "wikcn123");
+        assert_eq!(decode_wiki_path_token("doc:kt:wiki:wikcn123").unwrap(), "wikcn123");
+        assert_eq!(decode_wiki_path_token("wiki_node:sp1:wikcn123").unwrap(), "wikcn123");
+
+        // Tightened rejections: extra prefix/suffix segments, reserved routes, colons, percent encodings.
+        assert!(decode_wiki_path_token("doc:url:https://acme.feishu.cn/foo/wiki/wikcn123").is_err());
+        assert!(decode_wiki_path_token("doc:url:https://acme.feishu.cn/wiki/wikcn123/extra").is_err());
+        assert!(decode_wiki_path_token("doc:url:https://acme.feishu.cn/wiki/space/123").is_err());
+        assert!(decode_wiki_path_token("doc:url:https://acme.feishu.cn/wiki/settings").is_err());
+        assert!(decode_wiki_path_token("doc:url:https://acme.feishu.cn/wiki/tok:bad").is_err());
+        assert!(decode_wiki_path_token("doc:url:https://acme.feishu.cn/wiki/tok%20bad").is_err());
+        assert!(decode_meeting_history("meeting_id:99").is_err());
+    }
+
+    #[test]
+    fn search_docs_resolves_folder_and_falls_back_through_kind_hints() {
+        let extracted = extract_references(
+            "search_docs",
+            &json!({
+                "items": [
+                    {"token": "fld_a", "kind": "folder", "doc_type": "shortcut", "title": "Shared"},
+                    {"token": "wik_b", "kind": "wiki", "doc_type": "shortcut", "title": "Wiki Shortcut"},
+                    {"token": "sht_c", "obj_type": "Sheet", "title": "Quarterly"}
+                ]
+            }),
+            None,
+        );
+        let ids: Vec<&str> = extracted.iter().filter_map(|v| v["external_id"].as_str()).collect();
+        assert_eq!(ids, vec!["drive_folder:fld_a", "doc:kt:wiki:wik_b", "doc:kt:sheets:sht_c"]);
     }
 }

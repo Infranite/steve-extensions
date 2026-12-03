@@ -1,0 +1,12 @@
+steve-plugin-openlark
+Copyright (c) Infranite / Steve contributors
+
+This plugin includes a persistent inbound deduplication window ported from
+the dsh-plugin-lark project, licensed under the Apache License, Version 2.0
+(Apache-2.0):
+
+  - Persistent 1,024-entry SHA-256 inbound deduplication window (src/dedup.rs)
+
+You may obtain a copy of the Apache License, Version 2.0 at:
+
+    http://www.apache.org/licenses/LICENSE-2.0
