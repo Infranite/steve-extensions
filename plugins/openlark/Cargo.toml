@@ -30,10 +30,8 @@ reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 sha2 = "=0.11.1"
-# Track `#788` (`feat/channel-v2-contract`) until it merges into `Infranite/steve` `main`,
-# then switch these three git dependencies to `branch = "main"` (or a release tag) before cutting a release.
-steve-channel-api = { git = "https://github.com/Infranite/steve.git", branch = "feat/channel-v2-contract" }
-steve-channel-wire = { git = "https://github.com/Infranite/steve.git", branch = "feat/channel-v2-contract", features = ["ws-server"] }
+steve-channel-api = { git = "https://github.com/Infranite/steve.git", branch = "main" }
+steve-channel-wire = { git = "https://github.com/Infranite/steve.git", branch = "main", features = ["ws-server"] }
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["full"] }
 tokio-tungstenite = { version = "=0.29.0", features = ["rustls-tls-webpki-roots"] }
@@ -44,7 +42,7 @@ url = "=2.5.8"
 zeroize = "=1.9.1"
 
 [dev-dependencies]
-steve-channel-conformance = { git = "https://github.com/Infranite/steve.git", branch = "feat/channel-v2-contract" }
+steve-channel-conformance = { git = "https://github.com/Infranite/steve.git", branch = "main" }
 tempfile = "=3.27.0"
 
 [lints.rust]
