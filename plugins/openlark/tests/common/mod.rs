@@ -95,6 +95,9 @@ pub struct GatewayState {
     pub org_dept_members: HashMap<String, Vec<Value>>,
     /// Optional per-`(department_id, cursor)` fixture override for multi-page `org.department` tests.
     pub org_dept_pages: HashMap<(String, Option<String>), OrgDeptPageFixture>,
+    /// When true, subsequent fetches of an `org_dept_pages` entry truncate to `p.limit`.
+    pub org_dept_strict_refetch: bool,
+    org_dept_fixture_hits: HashMap<(String, Option<String>), usize>,
     pub messages: HashMap<String, Value>,
     pub media: HashMap<String, StoredMedia>,
     pub media_get_requests: Vec<String>,
@@ -275,6 +278,8 @@ impl GatewayState {
             org_dept_paths,
             org_dept_members,
             org_dept_pages: HashMap::new(),
+            org_dept_strict_refetch: false,
+            org_dept_fixture_hits: HashMap::new(),
             messages: HashMap::new(),
             media: HashMap::new(),
             media_get_requests: Vec::new(),
@@ -1144,12 +1149,26 @@ async fn handle_rpc(
                 .find(|d| d.get("id").and_then(Value::as_str) == Some(p.department.as_str()))
                 .cloned()
                 .unwrap_or_else(|| json!({ "id": p.department }));
-            if let Some(fixture) = st.org_dept_pages.get(&(p.department.clone(), p.cursor.clone())).cloned() {
+            let page_key = (p.department.clone(), p.cursor.clone());
+            if let Some(fixture) = st.org_dept_pages.get(&page_key).cloned() {
+                let hits = st.org_dept_fixture_hits.entry(page_key).or_insert(0);
+                let hit_index = *hits;
+                *hits += 1;
+                let mut sub_departments = fixture.sub_departments;
+                let mut members = fixture.members;
+                if st.org_dept_strict_refetch
+                    && hit_index > 0
+                    && let Some(lim) = p.limit
+                {
+                    let lim = lim as usize;
+                    sub_departments.truncate(lim);
+                    members.truncate(lim);
+                }
                 let mut res = json!({
                     "state": "ok",
                     "department": dept,
-                    "sub_departments": fixture.sub_departments,
-                    "members": fixture.members,
+                    "sub_departments": sub_departments,
+                    "members": members,
                 });
                 if let Some(cur) = fixture.cursor {
                     res["cursor"] = json!(cur);

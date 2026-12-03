@@ -428,3 +428,216 @@ async fn real_binary_loopback_ws_runs_conformance_smoke() {
     let status = tokio::task::spawn_blocking(move || child.wait()).await.unwrap().unwrap();
     assert!(status.success(), "ws plugin did not exit cleanly on stdin EOF: {status}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_unix_until_preserves_wire_safe_socket_bind_and_inode_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::full()).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let _ = driver.hello().await.unwrap();
+
+    // 1. Must refuse to unlink or overwrite an existing regular file (`AlreadyExists`).
+    let regular = dir.path().join("do-not-delete.txt");
+    std::fs::write(&regular, b"keep-me").unwrap();
+    let err = steve_plugin_openlark::cli::serve_unix_until(&regular, driver.clone(), std::future::pending::<()>())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&regular).unwrap(), b"keep-me");
+
+    // 2. Must refuse to replace an actively listening Unix socket (`AddrInUse`).
+    let active_sock = unique_socket_path(dir.path());
+    let _live = UnixChannelServer::bind(&active_sock, driver.clone()).unwrap();
+    let err = steve_plugin_openlark::cli::serve_unix_until(&active_sock, driver.clone(), std::future::pending::<()>())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    let client = WireChannelDriver::connect_unix(&active_sock, WireTiming::default()).await.unwrap();
+    assert_eq!(client.hello().await.unwrap().tenant.kind, TenantKind::Enterprise);
+    drop(client);
+    drop(_live);
+
+    // 3. Stale socket inode is cleaned up safely, bound 0600, served, and removed on shutdown.
+    let stale_sock = unique_socket_path(dir.path());
+    {
+        let _dead_listener = std::os::unix::net::UnixListener::bind(&stale_sock).unwrap();
+    }
+    assert!(stale_sock.exists(), "dropping raw UnixListener leaves a stale socket inode");
+
+    let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
+    let stale_clone = stale_sock.clone();
+    let drv_clone = driver.clone();
+    let task = tokio::spawn(async move {
+        steve_plugin_openlark::cli::serve_unix_until(&stale_clone, drv_clone, async move {
+            let _ = sd_rx.await;
+        })
+        .await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let client = loop {
+        match WireChannelDriver::connect_unix(&stale_sock, WireTiming::default()).await {
+            Ok(c) => break c,
+            Err(_) if tokio::time::Instant::now() < deadline => tokio::task::yield_now().await,
+            Err(e) => panic!("failed to connect to re-bound stale unix socket: {e}"),
+        }
+    };
+    assert_eq!(std::fs::metadata(&stale_sock).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(client.hello().await.unwrap().tenant.kind, TenantKind::Enterprise);
+    drop(client);
+
+    let _ = sd_tx.send(());
+    task.await.unwrap().unwrap();
+    assert!(!stale_sock.exists(), "socket file must be removed when serve_unix_until exits cleanly");
+    let _ = stop_tx.send(true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_binary_companion_endpoint_fallback_and_missing_endpoint_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::full()).await;
+    let companion_url = format!("http://{}", gw.addr);
+
+    // 1. Config omits `gateway_url` (provides `gateway_token`), Hub injects `STEVE_PLUGIN_COMPANION_ENDPOINT`.
+    {
+        let sock = unique_socket_path(dir.path());
+        let data_dir = dir.path().join("data-comp-1");
+        let cfg_file = dir.path().join("cfg-no-url.json");
+        std::fs::write(&cfg_file, serde_json::to_string(&json!({ "gateway_token": GW_TOKEN })).unwrap()).unwrap();
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_steve-plugin-openlark"))
+            .env_clear()
+            .env("STEVE_PLUGIN_SOCK", &sock)
+            .env("STEVE_PLUGIN_CONFIG", &cfg_file)
+            .env("STEVE_PLUGIN_DATA", &data_dir)
+            .env("STEVE_PLUGIN_SUPERVISED", "1")
+            .env("STEVE_PLUGIN_COMPANION_ENDPOINT", &companion_url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn steve-plugin-openlark with companion endpoint");
+
+        let stderr = child.stderr.take().unwrap();
+        wait_for_stderr_ready(stderr, "listening on unix://").await;
+
+        let client = WireChannelDriver::connect_unix(&sock, WireTiming::default()).await.unwrap();
+        let hello = client.hello().await.unwrap();
+        assert_eq!(hello.tenant.kind, TenantKind::Enterprise);
+        drop(client);
+
+        drop(child.stdin.take());
+        let status = tokio::task::spawn_blocking(move || child.wait()).await.unwrap().unwrap();
+        assert!(status.success(), "companion-mode plugin did not exit cleanly on stdin EOF: {status}");
+    }
+
+    // 2. Empty `{}` config with BOTH `STEVE_PLUGIN_COMPANION_ENDPOINT` and `STEVE_PLUGIN_COMPANION_TOKEN_FILE`.
+    {
+        let sock = unique_socket_path(dir.path());
+        let data_dir = dir.path().join("data-comp-2");
+        let cfg_file = dir.path().join("cfg-empty.json");
+        let tok_file = dir.path().join("companion-tok.txt");
+        std::fs::write(&cfg_file, "{}").unwrap();
+        std::fs::write(&tok_file, GW_TOKEN).unwrap();
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_steve-plugin-openlark"))
+            .env_clear()
+            .env("STEVE_PLUGIN_SOCK", &sock)
+            .env("STEVE_PLUGIN_CONFIG", &cfg_file)
+            .env("STEVE_PLUGIN_DATA", &data_dir)
+            .env("STEVE_PLUGIN_SUPERVISED", "1")
+            .env("STEVE_PLUGIN_COMPANION_ENDPOINT", &companion_url)
+            .env("STEVE_PLUGIN_COMPANION_TOKEN_FILE", &tok_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn steve-plugin-openlark with companion endpoint + token file");
+
+        let stderr = child.stderr.take().unwrap();
+        wait_for_stderr_ready(stderr, "listening on unix://").await;
+
+        let client = WireChannelDriver::connect_unix(&sock, WireTiming::default()).await.unwrap();
+        let hello = client.hello().await.unwrap();
+        assert_eq!(hello.tenant.kind, TenantKind::Enterprise);
+        drop(client);
+
+        drop(child.stdin.take());
+        let status = tokio::task::spawn_blocking(move || child.wait()).await.unwrap().unwrap();
+        assert!(status.success(), "companion-token plugin did not exit cleanly on stdin EOF: {status}");
+    }
+
+    // 3. `StartupBootstrap` omitting `gateway_url` falls back to `STEVE_PLUGIN_COMPANION_ENDPOINT`.
+    {
+        let sock = unique_socket_path(dir.path());
+        let data_dir = dir.path().join("data-comp-boot");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_steve-plugin-openlark"))
+            .arg("--bootstrap-stdin")
+            .env_clear()
+            .env("STEVE_PLUGIN_COMPANION_ENDPOINT", &companion_url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn steve-plugin-openlark bootstrap with companion endpoint");
+
+        let mut secrets = BTreeMap::new();
+        secrets.insert("gateway_token".to_string(), GW_TOKEN.to_string());
+        let bootstrap = StartupBootstrap {
+            protocol_version: CHANNEL_PROTOCOL_VERSION,
+            socket_path: sock.display().to_string(),
+            data_dir: data_dir.display().to_string(),
+            config: BTreeMap::new(),
+            secrets,
+            enabled_capabilities: Vec::new(),
+        };
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{}", serde_json::to_string(&bootstrap).unwrap()).unwrap();
+        stdin.flush().unwrap();
+
+        let stderr = child.stderr.take().unwrap();
+        wait_for_stderr_ready(stderr, "listening on unix://").await;
+
+        let client = WireChannelDriver::connect_unix(&sock, WireTiming::default()).await.unwrap();
+        let hello = client.hello().await.unwrap();
+        assert_eq!(hello.tenant.kind, TenantKind::Enterprise);
+        drop(client);
+
+        drop(stdin);
+        let status = tokio::task::spawn_blocking(move || child.wait()).await.unwrap().unwrap();
+        assert!(status.success(), "bootstrap companion-mode plugin did not exit cleanly on stdin EOF: {status}");
+    }
+
+    // 4. Missing BOTH `gateway_url` and `STEVE_PLUGIN_COMPANION_ENDPOINT` -> exits 2 with clear error.
+    {
+        let sock = unique_socket_path(dir.path());
+        let data_dir = dir.path().join("data-comp-missing");
+        let cfg_file = dir.path().join("cfg-missing-url.json");
+        std::fs::write(&cfg_file, serde_json::to_string(&json!({ "gateway_token": GW_TOKEN })).unwrap()).unwrap();
+
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_steve-plugin-openlark"))
+                .env_clear()
+                .env("STEVE_PLUGIN_SOCK", &sock)
+                .env("STEVE_PLUGIN_CONFIG", &cfg_file)
+                .env("STEVE_PLUGIN_DATA", &data_dir)
+                .env("STEVE_PLUGIN_SUPERVISED", "1")
+                .stdin(Stdio::null())
+                .output()
+                .expect("run steve-plugin-openlark missing endpoint")
+        })
+        .await
+        .unwrap();
+        assert_eq!(output.status.code(), Some(2), "missing gateway endpoint must exit with config error code 2");
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr_text.contains("gateway_url") && stderr_text.contains("STEVE_PLUGIN_COMPANION_ENDPOINT"),
+            "stderr must explain both gateway_url and STEVE_PLUGIN_COMPANION_ENDPOINT, got: {stderr_text}"
+        );
+    }
+}

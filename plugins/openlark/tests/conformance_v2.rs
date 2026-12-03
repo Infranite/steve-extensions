@@ -594,3 +594,187 @@ async fn im_avatars_v1_passthrough_and_proxy_download_respects_avatar_scopes() {
 
     let _ = stop_tx.send(true);
 }
+
+#[tokio::test]
+async fn directory_disabled_suppresses_self_org_profile_and_empty_allowlist_disables_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::full()).await;
+    let mut settings = gw.settings(dir.path());
+    // Hub omits `CapabilityKey::Directory` when `directory.read` is disabled.
+    settings.enabled_capabilities = Some(vec![CapabilityKey::History, CapabilityKey::Audience]);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(settings, stop_rx);
+
+    let sock = unique_socket_path(dir.path());
+    let _server = UnixChannelServer::bind(&sock, driver.clone()).unwrap();
+    let client = WireChannelDriver::connect_unix(&sock, WireTiming::default()).await.unwrap();
+
+    let hello = client.hello().await.unwrap();
+    assert_eq!(hello.tenant.kind, TenantKind::Enterprise);
+    assert!(!hello.capabilities.directory.is_usable());
+    assert_eq!(hello.capabilities.directory.gap_reason(), Some(&CapabilityGapReason::DisabledByRemotePolicy));
+    assert!(hello.self_org_profile.is_none(), "hello() must not fetch self_org_profile when directory.read is off");
+
+    let calls = gw.state.lock().await.rpc_calls.clone();
+    assert!(
+        !calls.iter().any(|(m, _)| m == "people.get" || m == "people.batch"),
+        "no gateway directory RPCs may fire while CapabilityKey::Directory is disabled; saw {calls:?}"
+    );
+
+    let dir_err = client.directory_self_context().await.unwrap_err();
+    assert_eq!(dir_err.code, ChannelErrorCode::CapabilityUnsupported);
+
+    // Explicit empty allowlist in `capabilities.configure` MUST disable all capability domains
+    // (must never reset to allow-all).
+    let empty_caps =
+        client.configure_capabilities(ConfigureCapabilitiesReq { enabled_capabilities: Vec::new() }).await.unwrap();
+    assert!(!empty_caps.history.is_usable());
+    assert!(!empty_caps.audience.is_usable());
+    assert!(!empty_caps.attachments.is_usable());
+    assert!(!empty_caps.directory.is_usable());
+    assert!(!empty_caps.threads.is_usable());
+    assert_eq!(empty_caps.history.gap_reason(), Some(&CapabilityGapReason::DisabledByRemotePolicy));
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn write_guard_rejects_locked_and_expired_sessions_before_calling_gateway() {
+    use steve_channel_api::{AccountMode, AuthState, IdempotencyKey, MessageContent, OutboundTarget, SendMessageReq};
+    use steve_channel_conformance::ConformanceHarness;
+
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::full()).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+
+    let hello = driver.hello().await.unwrap();
+    let self_id = hello.self_principal.id.clone();
+    let (_sub, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+    let harness = gw.harness();
+
+    async fn wait_for_auth(rx: &mut tokio::sync::mpsc::Receiver<steve_channel_api::InboundBatch>, target: AuthState) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let batch = tokio::time::timeout(rem, rx.recv())
+                .await
+                .expect("timed out waiting for AuthStateChanged")
+                .expect("stream closed before AuthStateChanged");
+            if batch
+                .events
+                .iter()
+                .any(|ev| matches!(&ev.payload, InboundEvent::AuthStateChanged(state) if state.auth_state == target))
+            {
+                return;
+            }
+        }
+    }
+
+    // 1. Locked session -> fail closed with SessionLocked before any messages.send RPC.
+    assert!(harness.set_auth_and_write_policy(AuthState::Locked, WritePolicy::Allowed, Some("locked".into())).await);
+    wait_for_auth(&mut rx, AuthState::Locked).await;
+    let before_locked = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "messages.send").count();
+    let err = driver
+        .send_message(SendMessageReq {
+            idempotency_key: IdempotencyKey::new("idem-locked-guard"),
+            expected_sender: self_id.clone(),
+            expected_mode: AccountMode::DelegatedUser,
+            target: OutboundTarget::main_timeline(SPACE_ID),
+            content: MessageContent::plain("must not send while locked"),
+            silent: false,
+            suppress_link_previews: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ChannelErrorCode::SessionLocked);
+    let after_locked = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "messages.send").count();
+    assert_eq!(before_locked, after_locked, "locked write guard must fail before calling gateway");
+
+    // 2. Expired session -> fail closed with AuthExpired before any messages.send RPC.
+    assert!(
+        harness.set_auth_and_write_policy(AuthState::AuthRequired, WritePolicy::Allowed, Some("expired".into())).await
+    );
+    wait_for_auth(&mut rx, AuthState::AuthRequired).await;
+    let err = driver
+        .send_message(SendMessageReq {
+            idempotency_key: IdempotencyKey::new("idem-expired-guard"),
+            expected_sender: self_id,
+            expected_mode: AccountMode::DelegatedUser,
+            target: OutboundTarget::main_timeline(SPACE_ID),
+            content: MessageContent::plain("must not send while expired"),
+            silent: false,
+            suppress_link_previews: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ChannelErrorCode::AuthExpired);
+    let after_expired = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "messages.send").count();
+    assert_eq!(before_locked, after_expired, "expired write guard must fail before calling gateway");
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn ws_media_proxy_handles_contact_party_avatar_zero_max_bytes_and_utf8_upload() {
+    use steve_channel_api::{
+        AccountMode, AssetId, MediaDownloadReq, MediaKind, MediaUploadReq, MessageLocator, RemoteSpaceId,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::full();
+    let png = b"\x89PNG\r\n\x1a\ncontact-party-avatar".to_vec();
+    state.media.insert(
+        "a.u.u_peer_200.djJfY29udGFjdA".into(),
+        common::StoredMedia { bytes: png.clone(), mime: "image/png".into() },
+    );
+
+    let gw = MockGateway::start(state).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let hello = driver.hello().await.unwrap();
+
+    let server = WsChannelServer::start(HUB_TOKEN, driver).await.unwrap();
+    let client = WireChannelDriver::connect_ws(server.ws_url().as_str(), server.token(), None, WireTiming::default())
+        .await
+        .unwrap();
+
+    // 1. Contact party avatar proxy shape (`space_id == ""` + `a.u.*`), matching Hub `/api/parties/{id}/avatar`.
+    let party_av = client
+        .download_media(MediaDownloadReq {
+            locator: MessageLocator { space_id: RemoteSpaceId::new(""), source_id: None, platform_id: None },
+            asset_id: AssetId::new("a.u.u_peer_200.djJfY29udGFjdA"),
+            max_bytes: 2 * 1024 * 1024,
+        })
+        .await
+        .unwrap();
+    assert_eq!(party_av.bytes, png);
+    assert_eq!(party_av.mime, "image/png");
+
+    // 2. `max_bytes == 0` fails closed with `InvalidRequest`.
+    let zero_err = client
+        .download_media(MediaDownloadReq {
+            locator: MessageLocator { space_id: RemoteSpaceId::new(""), source_id: None, platform_id: None },
+            asset_id: AssetId::new("a.u.u_peer_200.djJfY29udGFjdA"),
+            max_bytes: 0,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(zero_err.code, ChannelErrorCode::InvalidRequest);
+
+    // 3. Non-ASCII UTF-8 filename upload round-trips through `WsChannelServer` RFC 5987 header encoding.
+    let uploaded = client
+        .upload_media(MediaUploadReq {
+            expected_sender: hello.self_principal.id,
+            expected_mode: AccountMode::DelegatedUser,
+            kind: MediaKind::File,
+            name: Some("会议纪要 — Q4.txt".to_string()),
+            mime: "text/plain".to_string(),
+            bytes: b"hello utf8 filename".to_vec(),
+        })
+        .await
+        .unwrap();
+    assert!(!uploaded.asset_id.as_str().is_empty());
+
+    let _ = stop_tx.send(true);
+}

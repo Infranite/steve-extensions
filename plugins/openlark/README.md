@@ -14,7 +14,7 @@ All Feishu-specific mapping (corporate-domain tenant detection, emoji keys, rich
 
 One installed `openlark` plugin binary supports **N independent accounts** simultaneously. Each connected account is uniquely and deterministically identified by `(plugin_id, account_mode, realm, self_principal.id)` (`ChannelHello::account_identity_key()`), so rotating credentials or reinstalling the plugin rebinds the same account and preserves Hub channel/space settings. Each account instance runs in its own isolated `STEVE_PLUGIN_DATA` directory (`state.json`, `idempotency-v2.json`, `name-book.json`, `inbound-dedup.json`).
 
-This public repository distributes the open-source plugin without bundling any private gateway binary (`gateway_url` + `gateway_token`). Private plugin-store distributions that bundle `openlark-gateway` as a managed companion daemon MUST declare `"companion": { ..., "scope": "per_instance" }` so every connected account gets its own isolated companion gateway process and state directory.
+This public repository distributes the open-source plugin without bundling any private gateway binary (`gateway_url` + `gateway_token`). Private plugin-store distributions that bundle `openlark-gateway` as a managed companion daemon MUST declare `"companion": { ..., "scope": "per_instance" }` (with an HTTP loopback health check) so every connected account gets its own isolated companion gateway process and state directory. When `gateway_url` is omitted or blank, the plugin reads the Hub-injected `STEVE_PLUGIN_COMPANION_ENDPOINT` (`http://127.0.0.1:<port>`) from Steve's companion contract (and falls back to `STEVE_PLUGIN_COMPANION_TOKEN_FILE` only when `gateway_token` is also omitted and the companion endpoint is in use); an explicit `gateway_url` always takes precedence, and missing both fails closed at startup.
 
 ## Transport & Startup
 
@@ -28,7 +28,9 @@ The plugin supports two Hub transports:
 | `STEVE_PLUGIN_SOCK` | `--unix-sock` | Unix Domain Socket path for NDJSON + `SMV2` media. |
 | `STEVE_PLUGIN_LISTEN` | `--listen` | Loopback address `127.0.0.1:<port>` (or `[::1]:<port>`) for WS + `/v2/media`. |
 | `STEVE_PLUGIN_TOKEN_FILE` | `--token-file` | Bearer token file (16–4096 printable ASCII chars) when using `--listen`. |
-| `STEVE_PLUGIN_CONFIG` | `--config` | JSON file or pipe holding `gateway_url` and `gateway_token`. |
+| `STEVE_PLUGIN_CONFIG` | `--config` | JSON file or pipe holding `gateway_url` (optional when a bundled companion endpoint is injected) and `gateway_token`. |
+| `STEVE_PLUGIN_COMPANION_ENDPOINT` | `--companion-endpoint` | Optional Hub-injected loopback companion endpoint (`http://127.0.0.1:<port>`) used when `gateway_url` is unset. |
+| `STEVE_PLUGIN_COMPANION_TOKEN_FILE` | `--companion-token-file` | Optional Hub-injected pipe/file (`/dev/fd/5`) holding the internal companion token; used only with `STEVE_PLUGIN_COMPANION_ENDPOINT` when `gateway_token` is unset. |
 | `STEVE_PLUGIN_DATA` | `--data` | Directory for durable plugin state (`state.json`, `idempotency-v2.json`, `name-book.json`, `inbound-dedup.json`). |
 | `STEVE_PLUGIN_BOOTSTRAP_STDIN` | `--bootstrap-stdin` | Read a single `StartupBootstrap` JSON line from stdin and exit on stdin EOF. |
 | `STEVE_PLUGIN_SUPERVISED` | `--supervised` | Exit cleanly when stdin reaches EOF (Hub process watchdog). |

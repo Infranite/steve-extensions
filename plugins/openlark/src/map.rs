@@ -17,7 +17,7 @@ use steve_channel_api::{
     OrgMemberProfile, OrgPersonRecord, PlatformMessageId, PrincipalId, PrincipalKind, PrincipalRef, RealmId,
     RemoteSpaceId, RetryDirective, SemanticCard, SpaceKind, SpaceMember, SpaceMetadata, SystemNoticeEvent,
     SystemNoticeKind, TenantInfo, TenantKind, TextStyleFlags, ThreadId, TimestampMs, UnsupportedBlock,
-    UnsupportedCategory, is_valid_opaque_id,
+    UnsupportedCategory, is_valid_opaque_id, is_valid_path_segment_id,
 };
 
 use crate::gateway::client::GwError;
@@ -116,12 +116,9 @@ pub fn sanitize_avatar_url(raw: Option<&str>) -> Option<String> {
 }
 
 /// True when `raw` is a valid opaque ID AND a single safe URL path segment
-/// (no slashes, backslashes, query/fragment/percent encoding, whitespace, or `.`/`..` traversal).
+/// (delegates directly to `steve_channel_api::is_valid_path_segment_id`).
 pub fn is_safe_media_segment(raw: &str) -> bool {
-    is_valid_opaque_id(raw)
-        && raw != "."
-        && raw != ".."
-        && !raw.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '%'))
+    is_valid_path_segment_id(raw)
 }
 
 /// Validates a gateway avatar media ref (`a.c.*` / `a.u.*`) as a URL-segment-safe `channel.v2` [`AssetId`].
@@ -829,7 +826,7 @@ fn append_embedded_attachments(blocks: &mut Vec<ContentBlock>, c: &Content) {
             blocks.push(ContentBlock::Attachment { attachment: mapped });
         }
     }
-    if let Some(media) = c.media.as_deref().filter(|s| is_valid_opaque_id(s)) {
+    if let Some(media) = c.media.as_deref().map(str::trim).filter(|s| is_safe_media_segment(s)) {
         let asset_id = AssetId::from(media);
         if !seen.contains(&asset_id) {
             let kind =
@@ -855,11 +852,12 @@ fn append_embedded_attachments(blocks: &mut Vec<ContentBlock>, c: &Content) {
 }
 
 fn map_gw_attachment(a: &GwAttachment) -> Option<AttachmentRef> {
-    if !is_valid_opaque_id(a.media.trim()) {
+    let media = a.media.trim();
+    if !is_safe_media_segment(media) {
         return None;
     }
     Some(AttachmentRef {
-        asset_id: AssetId::from(a.media.trim()),
+        asset_id: AssetId::from(media),
         kind: media_kind_from_str(&a.kind),
         downloadable: true,
         name: a.name.clone(),
@@ -875,7 +873,7 @@ fn map_gw_attachment(a: &GwAttachment) -> Option<AttachmentRef> {
 }
 
 fn content_primary_attachment(c: &Content, kind: MediaKind) -> Option<AttachmentRef> {
-    let media = c.media.as_deref().map(str::trim).filter(|s| is_valid_opaque_id(s))?;
+    let media = c.media.as_deref().map(str::trim).filter(|s| is_safe_media_segment(s))?;
     Some(AttachmentRef {
         asset_id: AssetId::from(media),
         kind,

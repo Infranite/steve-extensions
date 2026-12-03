@@ -1685,3 +1685,197 @@ async fn without_outbound_rich_v1_disables_thread_quote_and_omits_edit_expected_
 
     let _ = stop_tx.send(true);
 }
+
+#[tokio::test]
+async fn capability_gap_reasons_distinguish_missing_scope_from_platform_unsupported() {
+    use steve_channel_api::CapabilityGapReason;
+
+    // Case 1: `threads.v1` + `edit.v1` + `recall.v1` present, `messages.read` present,
+    // `messages.send` & `messages.recall` absent -> MissingPermission on editing/deletion.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = GatewayState::full();
+        state.scopes.retain(|s| s != "messages.send" && s != "messages.recall");
+        let gw = MockGateway::start(state).await;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+        let hello = driver.hello().await.unwrap();
+
+        assert!(hello.capabilities.threads.is_usable());
+        assert_eq!(
+            hello.capabilities.editing.gap_reason(),
+            Some(&CapabilityGapReason::MissingPermission { scope_code: "messages.send".into() })
+        );
+        assert_eq!(
+            hello.capabilities.deletion.gap_reason(),
+            Some(&CapabilityGapReason::MissingPermission { scope_code: "messages.recall".into() })
+        );
+        let _ = stop_tx.send(true);
+    }
+
+    // Case 2: `threads.v1` present, `messages.read` absent -> MissingPermission("messages.read").
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = GatewayState::full();
+        state.scopes.retain(|s| s != "messages.read");
+        let gw = MockGateway::start(state).await;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+        let hello = driver.hello().await.unwrap();
+
+        assert!(!hello.capabilities.threads.is_usable());
+        assert_eq!(
+            hello.capabilities.threads.gap_reason(),
+            Some(&CapabilityGapReason::MissingPermission { scope_code: "messages.read".into() })
+        );
+        let _ = stop_tx.send(true);
+    }
+
+    // Case 3: `threads.v1` absent -> PlatformUnsupported even when `messages.read` is present.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = GatewayState::full();
+        state.features.retain(|f| f != "threads.v1");
+        let gw = MockGateway::start(state).await;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+        let hello = driver.hello().await.unwrap();
+
+        assert!(!hello.capabilities.threads.is_usable());
+        assert_eq!(hello.capabilities.threads.gap_reason(), Some(&CapabilityGapReason::PlatformUnsupported));
+        let _ = stop_tx.send(true);
+    }
+}
+
+#[tokio::test]
+async fn org_department_pagination_survives_shrinking_limit_mid_slice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::full();
+    state.org_dept_strict_refetch = true;
+
+    let p1_members = vec![
+        json!({ "id": "u_s1", "name": "S1", "kind": "user", "tenant_id": "acme" }),
+        json!({ "id": "u_s2", "name": "S2", "kind": "user", "tenant_id": "acme" }),
+        json!({ "id": "u_s3", "name": "S3", "kind": "user", "tenant_id": "acme" }),
+        json!({ "id": "u_s4", "name": "S4", "kind": "user", "tenant_id": "acme" }),
+        json!({ "id": "u_s5", "name": "S5", "kind": "user", "tenant_id": "acme" }),
+    ];
+    let p2_members = vec![
+        json!({ "id": "u_s6", "name": "S6", "kind": "user", "tenant_id": "acme" }),
+        json!({ "id": "u_s7", "name": "S7", "kind": "user", "tenant_id": "acme" }),
+    ];
+    state.org_dept_pages.insert(
+        ("dept_shrink".into(), None),
+        OrgDeptPageFixture { sub_departments: Vec::new(), members: p1_members, cursor: Some("gw_next_2".into()) },
+    );
+    state.org_dept_pages.insert(
+        ("dept_shrink".into(), Some("gw_next_2".into())),
+        OrgDeptPageFixture { sub_departments: Vec::new(), members: p2_members, cursor: None },
+    );
+
+    let gw = MockGateway::start(state).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let _ = driver.hello().await.unwrap();
+
+    // Start with limit = 3 (gateway returns 5 items -> PageSlice at offset=3, min_fetch=5),
+    // then shrink req.limit = 1 on every subsequent call against a strict-truncating gateway.
+    let mut got = Vec::new();
+    let mut cursor = None;
+    let mut first = true;
+    loop {
+        let req_limit = if first { 3 } else { 1 };
+        first = false;
+        let page = driver
+            .directory_list_department_members(DepartmentMembersReq {
+                department_id: DepartmentId::from("dept_shrink"),
+                cursor: cursor.clone(),
+                limit: req_limit,
+            })
+            .await
+            .unwrap();
+        assert!(page.people.len() <= req_limit as usize);
+        got.extend(page.people.into_iter().map(|p| p.principal.id.as_str().to_string()));
+        if !page.has_more {
+            assert!(page.next_cursor.is_none());
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    assert_eq!(got, vec!["u_s1", "u_s2", "u_s3", "u_s4", "u_s5", "u_s6", "u_s7"]);
+
+    // Verify re-fetches of the first gateway page requested limit = 5 (never 1).
+    let refetch_limits: Vec<u64> = gw
+        .state
+        .lock()
+        .await
+        .rpc_calls
+        .iter()
+        .filter(|(m, p)| m == "org.department" && p.get("cursor").is_none())
+        .filter_map(|(_, p)| p.get("limit").and_then(|v| v.as_u64()))
+        .collect();
+    assert_eq!(refetch_limits, vec![3, 5, 5]);
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn directory_filters_cross_tenant_records_for_b9_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::full();
+    let foreign = json!({
+        "id": "u_foreign_999",
+        "name": "Foreign Contact",
+        "kind": "user",
+        "tenant_id": "other_corp",
+        "status": { "resigned": false, "frozen": false, "guest": false, "registered": true }
+    });
+    state.org_people.insert("u_foreign_999".into(), foreign.clone());
+    state.org_managers.insert("u_foreign_999".into(), ME.into());
+    state.org_dept_members.get_mut("dept_platform").unwrap().push(foreign);
+
+    let gw = MockGateway::start(state).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let hello = driver.hello().await.unwrap();
+    let expected_tk = hello.tenant.tenant_key.clone();
+    assert!(expected_tk.is_some());
+
+    let self_ctx = driver.directory_self_context().await.unwrap();
+    assert!(
+        self_ctx
+            .direct_reports
+            .iter()
+            .all(|p| p.principal.id.as_str() != "u_foreign_999" && p.tenant_key == expected_tk),
+        "directory_self_context must exclude cross-tenant direct reports"
+    );
+
+    let lookup = driver
+        .directory_lookup_people(DirectoryLookupReq {
+            ids: vec![PrincipalId::from(PEER), PrincipalId::from("u_foreign_999")],
+        })
+        .await
+        .unwrap();
+    assert_eq!(lookup.people.len(), 1);
+    assert_eq!(lookup.people[0].principal.id.as_str(), PEER);
+    assert_eq!(lookup.people[0].tenant_key, expected_tk);
+    assert_eq!(lookup.not_found, vec![PrincipalId::from("u_foreign_999")]);
+
+    let dept_members = driver
+        .directory_list_department_members(DepartmentMembersReq {
+            department_id: DepartmentId::from("dept_platform"),
+            cursor: None,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert!(
+        dept_members.people.iter().all(|p| p.principal.id.as_str() != "u_foreign_999" && p.tenant_key == expected_tk)
+    );
+
+    let search =
+        driver.directory_search_people(DirectorySearchReq { query: "Foreign".into(), limit: 10 }).await.unwrap();
+    assert!(search.people.is_empty(), "directory_search_people must exclude cross-tenant hits");
+
+    let _ = stop_tx.send(true);
+}

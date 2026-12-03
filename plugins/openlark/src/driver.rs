@@ -357,6 +357,12 @@ impl OpenLarkDriver {
         build_capabilities(st, account_mode, write_policy, tenant_kind, enabled.as_ref())
     }
 
+    /// True when `key` is permitted by the Hub-configured capability allowlist (or no allowlist has
+    /// been applied yet).
+    async fn is_capability_enabled(&self, key: CapabilityKey) -> bool {
+        self.enabled_caps.lock().await.as_ref().is_none_or(|set| set.contains(&key))
+    }
+
     /// Fetches (and caches) `self_org_profile` for enterprise accounts when `people.get` is available.
     async fn fetch_self_org_profile(
         &self,
@@ -444,8 +450,10 @@ impl OpenLarkDriver {
 
         let st = self.link.state();
 
-        // Tier 1: authoritative directory lookup (`people.batch`) when permitted.
-        if st.has_feature("org.v1")
+        // Tier 1: authoritative directory lookup (`people.batch`) when permitted by both gateway
+        // scopes and Hub capability configuration (`directory.read`).
+        if self.is_capability_enabled(CapabilityKey::Directory).await
+            && st.has_feature("org.v1")
             && st.has_scope("people.read")
             && let Ok(people) = self.link.call::<People>("people.batch", json!({ "users": [sender.id.as_str()] })).await
             && let Some(person) = people.people.into_iter().find(|p| p.user.id == sender.id.as_str())
@@ -581,9 +589,27 @@ impl OpenLarkDriver {
         expected_mode: AccountMode,
     ) -> Result<(Identity, LinkState, WritePolicy), ChannelError> {
         let st = self.link.state();
-        let (_, write_policy, _, _) = self.compute_runtime_state(&st).await;
+        let (auth_state, write_policy, _, _) = self.compute_runtime_state(&st).await;
         if write_policy == WritePolicy::Forbidden {
             return Err(ChannelError::write_forbidden());
+        }
+        match auth_state {
+            AuthState::AuthRequired => {
+                let code = if st.status == LinkStatus::Refused {
+                    ChannelErrorCode::AuthRevoked
+                } else {
+                    ChannelErrorCode::AuthExpired
+                };
+                return Err(ChannelError::simple(code, RetryDirective::Never, ErrorScope::Connection));
+            }
+            AuthState::Locked => {
+                return Err(ChannelError::simple(
+                    ChannelErrorCode::SessionLocked,
+                    RetryDirective::Never,
+                    ErrorScope::Connection,
+                ));
+            }
+            AuthState::Ready | AuthState::Degraded => {}
         }
         let id = self.identity()?;
         let actual_mode = Self::account_mode_of(&id);
@@ -927,10 +953,14 @@ impl ChannelDriver for OpenLarkDriver {
         let st = self.link.state();
         let (auth_state, write_policy, _, _) = self.compute_runtime_state(&st).await;
         let tenant = self.classify_tenant(&identity);
-        let self_org_profile = self.fetch_self_org_profile(&identity, &st, &tenant).await;
         let account_mode = Self::account_mode_of(&identity);
         let enabled = self.enabled_caps.lock().await.clone();
         let capabilities = build_capabilities(&st, account_mode, write_policy, tenant.kind, enabled.as_ref());
+        let self_org_profile = if capabilities.directory.is_usable() {
+            self.fetch_self_org_profile(&identity, &st, &tenant).await
+        } else {
+            None
+        };
 
         let mut profiles = vec![ProfileDecl {
             id: CHANNEL_PROFILE_ID.to_string(),
@@ -1012,11 +1042,7 @@ impl ChannelDriver for OpenLarkDriver {
     async fn configure_capabilities(&self, req: ConfigureCapabilitiesReq) -> Result<ChannelCapabilities, ChannelError> {
         {
             let mut guard = self.enabled_caps.lock().await;
-            *guard = if req.enabled_capabilities.is_empty() {
-                None
-            } else {
-                Some(req.enabled_capabilities.into_iter().collect())
-            };
+            *guard = Some(req.enabled_capabilities.into_iter().collect());
         }
         let st = self.link.state();
         let (_, write_policy, _, _) = self.compute_runtime_state(&st).await;
@@ -1921,6 +1947,9 @@ impl ChannelDriver for OpenLarkDriver {
         if !is_valid_opaque_id(asset_str) || !map::is_safe_media_segment(asset_str) {
             return Err(ChannelError::invalid_field("asset_id", "invalid_url_segment"));
         }
+        if req.max_bytes == 0 {
+            return Err(ChannelError::invalid_field("max_bytes", "invalid_u64"));
+        }
         let st = self.link.state();
         let is_avatar_ref =
             asset_str.starts_with(CHAT_AVATAR_REF_PREFIX) || asset_str.starts_with(USER_AVATAR_REF_PREFIX);
@@ -2254,6 +2283,9 @@ impl ChannelDriver for OpenLarkDriver {
                     }
                     let Some(person) = entry.person else { continue };
                     let Some(rec) = map::org_person_record(&person, tenant.tenant_key.as_ref()) else { continue };
+                    if tenant.tenant_key.is_some() && rec.tenant_key != tenant.tenant_key {
+                        continue;
+                    }
                     if !visited.insert(rec.principal.id.as_str().to_string()) {
                         continue;
                     }
@@ -2276,6 +2308,9 @@ impl ChannelDriver for OpenLarkDriver {
                     }
                     let Some(person) = entry.person else { continue };
                     let Some(rec) = map::org_person_record(&person, tenant.tenant_key.as_ref()) else { continue };
+                    if tenant.tenant_key.is_some() && rec.tenant_key != tenant.tenant_key {
+                        continue;
+                    }
                     if !seen_reports.insert(rec.principal.id.as_str().to_string()) {
                         continue;
                     }
@@ -2291,6 +2326,7 @@ impl ChannelDriver for OpenLarkDriver {
     }
 
     async fn directory_lookup_people(&self, req: DirectoryLookupReq) -> Result<DirectoryLookupRes, ChannelError> {
+        let identity = self.wait_for_identity().await?;
         let st = self.link.state();
         let (_, wp, _, _) = self.compute_runtime_state(&st).await;
         let caps = self.compute_capabilities(&st, wp).await;
@@ -2314,7 +2350,7 @@ impl ChannelDriver for OpenLarkDriver {
                 return Err(ChannelError::invalid_field("ids", "invalid_opaque_id"));
             }
         }
-        let tenant_key = st.identity.as_ref().map(|id| self.classify_tenant(id)).and_then(|t| t.tenant_key);
+        let tenant_key = self.classify_tenant(&identity).tenant_key;
         let raw_ids: Vec<&str> = req.ids.iter().map(PrincipalId::as_str).collect();
         let batch: People = self.gw_scoped("people.batch", json!({ "users": raw_ids }), Some("people.read")).await?;
         let mut by_id: HashMap<String, OrgPersonRecord> = HashMap::new();
@@ -2322,6 +2358,9 @@ impl ChannelDriver for OpenLarkDriver {
             let mut book = self.name_book.lock().await;
             for p in &batch.people {
                 if let Some(rec) = map::org_person_record(p, tenant_key.as_ref()) {
+                    if tenant_key.is_some() && rec.tenant_key != tenant_key {
+                        continue;
+                    }
                     if let Some(name) = rec.principal.display_name.as_deref() {
                         book.record(rec.principal.id.as_str(), name, NameResolutionSource::Directory);
                     }
@@ -2359,13 +2398,15 @@ impl ChannelDriver for OpenLarkDriver {
                 return Err(ChannelError::invalid_field("parent_id", "invalid_opaque_id"));
             }
             let parsed = parse_dir_page_cursor(req.cursor.as_ref())?;
-            let (gw_req_cursor, start) = match parsed {
-                DirPageCursor::GatewayPage { gw_cursor } => (gw_cursor, 0),
-                DirPageCursor::PageSlice { offset, gw_cursor } => (gw_cursor, offset),
+            let (gw_req_cursor, start, gw_req_limit) = match parsed {
+                DirPageCursor::GatewayPage { gw_cursor } => (gw_cursor, 0, limit),
+                DirPageCursor::PageSlice { offset, gw_limit, gw_cursor } => {
+                    (gw_cursor, offset, gw_limit.max(offset.saturating_add(limit)).min(cap as usize))
+                }
             };
             let mut params = Map::new();
             params.insert("department".to_string(), json!(parent_id.as_str()));
-            params.insert("limit".to_string(), json!(limit));
+            params.insert("limit".to_string(), json!(gw_req_limit));
             if let Some(cur) = gw_req_cursor.as_deref() {
                 params.insert("cursor".to_string(), json!(cur));
             }
@@ -2374,7 +2415,7 @@ impl ChannelDriver for OpenLarkDriver {
             let all: Vec<DepartmentRef> = page.sub_departments.iter().filter_map(map::department_ref).collect();
             let gw_next = page.cursor.filter(|s| !s.trim().is_empty());
             let (departments, next_cursor, has_more) =
-                slice_gateway_page(all, start, limit, gw_req_cursor.as_deref(), gw_next);
+                slice_gateway_page(all, start, limit, gw_req_limit, cap as usize, gw_req_cursor.as_deref(), gw_next);
             return Ok(DepartmentListPage { departments, next_cursor, has_more });
         }
 
@@ -2392,6 +2433,7 @@ impl ChannelDriver for OpenLarkDriver {
         &self,
         req: DepartmentMembersReq,
     ) -> Result<OrgPersonPage, ChannelError> {
+        let identity = self.wait_for_identity().await?;
         let st = self.link.state();
         let (_, wp, _, _) = self.compute_runtime_state(&st).await;
         let caps = self.compute_capabilities(&st, wp).await;
@@ -2407,23 +2449,28 @@ impl ChannelDriver for OpenLarkDriver {
         let cap = spec.max_page_limit.clamp(1, MAX_DIRECTORY_PAGE_LIMIT);
         let limit = req.limit.clamp(1, cap) as usize;
         let parsed = parse_dir_page_cursor(req.cursor.as_ref())?;
-        let (gw_req_cursor, start) = match parsed {
-            DirPageCursor::GatewayPage { gw_cursor } => (gw_cursor, 0),
-            DirPageCursor::PageSlice { offset, gw_cursor } => (gw_cursor, offset),
+        let (gw_req_cursor, start, gw_req_limit) = match parsed {
+            DirPageCursor::GatewayPage { gw_cursor } => (gw_cursor, 0, limit),
+            DirPageCursor::PageSlice { offset, gw_limit, gw_cursor } => {
+                (gw_cursor, offset, gw_limit.max(offset.saturating_add(limit)).min(cap as usize))
+            }
         };
         let mut params = Map::new();
         params.insert("department".to_string(), json!(req.department_id.as_str()));
-        params.insert("limit".to_string(), json!(limit));
+        params.insert("limit".to_string(), json!(gw_req_limit));
         if let Some(cur) = gw_req_cursor.as_deref() {
             params.insert("cursor".to_string(), json!(cur));
         }
         let page: GwOrgDepartment = self.gw_scoped("org.department", Value::Object(params), Some("org.read")).await?;
-        let tenant_key = st.identity.as_ref().map(|id| self.classify_tenant(id)).and_then(|t| t.tenant_key);
+        let tenant_key = self.classify_tenant(&identity).tenant_key;
         let mut all = Vec::new();
         {
             let mut book = self.name_book.lock().await;
             for p in &page.members {
                 if let Some(rec) = map::org_person_record(p, tenant_key.as_ref()) {
+                    if tenant_key.is_some() && rec.tenant_key != tenant_key {
+                        continue;
+                    }
                     if let Some(name) = rec.principal.display_name.as_deref() {
                         book.record(rec.principal.id.as_str(), name, NameResolutionSource::Directory);
                     }
@@ -2432,11 +2479,13 @@ impl ChannelDriver for OpenLarkDriver {
             }
         }
         let gw_next = page.cursor.filter(|s| !s.trim().is_empty());
-        let (people, next_cursor, has_more) = slice_gateway_page(all, start, limit, gw_req_cursor.as_deref(), gw_next);
+        let (people, next_cursor, has_more) =
+            slice_gateway_page(all, start, limit, gw_req_limit, cap as usize, gw_req_cursor.as_deref(), gw_next);
         Ok(OrgPersonPage { people, next_cursor, has_more })
     }
 
     async fn directory_search_people(&self, req: DirectorySearchReq) -> Result<OrgPersonPage, ChannelError> {
+        let identity = self.wait_for_identity().await?;
         let st = self.link.state();
         let (_, wp, _, _) = self.compute_runtime_state(&st).await;
         let caps = self.compute_capabilities(&st, wp).await;
@@ -2457,7 +2506,7 @@ impl ChannelDriver for OpenLarkDriver {
         let page: GwPeopleSearchPage = self
             .gw_scoped("people.search", json!({ "query": req.query.trim(), "limit": limit }), Some("people.read"))
             .await?;
-        let tenant_key = st.identity.as_ref().map(|id| self.classify_tenant(id)).and_then(|t| t.tenant_key);
+        let tenant_key = self.classify_tenant(&identity).tenant_key;
         let mut people = Vec::new();
         {
             let mut book = self.name_book.lock().await;
@@ -2466,6 +2515,9 @@ impl ChannelDriver for OpenLarkDriver {
                     break;
                 }
                 if let Some(rec) = map::org_person_record_from_user(&hit.user, true, tenant_key.as_ref()) {
+                    if tenant_key.is_some() && rec.tenant_key != tenant_key {
+                        continue;
+                    }
                     if let Some(name) = rec.principal.display_name.as_deref() {
                         book.record(rec.principal.id.as_str(), name, NameResolutionSource::Directory);
                     }
@@ -2508,7 +2560,7 @@ fn base_write_policy(st: &LinkState) -> WritePolicy {
 
 enum DirPageCursor {
     GatewayPage { gw_cursor: Option<String> },
-    PageSlice { offset: usize, gw_cursor: Option<String> },
+    PageSlice { offset: usize, gw_limit: usize, gw_cursor: Option<String> },
 }
 
 fn parse_root_offset(cursor: Option<&SyncCursor>) -> Result<usize, ChannelError> {
@@ -2531,29 +2583,40 @@ fn parse_dir_page_cursor(cursor: Option<&SyncCursor>) -> Result<DirPageCursor, C
         return Ok(DirPageCursor::GatewayPage { gw_cursor: Some(raw.to_string()) });
     }
     if let Some(rest) = s.strip_prefix(DIR_PAGE_PREFIX) {
-        let Some((off_str, gw_raw)) = rest.split_once(':') else {
+        let Some((off_str, after_off)) = rest.split_once(':') else {
+            return Err(ChannelError::invalid_field("cursor", "invalid_cursor"));
+        };
+        let Some((lim_str, gw_raw)) = after_off.split_once(':') else {
             return Err(ChannelError::invalid_field("cursor", "invalid_cursor"));
         };
         let offset = off_str.parse::<usize>().map_err(|_| ChannelError::invalid_field("cursor", "invalid_cursor"))?;
+        let gw_limit = lim_str.parse::<usize>().map_err(|_| ChannelError::invalid_field("cursor", "invalid_cursor"))?;
+        if gw_limit == 0 {
+            return Err(ChannelError::invalid_field("cursor", "invalid_cursor"));
+        }
         let gw_cursor = (!gw_raw.trim().is_empty()).then(|| gw_raw.to_string());
-        return Ok(DirPageCursor::PageSlice { offset, gw_cursor });
+        return Ok(DirPageCursor::PageSlice { offset, gw_limit, gw_cursor });
     }
     Err(ChannelError::invalid_field("cursor", "invalid_cursor"))
 }
 
-/// Slices a single gateway page to at most `limit` items while preserving the gateway's
-/// `next` page cursor (`gw_next`) once the final local slice of the current page is drained.
+/// Slices a single gateway page to at most `limit` items while preserving both the minimum gateway
+/// fetch size (`gw_limit`, so shrinking `req.limit` mid-page never truncates below `offset`) and
+/// the gateway's `next` page cursor (`gw_next`) once the final local slice of the page is drained.
 fn slice_gateway_page<T: Clone>(
     all: Vec<T>,
     start: usize,
     limit: usize,
+    gw_req_limit: usize,
+    cap: usize,
     current_gw_cursor: Option<&str>,
     gw_next: Option<String>,
 ) -> (Vec<T>, Option<SyncCursor>, bool) {
     let end = start.saturating_add(limit).min(all.len());
     let slice = if start < all.len() { all[start..end].to_vec() } else { Vec::new() };
     if end < all.len() {
-        let cur = format!("{DIR_PAGE_PREFIX}{end}:{}", current_gw_cursor.unwrap_or(""));
+        let min_fetch = gw_req_limit.max(all.len()).min(cap).max(1);
+        let cur = format!("{DIR_PAGE_PREFIX}{end}:{min_fetch}:{}", current_gw_cursor.unwrap_or(""));
         return (slice, Some(SyncCursor::from(cur)), true);
     }
     if let Some(next_gw) = gw_next {
@@ -2576,7 +2639,9 @@ fn build_capabilities(
 
     let threads = if !allowed(CapabilityKey::Threads) {
         CapabilityState::unavailable(CapabilityGapReason::DisabledByRemotePolicy)
-    } else if has("threads.v1", "messages.read") {
+    } else if !st.has_feature("threads.v1") {
+        CapabilityState::unavailable(CapabilityGapReason::PlatformUnsupported)
+    } else if st.has_scope("messages.read") {
         CapabilityState::available(ThreadSpec {
             model: ThreadModel::SubStream,
             can_start_from_message: can_send,
@@ -2585,7 +2650,7 @@ fn build_capabilities(
             supports_thread_history: true,
         })
     } else {
-        CapabilityState::unavailable(CapabilityGapReason::PlatformUnsupported)
+        CapabilityState::unavailable(CapabilityGapReason::MissingPermission { scope_code: "messages.read".to_string() })
     };
 
     let reply_quote = if !allowed(CapabilityKey::ReplyQuote) {
@@ -2674,6 +2739,17 @@ fn build_capabilities(
         CapabilityState::unavailable(CapabilityGapReason::MissingPermission { scope_code: "messages.read".to_string() })
     };
 
+    let edit_write_gap = || {
+        if !st.has_feature("edit.v1") {
+            CapabilityGapReason::PlatformUnsupported
+        } else if !st.has_scope("messages.send") {
+            CapabilityGapReason::MissingPermission { scope_code: "messages.send".to_string() }
+        } else if write_policy == WritePolicy::Forbidden {
+            CapabilityGapReason::DisabledByRemotePolicy
+        } else {
+            CapabilityGapReason::PlatformUnsupported
+        }
+    };
     let editing = if !allowed(CapabilityKey::Editing) {
         CapabilityState::unavailable(CapabilityGapReason::DisabledByRemotePolicy)
     } else if can_send && st.has_feature("edit.v1") {
@@ -2695,13 +2771,24 @@ fn build_capabilities(
                 max_window_secs: None,
                 max_edits_per_message: None,
             },
-            CapabilityGapReason::PlatformUnsupported,
+            edit_write_gap(),
         )
     } else {
-        CapabilityState::unavailable(CapabilityGapReason::PlatformUnsupported)
+        CapabilityState::unavailable(edit_write_gap())
     };
 
     let can_recall = write_policy != WritePolicy::Forbidden && has("recall.v1", "messages.recall");
+    let recall_gap = || {
+        if !st.has_feature("recall.v1") {
+            CapabilityGapReason::PlatformUnsupported
+        } else if !st.has_scope("messages.recall") {
+            CapabilityGapReason::MissingPermission { scope_code: "messages.recall".to_string() }
+        } else if write_policy == WritePolicy::Forbidden {
+            CapabilityGapReason::DisabledByRemotePolicy
+        } else {
+            CapabilityGapReason::PlatformUnsupported
+        }
+    };
     let deletion = if !allowed(CapabilityKey::Deletion) {
         CapabilityState::unavailable(CapabilityGapReason::DisabledByRemotePolicy)
     } else if can_recall {
@@ -2713,14 +2800,10 @@ fn build_capabilities(
     } else if can_read_im {
         CapabilityState::degraded(
             DeleteSpec { receives_inbound_deletes: true, can_delete_own_messages: false, max_window_secs: None },
-            if !st.has_feature("recall.v1") {
-                CapabilityGapReason::PlatformUnsupported
-            } else {
-                CapabilityGapReason::MissingPermission { scope_code: "messages.recall".to_string() }
-            },
+            recall_gap(),
         )
     } else {
-        CapabilityState::unavailable(CapabilityGapReason::PlatformUnsupported)
+        CapabilityState::unavailable(recall_gap())
     };
 
     let can_react = write_policy != WritePolicy::Forbidden && has("im.v1", "reactions.write");

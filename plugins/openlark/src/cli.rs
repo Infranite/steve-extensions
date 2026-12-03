@@ -28,11 +28,19 @@ pub async fn main() -> ExitCode {
         .init();
 
     let args = Args::parse();
-    let use_bootstrap = args.bootstrap_stdin || (args.config.is_none() && args.listen.is_none());
+    let use_bootstrap =
+        args.bootstrap_stdin || (args.config.is_none() && args.listen.is_none() && args.companion_endpoint.is_none());
 
     let (loaded, watch_stdin) = if use_bootstrap {
         match read_bootstrap_from_stdin() {
-            Ok(bootstrap) => (Settings::from_bootstrap(bootstrap), true),
+            Ok(bootstrap) => (
+                Settings::from_bootstrap_with_companion(
+                    bootstrap,
+                    args.companion_endpoint.as_deref(),
+                    args.companion_token_file.as_deref().filter(|p| !p.as_os_str().is_empty()),
+                ),
+                true,
+            ),
             Err(e) => {
                 tracing::error!("{e}");
                 return ExitCode::from(2);
@@ -78,7 +86,7 @@ pub async fn main() -> ExitCode {
 }
 
 /// Serves `channel.v2` NDJSON + `SMV2` binary media over a Unix Domain Socket (`0600`) until
-/// `shutdown` resolves, removing the socket file on clean exit.
+/// `shutdown` resolves, letting [`UnixChannelServer`] own safe stale-socket validation and cleanup.
 #[cfg(unix)]
 pub async fn serve_unix_until<F>(socket_path: &Path, driver: Arc<dyn ChannelDriver>, shutdown: F) -> std::io::Result<()>
 where
@@ -89,18 +97,10 @@ where
     {
         std::fs::create_dir_all(parent)?;
     }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
     let server = UnixChannelServer::bind(socket_path, driver)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
-    }
     tracing::info!("listening on unix://{}", server.socket_path().display());
     shutdown.await;
     drop(server);
-    let _ = std::fs::remove_file(socket_path);
     Ok(())
 }
 
