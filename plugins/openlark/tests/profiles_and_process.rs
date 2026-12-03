@@ -5,8 +5,8 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{ChildStderr, Command, Stdio};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -27,6 +27,50 @@ fn raw_json(v: Value) -> RawJson {
 
 fn parse_raw(raw: &RawJson) -> Value {
     serde_json::to_value(raw).unwrap()
+}
+
+/// Deterministically waits for the child binary to log its readiness marker on `stderr`
+/// (and continues draining `stderr` in a background thread so the pipe never fills).
+async fn wait_for_stderr_ready(stderr: ChildStderr, marker: &'static str) {
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        let mut tx = Some(ready_tx);
+        let mut captured = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    if let Some(t) = tx.take() {
+                        let _ = t.send(Err(format!("child stderr reached EOF before seeing `{marker}`:\n{captured}")));
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    if tx.is_some() {
+                        captured.push_str(&line);
+                        if line.contains(marker)
+                            && let Some(t) = tx.take()
+                        {
+                            let _ = t.send(Ok(()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Some(t) = tx.take() {
+                        let _ = t.send(Err(format!("stderr read error before `{marker}`: {e}")));
+                    }
+                    break;
+                }
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .expect("timed out waiting for plugin readiness marker on stderr")
+        .expect("stderr watcher exited unexpectedly")
+        .unwrap();
 }
 
 #[tokio::test]
@@ -267,12 +311,10 @@ async fn real_binary_startup_bootstrap_unix_socket_runs_conformance_smoke_and_ex
     writeln!(stdin, "{}", serde_json::to_string(&bootstrap).unwrap()).unwrap();
     stdin.flush().unwrap();
 
-    // Wait for Unix socket to appear with strict 0600 permissions.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !sock.exists() {
-        assert!(tokio::time::Instant::now() < deadline, "plugin did not bind unix socket in time");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // Deterministically await the child binary's stderr readiness line (emitted after chmod 0600).
+    let stderr = child.stderr.take().unwrap();
+    wait_for_stderr_ready(stderr, "listening on unix://").await;
+    assert!(sock.exists(), "unix socket must exist once readiness marker is emitted");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -353,23 +395,14 @@ async fn real_binary_loopback_ws_runs_conformance_smoke() {
         .spawn()
         .expect("spawn steve-plugin-openlark ws");
 
+    let stderr = child.stderr.take().unwrap();
+    wait_for_stderr_ready(stderr, "listening on ws://").await;
+
     let ws_url = format!("ws://127.0.0.1:{port}/ws");
     let cfg = ConformanceConfig::new(SPACE_ID, PrincipalRef::human(PEER, "Bob"));
-    let mut last_err = None;
-    let mut report = None;
-    for _ in 0..40 {
-        match ConformanceSuite::run_ws(&ws_url, HUB_TOKEN, None, WireTiming::default(), None, &cfg).await {
-            Ok(r) => {
-                report = Some(r);
-                break;
-            }
-            Err(e) => {
-                last_err = Some(e);
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-    }
-    let report = report.unwrap_or_else(|| panic!("WS conformance never connected: {last_err:?}"));
+    let report = ConformanceSuite::run_ws(&ws_url, HUB_TOKEN, None, WireTiming::default(), None, &cfg)
+        .await
+        .expect("WS conformance must connect immediately once server reports listening");
     eprintln!("{report}");
     report.assert_smoke_passed();
 

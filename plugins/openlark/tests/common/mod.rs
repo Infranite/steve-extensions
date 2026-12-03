@@ -1,5 +1,6 @@
 //! Hermetic in-process mock `openlark-gateway` (`openlark/0`) + `ConformanceHarness`
-//! using 100% synthetic mock data (zero network or real Feishu dependencies).
+//! using 100% synthetic mock data (zero network or real Feishu dependencies) and matching
+//! real `openlark-protocol` v0 wire shapes with zero fictional fields or error codes.
 
 #![allow(dead_code)]
 
@@ -14,7 +15,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use futures::{SinkExt, StreamExt};
@@ -29,7 +30,7 @@ use steve_channel_api::{
 use steve_channel_conformance::ConformanceHarness;
 use steve_plugin_openlark::config::{Endpoints, Settings, Timing};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use zeroize::Zeroizing;
 
 pub const GW_TOKEN: &str = "olk_mock_gateway_token_0123456789";
@@ -47,39 +48,61 @@ pub struct StoredMedia {
     pub mime: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct GatewayFault {
     pub code: String,
     pub retry_after_ms: Option<u64>,
-    pub scope: Option<String>,
+    pub lark_code: Option<i64>,
+    pub field: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct UploadFault {
+    pub status: StatusCode,
+    pub retry_after_secs: Option<u64>,
+    pub body: Value,
+}
+
+#[derive(Clone)]
+pub struct OrgDeptPageFixture {
+    pub sub_departments: Vec<Value>,
+    pub members: Vec<Value>,
+    pub cursor: Option<String>,
 }
 
 pub struct GatewayState {
-    pub self_kind: String,
     pub tenant_id: String,
     pub tenant_name: Option<String>,
-    pub tenant_kind: Option<String>,
-    pub tenant_tag: Option<i32>,
     pub self_enterprise_email: Option<String>,
     pub features: Vec<String>,
     pub scopes: Vec<String>,
     pub write_mode: Option<String>,
     pub session: String,
+    pub upstream: Option<Value>,
+    saved_scopes: Option<Vec<String>>,
+    saved_write_mode: Option<Option<String>>,
     pub chats: HashMap<String, Value>,
     pub members: HashMap<String, Vec<Value>>,
     /// Optional override for `chats.members` `complete` field (tests fail-closed `None` handling).
     pub members_complete_override: Option<Option<bool>>,
     pub org_departments: Vec<Value>,
+    /// Real `openlark-protocol::org::Person` payloads keyed by user id.
     pub org_people: HashMap<String, Value>,
+    /// Internal mock metadata used to synthesize real `people.get` / `org.report_line` / `org.reports`.
+    pub org_titles: HashMap<String, String>,
+    pub org_managers: HashMap<String, String>,
+    pub org_dept_paths: HashMap<String, Vec<Value>>,
     pub org_dept_members: HashMap<String, Vec<Value>>,
+    /// Optional per-`(department_id, cursor)` fixture override for multi-page `org.department` tests.
+    pub org_dept_pages: HashMap<(String, Option<String>), OrgDeptPageFixture>,
     pub messages: HashMap<String, Value>,
-    pub cards: HashMap<String, Value>,
-    pub interaction_acks: Vec<(String, Value)>,
-    pub forwards: HashMap<String, Value>,
     pub media: HashMap<String, StoredMedia>,
+    pub media_get_requests: Vec<String>,
+    pub upload_faults: VecDeque<UploadFault>,
     pub custom_rpc: HashMap<String, Value>,
     pub rpc_calls: Vec<(String, Value)>,
     pub send_faults: VecDeque<GatewayFault>,
+    pub people_batch_faults: VecDeque<GatewayFault>,
     pub revoked_self: bool,
     pub subscribers: Vec<mpsc::UnboundedSender<Value>>,
     next_msg: u64,
@@ -99,7 +122,6 @@ impl GatewayState {
             "recall.v1",
             "edit.v1",
             "threads.v1",
-            "forward_expand.v1",
             "reactions_events.v1",
             "chat_members.v1",
             "post_rich.v1",
@@ -149,6 +171,7 @@ impl GatewayState {
     /// Mimics a real baseline `openlark-gateway` without optional v2 extensions.
     pub fn minimal() -> Self {
         let mut chats = HashMap::new();
+        // Real `openlark-protocol::types::Chat`: `member_count` is human users only, `bot_count` is bots.
         chats.insert(
             SPACE_ID.to_string(),
             json!({
@@ -157,9 +180,8 @@ impl GatewayState {
                 "kind": "group",
                 "name": "Engineering",
                 "external": false,
-                "member_count": 3,
-                "human_member_count": 2,
-                "bot_member_count": 1,
+                "member_count": 2,
+                "bot_count": 1,
             }),
         );
         let mut members = HashMap::new();
@@ -168,7 +190,7 @@ impl GatewayState {
             vec![
                 json!({"id": ME, "name": "Ada", "kind": "user", "role": "owner", "union_id": "on_self_100", "enterprise_email": "ada@acme.example"}),
                 json!({"id": PEER, "name": "Bob", "kind": "user", "role": "member"}),
-                json!({"id": "bot_ci", "name": "CI Bot", "kind": "bot", "role": "bot"}),
+                json!({"id": "bot_ci", "name": "CI Bot", "kind": "bot", "role": "member"}),
             ],
         );
         let dept_eng = json!({"id": "dept_eng", "name": "Engineering", "parent": "0"});
@@ -183,9 +205,7 @@ impl GatewayState {
             "union_id": "on_mgr_050",
             "enterprise_email": "grace@acme.example",
             "tenant_id": TENANT_ID,
-            "title": "VP Engineering",
-            "department_chain": [dept_eng.clone()],
-            "active": true
+            "status": { "resigned": false, "frozen": false, "guest": false, "registered": true }
         });
         let p_me = json!({
             "id": ME,
@@ -194,10 +214,7 @@ impl GatewayState {
             "union_id": "on_self_100",
             "enterprise_email": "ada@acme.example",
             "tenant_id": TENANT_ID,
-            "title": "Staff Engineer",
-            "manager_id": MANAGER,
-            "department_chain": [dept_eng.clone(), dept_plat.clone()],
-            "active": true
+            "status": { "resigned": false, "frozen": false, "guest": false, "registered": true }
         });
         let p_peer = json!({
             "id": PEER,
@@ -206,26 +223,34 @@ impl GatewayState {
             "union_id": "on_peer_200",
             "enterprise_email": "bob@acme.example",
             "tenant_id": TENANT_ID,
-            "title": "Senior Engineer",
-            "manager_id": ME,
-            "department_chain": [dept_eng.clone(), dept_plat.clone()],
-            "active": true
+            "status": { "resigned": false, "frozen": false, "guest": false, "registered": true }
         });
         let mut org_people = HashMap::new();
         org_people.insert(MANAGER.to_string(), p_mgr.clone());
         org_people.insert(ME.to_string(), p_me.clone());
         org_people.insert(PEER.to_string(), p_peer.clone());
 
+        let mut org_titles = HashMap::new();
+        org_titles.insert(MANAGER.to_string(), "VP Engineering".to_string());
+        org_titles.insert(ME.to_string(), "Staff Engineer".to_string());
+        org_titles.insert(PEER.to_string(), "Senior Engineer".to_string());
+
+        let mut org_managers = HashMap::new();
+        org_managers.insert(ME.to_string(), MANAGER.to_string());
+        org_managers.insert(PEER.to_string(), ME.to_string());
+
+        let mut org_dept_paths = HashMap::new();
+        org_dept_paths.insert(MANAGER.to_string(), vec![dept_eng.clone()]);
+        org_dept_paths.insert(ME.to_string(), vec![dept_eng.clone(), dept_plat.clone()]);
+        org_dept_paths.insert(PEER.to_string(), vec![dept_eng.clone(), dept_plat.clone()]);
+
         let mut org_dept_members = HashMap::new();
         org_dept_members.insert("dept_eng".to_string(), vec![p_mgr, p_me.clone()]);
         org_dept_members.insert("dept_platform".to_string(), vec![p_me, p_peer]);
 
         Self {
-            self_kind: "user".to_string(),
             tenant_id: TENANT_ID.to_string(),
             tenant_name: Some(TENANT_NAME.to_string()),
-            tenant_kind: None,
-            tenant_tag: Some(0),
             self_enterprise_email: Some("ada@acme.example".to_string()),
             features: vec!["im.v1", "changes.v1", "history_time.v1", "media.v1", "recall.v1"]
                 .into_iter()
@@ -237,20 +262,27 @@ impl GatewayState {
                 .collect(),
             write_mode: Some("self".to_string()),
             session: "ok".to_string(),
+            upstream: Some(json!({ "status": "ok" })),
+            saved_scopes: None,
+            saved_write_mode: None,
             chats,
             members,
             members_complete_override: None,
             org_departments,
             org_people,
+            org_titles,
+            org_managers,
+            org_dept_paths,
             org_dept_members,
+            org_dept_pages: HashMap::new(),
             messages: HashMap::new(),
-            cards: HashMap::new(),
-            interaction_acks: Vec::new(),
-            forwards: HashMap::new(),
             media: HashMap::new(),
+            media_get_requests: Vec::new(),
+            upload_faults: VecDeque::new(),
             custom_rpc: HashMap::new(),
             rpc_calls: Vec::new(),
             send_faults: VecDeque::new(),
+            people_batch_faults: VecDeque::new(),
             revoked_self: false,
             subscribers: Vec::new(),
             next_msg: 1,
@@ -260,22 +292,12 @@ impl GatewayState {
         }
     }
 
-    /// Mimics a Feishu App Bot account (`kind = "bot"`, `cards.v1`, `interactions.v1`, full `LiveTurn`).
-    pub fn bot() -> Self {
-        let mut s = Self::full();
-        s.self_kind = "bot".to_string();
-        s.features.push("cards.v1".to_string());
-        s.features.push("interactions.v1".to_string());
-        s
-    }
-
-    /// Mimics a Feishu personal / individual account (`tenant_tag = 2`, no corporate org directory).
+    /// Mimics a personal / unverified Feishu account without a corporate `enterprise_email`
+    /// (even when the gateway announces `org.v1` and grants `people.read`).
     pub fn personal() -> Self {
         let mut s = Self::full();
         s.tenant_id = "indiv-personal-1".to_string();
         s.tenant_name = Some("Ada's Personal Space".to_string());
-        s.tenant_kind = None;
-        s.tenant_tag = Some(2);
         s.self_enterprise_email = None;
         s
     }
@@ -308,12 +330,40 @@ impl GatewayState {
         });
         self.subscribers.retain(|tx| tx.send(frame.clone()).is_ok());
     }
+
+    fn known_user_name(&self, uid: &str) -> Option<&str> {
+        if uid == ME {
+            return Some("Ada");
+        }
+        if let Some(name) = self.org_people.get(uid).and_then(|p| p.get("name")).and_then(Value::as_str) {
+            return Some(name);
+        }
+        self.members
+            .values()
+            .flatten()
+            .find(|m| m.get("id").and_then(Value::as_str) == Some(uid))
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+    }
+
+    fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+    }
+
+    fn has_feature(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
 }
 
 pub struct MockGateway {
     pub addr: SocketAddr,
     pub state: Arc<Mutex<GatewayState>>,
     connections: Arc<AtomicUsize>,
+    active_connections: Arc<AtomicUsize>,
+    max_concurrent_connections: Arc<AtomicUsize>,
+    hello_gen: watch::Sender<u64>,
+    subscribe_gen: watch::Sender<u64>,
+    ws_drop_tx: broadcast::Sender<()>,
     _task: tokio::task::JoinHandle<()>,
 }
 
@@ -321,7 +371,20 @@ impl MockGateway {
     pub async fn start(initial: GatewayState) -> Arc<Self> {
         let state = Arc::new(Mutex::new(initial));
         let connections = Arc::new(AtomicUsize::new(0));
-        let app_state = AppState { state: state.clone(), connections: connections.clone() };
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let max_concurrent_connections = Arc::new(AtomicUsize::new(0));
+        let (hello_gen, _) = watch::channel(0u64);
+        let (subscribe_gen, _) = watch::channel(0u64);
+        let (ws_drop_tx, _) = broadcast::channel(16);
+        let app_state = AppState {
+            state: state.clone(),
+            connections: connections.clone(),
+            active_connections: active_connections.clone(),
+            max_concurrent_connections: max_concurrent_connections.clone(),
+            hello_gen: hello_gen.clone(),
+            subscribe_gen: subscribe_gen.clone(),
+            ws_drop_tx: ws_drop_tx.clone(),
+        };
         let app = Router::new()
             .route("/v0/agent", get(ws_agent))
             .route("/v0/media/{key}", get(http_media_get))
@@ -332,7 +395,17 @@ impl MockGateway {
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Arc::new(Self { addr, state, connections, _task: task })
+        Arc::new(Self {
+            addr,
+            state,
+            connections,
+            active_connections,
+            max_concurrent_connections,
+            hello_gen,
+            subscribe_gen,
+            ws_drop_tx,
+            _task: task,
+        })
     }
 
     pub fn endpoints(&self) -> Endpoints {
@@ -347,8 +420,8 @@ impl MockGateway {
             timing: Timing {
                 health_tick: Duration::from_secs(60),
                 call_timeout: Duration::from_secs(5),
-                reconnect_min: Duration::from_millis(50),
-                reconnect_max: Duration::from_millis(200),
+                reconnect_min: Duration::from_millis(5),
+                reconnect_max: Duration::from_millis(20),
                 hello_wait: Duration::from_secs(5),
                 gateway_idle: Duration::from_secs(60),
             },
@@ -358,6 +431,48 @@ impl MockGateway {
 
     pub fn connection_count(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
+    }
+
+    pub fn max_concurrent_connections(&self) -> usize {
+        self.max_concurrent_connections.load(Ordering::SeqCst)
+    }
+
+    pub fn current_hello_gen(&self) -> u64 {
+        *self.hello_gen.borrow()
+    }
+
+    pub async fn wait_for_hello_gen(&self, after: u64) {
+        let mut rx = self.hello_gen.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while *rx.borrow_and_update() <= after {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for gateway hello handshake");
+    }
+
+    pub fn current_subscribe_gen(&self) -> u64 {
+        *self.subscribe_gen.borrow()
+    }
+
+    pub async fn wait_for_subscribe_gen(&self, after: u64) {
+        let mut rx = self.subscribe_gen.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while *rx.borrow_and_update() <= after {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for gateway changes.subscribe");
+    }
+
+    pub fn drop_active_connections(&self) {
+        let _ = self.ws_drop_tx.send(());
     }
 
     pub fn harness(self: &Arc<Self>) -> GatewayHarness {
@@ -375,6 +490,11 @@ impl Drop for MockGateway {
 struct AppState {
     state: Arc<Mutex<GatewayState>>,
     connections: Arc<AtomicUsize>,
+    active_connections: Arc<AtomicUsize>,
+    max_concurrent_connections: Arc<AtomicUsize>,
+    hello_gen: watch::Sender<u64>,
+    subscribe_gen: watch::Sender<u64>,
+    ws_drop_tx: broadcast::Sender<()>,
 }
 
 fn check_auth(headers: &HeaderMap) -> bool {
@@ -386,10 +506,14 @@ async fn ws_agent(State(app): State<AppState>, headers: HeaderMap, ws: WebSocket
         return StatusCode::UNAUTHORIZED.into_response();
     }
     app.connections.fetch_add(1, Ordering::SeqCst);
-    ws.on_upgrade(move |socket| serve_ws(socket, app.state))
+    ws.on_upgrade(move |socket| serve_ws(socket, app))
 }
 
-async fn serve_ws(socket: WebSocket, state: Arc<Mutex<GatewayState>>) {
+async fn serve_ws(socket: WebSocket, app: AppState) {
+    let cur = app.active_connections.fetch_add(1, Ordering::SeqCst) + 1;
+    app.max_concurrent_connections.fetch_max(cur, Ordering::SeqCst);
+    let mut drop_rx = app.ws_drop_tx.subscribe();
+
     let (mut sink, mut stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
@@ -400,35 +524,55 @@ async fn serve_ws(socket: WebSocket, state: Arc<Mutex<GatewayState>>) {
         }
     });
 
-    while let Some(Ok(msg)) = stream.next().await {
-        let WsMsg::Text(txt) = msg else { continue };
-        let Ok(req) = serde_json::from_str::<Value>(&txt) else { continue };
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    loop {
+        tokio::select! {
+            _ = drop_rx.recv() => break,
+            next = stream.next() => {
+                let Some(Ok(msg)) = next else { break };
+                let WsMsg::Text(txt) = msg else { continue };
+                let Ok(req) = serde_json::from_str::<Value>(&txt) else { continue };
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let reply = handle_rpc(&state, method, params, &out_tx).await;
-        let frame = match reply {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err }),
-        };
-        if out_tx.send(frame).is_err() {
-            break;
+                let reply = handle_rpc(&app.state, method, params, &out_tx).await;
+                let ok = reply.is_ok();
+                let frame = match reply {
+                    Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err }),
+                };
+                if out_tx.send(frame).is_err() {
+                    break;
+                }
+                if ok && method == "hello" {
+                    app.hello_gen.send_modify(|n| *n += 1);
+                } else if ok && method == "changes.subscribe" {
+                    app.subscribe_gen.send_modify(|n| *n += 1);
+                }
+            }
         }
     }
     writer.abort();
+    app.active_connections.fetch_sub(1, Ordering::SeqCst);
 }
 
-fn gw_rpc_err(code: &str, retry_after_ms: Option<u64>, scope: Option<&str>) -> Value {
+fn gw_rpc_err(code: &str, retry_after_ms: Option<u64>, lark_code: Option<i64>, field: Option<&str>) -> Value {
     let mut data = serde_json::Map::new();
     data.insert("code".into(), json!(code));
     if let Some(ms) = retry_after_ms {
         data.insert("retry_after_ms".into(), json!(ms));
     }
-    if let Some(sc) = scope {
-        data.insert("scope".into(), json!(sc));
+    if let Some(lc) = lark_code {
+        data.insert("lark_code".into(), json!(lc));
+    }
+    if let Some(f) = field {
+        data.insert("field".into(), json!(f));
     }
     json!({ "code": -32000, "message": code, "data": data })
+}
+
+fn fault_to_rpc_err(fault: &GatewayFault) -> Value {
+    gw_rpc_err(&fault.code, fault.retry_after_ms, fault.lark_code, fault.field.as_deref())
 }
 
 // ---------------------------------------------------------------------------
@@ -575,21 +719,6 @@ pub struct StrictMessagesSend {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StrictBotCardSend {
-    pub chat: String,
-    #[serde(default)]
-    pub thread: Option<String>,
-    #[serde(default)]
-    pub reply_to: Option<String>,
-    pub card: Value,
-    pub msg_type: String,
-    pub idempotency_key: String,
-    #[serde(default)]
-    pub expected_sender: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StrictMessagesReply {
     #[serde(default)]
     pub message: String,
@@ -609,24 +738,6 @@ pub struct StrictMessagesReply {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StrictBotCardReply {
-    #[serde(default)]
-    pub message: String,
-    #[serde(default)]
-    pub in_thread: bool,
-    #[serde(default)]
-    pub thread: Option<String>,
-    #[serde(default)]
-    pub reply_to: Option<String>,
-    pub card: Value,
-    pub msg_type: String,
-    pub idempotency_key: String,
-    #[serde(default)]
-    pub expected_sender: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StrictMessagesEdit {
     pub message: String,
     pub content: StrictOutboundContent,
@@ -634,14 +745,6 @@ pub struct StrictMessagesEdit {
     pub mentions: Vec<StrictMention>,
     #[serde(default)]
     pub expected_sender: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StrictBotCardEdit {
-    pub message: String,
-    pub card: Value,
-    pub msg_type: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -721,6 +824,7 @@ fn parse_strict<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, Valu
 }
 
 fn validate_strict_outgoing(
+    st: &GatewayState,
     content: &StrictOutboundContent,
     mentions: &[StrictMention],
     edit_only: bool,
@@ -728,17 +832,35 @@ fn validate_strict_outgoing(
     match content {
         StrictOutboundContent::Text { text } => {
             if text.is_empty() {
-                return Err(gw_rpc_err("invalid", None, None));
+                return Err(gw_rpc_err("invalid", None, None, Some("content")));
             }
         }
         StrictOutboundContent::Post { markdown, attachments, .. } => {
             if markdown.is_empty() || !attachments.is_empty() {
-                return Err(gw_rpc_err("invalid", None, None));
+                return Err(gw_rpc_err("invalid", None, None, Some("content")));
             }
         }
         StrictOutboundContent::Image { .. } | StrictOutboundContent::File { .. } => {
             if edit_only || !mentions.is_empty() {
-                return Err(gw_rpc_err("invalid", None, None));
+                return Err(gw_rpc_err("invalid", None, None, Some("content")));
+            }
+        }
+    }
+    // Mirror `openlark-gateway/src/methods/im.rs::resolve_mentions`: when caller passes
+    // `Mention.name`, it must match the authoritative Lark user display name; omitting `name`
+    // lets the gateway resolve it cleanly.
+    for m in mentions {
+        if m.user.trim().is_empty() {
+            return Err(gw_rpc_err("invalid", None, None, Some("mentions")));
+        }
+        if let Some(given) = m.name.as_deref() {
+            if given.trim().is_empty() {
+                return Err(gw_rpc_err("invalid", None, None, Some("mentions")));
+            }
+            if let Some(canonical) = st.known_user_name(&m.user)
+                && given != canonical
+            {
+                return Err(gw_rpc_err("invalid", None, None, Some("mentions")));
             }
         }
     }
@@ -776,9 +898,21 @@ fn strict_content_to_wire(content: &StrictOutboundContent) -> Value {
 
 fn check_idempotency_key(key: &str) -> Result<(), Value> {
     if key.is_empty() || key.len() > 64 || !key.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(gw_rpc_err("invalid", None, None));
+        return Err(gw_rpc_err("invalid", None, None, Some("idempotency_key")));
     }
     Ok(())
+}
+
+fn kind_permitted(st: &GatewayState, kind: StrictChangeKind) -> bool {
+    match kind {
+        StrictChangeKind::Message | StrictChangeKind::Reaction => st.has_scope("messages.read"),
+        StrictChangeKind::Chat => st.has_scope("chats.read"),
+        StrictChangeKind::Calendar => st.has_scope("calendar.read"),
+        StrictChangeKind::Meeting => st.has_scope("meetings.read"),
+        StrictChangeKind::Person => st.has_scope("people.read"),
+        StrictChangeKind::Team => st.has_scope("org.read"),
+        StrictChangeKind::Gap => true,
+    }
 }
 
 async fn handle_rpc(
@@ -795,48 +929,75 @@ async fn handle_rpc(
     }
 
     match method {
-        "hello" => Ok(json!({
-            "protocol": "openlark/0",
-            "account": {
-                "user": {
-                    "id": ME,
-                    "name": "Ada",
-                    "union_id": "on_self_100",
-                    "enterprise_email": st.self_enterprise_email,
-                    "kind": st.self_kind,
+        "hello" => {
+            let mut res = json!({
+                "protocol": "openlark/0",
+                "gateway": { "version": "0.1.0" },
+                "account": {
+                    "user": {
+                        "id": ME,
+                        "name": "Ada",
+                        "union_id": "on_self_100",
+                        "enterprise_email": st.self_enterprise_email,
+                        "kind": "user",
+                    },
+                    "tenant": {
+                        "id": st.tenant_id,
+                        "name": st.tenant_name,
+                    },
+                    "session": st.session,
                 },
-                "tenant": {
-                    "id": st.tenant_id,
-                    "name": st.tenant_name,
-                    "kind": st.tenant_kind,
-                    "tenant_tag": st.tenant_tag,
+                "scopes": st.scopes,
+                "features": st.features,
+                "limits": {
+                    "max_frame_bytes": 1_048_576,
+                    "max_batch": 500,
+                    "retention_ms": 604_800_000,
                 },
-                "session": st.session,
-            },
-            "scopes": st.scopes,
-            "features": st.features,
-            "write_mode": st.write_mode,
-        })),
+                "write_mode": st.write_mode,
+            });
+            if let Some(up) = st.upstream.clone() {
+                res["upstream"] = up;
+            }
+            Ok(res)
+        }
         "me.get" => Ok(json!({
             "user": {
                 "id": ME,
                 "name": "Ada",
                 "union_id": "on_self_100",
                 "enterprise_email": st.self_enterprise_email,
-                "kind": st.self_kind,
+                "kind": "user",
             },
             "tenant": {
                 "id": st.tenant_id,
                 "name": st.tenant_name,
-                "kind": st.tenant_kind,
-                "tenant_tag": st.tenant_tag,
             },
         })),
-        "push.status" => Ok(json!({ "connected": true })),
+        "push.status" => {
+            let up_status = st.upstream.as_ref().and_then(|u| u.get("status")).and_then(Value::as_str).unwrap_or("ok");
+            let up_reason = st.upstream.as_ref().and_then(|u| u.get("reason")).and_then(Value::as_str);
+            let mut res = json!({
+                "connected": up_status == "ok",
+                "status": up_status,
+                "connects": 1,
+                "packets": 0,
+            });
+            if let Some(r) = up_reason {
+                res["reason"] = json!(r);
+            }
+            Ok(res)
+        }
         "changes.subscribe" => {
             let p: StrictChangesSubscribe = parse_strict(params)?;
             if p.after.is_some() && p.from_head {
-                return Err(gw_rpc_err("invalid", None, None));
+                return Err(gw_rpc_err("invalid", None, None, Some("from_head")));
+            }
+            // Enforce real `openlark-gateway/src/sync/deliver.rs::allowed_kinds` scope contract.
+            for kind in &p.kinds {
+                if !kind_permitted(&st, *kind) {
+                    return Err(gw_rpc_err("scope", None, None, None));
+                }
             }
             st.subscribers.push(out_tx.clone());
             let head = st.next_seq.saturating_sub(1);
@@ -844,12 +1005,12 @@ async fn handle_rpc(
         }
         "chats.get" => {
             let p: StrictChatsGet = parse_strict(params)?;
-            st.chats.get(&p.chat).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None))
+            st.chats.get(&p.chat).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None, None))
         }
         "chats.list" => {
             let p: StrictChatsList = parse_strict(params)?;
             if p.limit.is_some_and(|l| l == 0 || l > 100) {
-                return Err(gw_rpc_err("invalid", None, None));
+                return Err(gw_rpc_err("invalid", None, None, Some("limit")));
             }
             let mut all: Vec<Value> = st.chats.values().cloned().collect();
             all.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
@@ -873,9 +1034,9 @@ async fn handle_rpc(
         "chats.members" => {
             let p: StrictChatsMembers = parse_strict(params)?;
             if p.limit.is_some_and(|l| l == 0 || l > 200) {
-                return Err(gw_rpc_err("invalid", None, None));
+                return Err(gw_rpc_err("invalid", None, None, Some("limit")));
             }
-            let all = st.members.get(&p.chat).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None))?;
+            let all = st.members.get(&p.chat).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None, None))?;
             let start = p
                 .cursor
                 .as_deref()
@@ -898,6 +1059,9 @@ async fn handle_rpc(
             Ok(Value::Object(out))
         }
         "people.batch" => {
+            if let Some(fault) = st.people_batch_faults.pop_front() {
+                return Err(fault_to_rpc_err(&fault));
+            }
             let p: StrictPeopleBatch = parse_strict(params)?;
             let mut people = Vec::new();
             for uid in &p.users {
@@ -912,35 +1076,47 @@ async fn handle_rpc(
         }
         "people.get" => {
             let p: StrictPeopleGet = parse_strict(params)?;
-            let person = st.org_people.get(&p.user).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None))?;
-            let manager = person.get("manager_id").cloned().unwrap_or(Value::Null);
-            let chain = person.get("department_chain").cloned().unwrap_or_else(|| json!([]));
-            Ok(json!({
+            let person =
+                st.org_people.get(&p.user).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None, None))?;
+            let manager = st.org_managers.get(&p.user).cloned();
+            let nodes: Vec<Value> = st
+                .org_dept_paths
+                .get(&p.user)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| json!({ "id": d["id"], "name": d["name"] }))
+                .collect();
+            let mut res = json!({
                 "person": person,
                 "profile": "ok",
-                "manager": manager,
-                "title": person.get("title").cloned().unwrap_or(Value::Null),
-                "departments": { "state": "ok", "paths": [{ "accessible": true, "nodes": chain }] }
-            }))
+                "departments": { "state": "ok", "paths": [{ "accessible": true, "nodes": nodes }] }
+            });
+            if let Some(mgr) = manager {
+                res["manager"] = json!(mgr);
+            }
+            Ok(res)
         }
         "people.search" => {
             let p: StrictPeopleSearch = parse_strict(params)?;
             if p.limit.is_some_and(|l| l == 0 || l > 50) {
-                return Err(gw_rpc_err("invalid", None, None));
+                return Err(gw_rpc_err("invalid", None, None, Some("limit")));
             }
             let q = p.query.to_ascii_lowercase();
             let limit = p.limit.unwrap_or(20) as usize;
             let mut items: Vec<Value> = st
                 .org_people
-                .values()
-                .filter(|person| {
+                .iter()
+                .filter(|(uid, person)| {
                     person.get("name").and_then(Value::as_str).is_some_and(|n| n.to_ascii_lowercase().contains(&q))
-                        || person
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .is_some_and(|t| t.to_ascii_lowercase().contains(&q))
+                        || st.org_titles.get(*uid).is_some_and(|t| t.to_ascii_lowercase().contains(&q))
                 })
-                .map(|person| json!({ "user": person }))
+                .map(|(_, person)| {
+                    // Real `openlark-protocol::org::PersonHit` carries `user: User` (no `status` field).
+                    let mut user_obj = person.as_object().cloned().unwrap_or_default();
+                    user_obj.remove("status");
+                    json!({ "user": Value::Object(user_obj) })
+                })
                 .collect();
             items.sort_by(|a, b| a["user"]["id"].as_str().cmp(&b["user"]["id"].as_str()));
             items.truncate(limit);
@@ -960,44 +1136,59 @@ async fn handle_rpc(
         "org.department" => {
             let p: StrictOrgDepartment = parse_strict(params)?;
             if p.limit.is_some_and(|l| l == 0 || l > 100) {
-                return Err(gw_rpc_err("invalid", None, None));
+                return Err(gw_rpc_err("invalid", None, None, Some("limit")));
             }
-            let sub_departments: Vec<Value> = st
-                .org_departments
-                .iter()
-                .filter(|d| {
-                    d.get("parent").or_else(|| d.get("parent_id")).and_then(Value::as_str)
-                        == Some(p.department.as_str())
-                })
-                .cloned()
-                .collect();
-            let members = st.org_dept_members.get(&p.department).cloned().unwrap_or_default();
             let dept = st
                 .org_departments
                 .iter()
                 .find(|d| d.get("id").and_then(Value::as_str) == Some(p.department.as_str()))
                 .cloned()
                 .unwrap_or_else(|| json!({ "id": p.department }));
-            Ok(json!({
+            if let Some(fixture) = st.org_dept_pages.get(&(p.department.clone(), p.cursor.clone())).cloned() {
+                let mut res = json!({
+                    "state": "ok",
+                    "department": dept,
+                    "sub_departments": fixture.sub_departments,
+                    "members": fixture.members,
+                });
+                if let Some(cur) = fixture.cursor {
+                    res["cursor"] = json!(cur);
+                }
+                return Ok(res);
+            }
+            let all_subs: Vec<Value> = st
+                .org_departments
+                .iter()
+                .filter(|d| d.get("parent").and_then(Value::as_str) == Some(p.department.as_str()))
+                .cloned()
+                .collect();
+            let all_members = st.org_dept_members.get(&p.department).cloned().unwrap_or_default();
+            let offset = p.cursor.as_deref().and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
+            let limit = p.limit.unwrap_or(50) as usize;
+            let sub_end = (offset + limit).min(all_subs.len());
+            let subs = if offset < all_subs.len() { all_subs[offset..sub_end].to_vec() } else { Vec::new() };
+            let mem_end = (offset + limit).min(all_members.len());
+            let members = if offset < all_members.len() { all_members[offset..mem_end].to_vec() } else { Vec::new() };
+            let has_more = sub_end < all_subs.len() || mem_end < all_members.len();
+            let mut res = json!({
                 "state": "ok",
                 "department": dept,
-                "sub_departments": sub_departments,
-                "members": members
-            }))
+                "sub_departments": subs,
+                "members": members,
+            });
+            if has_more {
+                res["cursor"] = json!((offset + limit).to_string());
+            }
+            Ok(res)
         }
         "org.report_line" => {
             let p: StrictUserParams = parse_strict(params)?;
             let mut chain = Vec::new();
-            let mut cur = st
-                .org_people
-                .get(&p.user)
-                .and_then(|person| person.get("manager_id"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let mut cur = st.org_managers.get(&p.user).cloned();
             while let Some(mid) = cur {
                 if let Some(mgr) = st.org_people.get(&mid) {
                     chain.push(json!({ "person": mgr }));
-                    cur = mgr.get("manager_id").and_then(Value::as_str).map(str::to_string);
+                    cur = st.org_managers.get(&mid).cloned();
                 } else {
                     break;
                 }
@@ -1007,10 +1198,12 @@ async fn handle_rpc(
         "org.reports" => {
             let p: StrictOrgReports = parse_strict(params)?;
             let mut items: Vec<Value> = st
-                .org_people
-                .values()
-                .filter(|person| person.get("manager_id").and_then(Value::as_str) == Some(p.user.as_str()))
-                .map(|person| json!({ "person": person, "kind": "direct" }))
+                .org_managers
+                .iter()
+                .filter(|(_, mgr_id)| mgr_id.as_str() == p.user.as_str())
+                .filter_map(|(uid, _)| {
+                    st.org_people.get(uid).map(|person| json!({ "person": person, "kind": "direct" }))
+                })
                 .collect();
             items.sort_by(|a, b| a["person"]["id"].as_str().cmp(&b["person"]["id"].as_str()));
             let count = items.len() as i64;
@@ -1023,17 +1216,17 @@ async fn handle_rpc(
         }
         "messages.get" => {
             let p: StrictMessagesGet = parse_strict(params)?;
-            st.messages.get(&p.message).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None))
+            st.messages.get(&p.message).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None, None))
         }
         "messages.history" => {
             let p: StrictMessagesHistory = parse_strict(params)?;
             if p.limit.is_some_and(|l| l == 0 || l > 100) {
-                return Err(gw_rpc_err("invalid", None, None));
+                return Err(gw_rpc_err("invalid", None, None, Some("limit")));
             }
             let mode_count =
                 usize::from(p.before.is_some()) + usize::from(p.after.is_some()) + usize::from(p.at_ms.is_some());
             if mode_count > 1 || (p.at_direction.is_some() && p.at_ms.is_none()) || p.at_ms.is_some_and(|ms| ms < 0) {
-                return Err(gw_rpc_err("invalid", None, None));
+                return Err(gw_rpc_err("invalid", None, None, Some("at_ms")));
             }
             let mut all: Vec<Value> = st
                 .messages
@@ -1056,7 +1249,7 @@ async fn handle_rpc(
             let parse_cursor = |raw: &str| -> Result<usize, Value> {
                 raw.strip_prefix(prefix)
                     .and_then(|s| s.parse::<usize>().ok())
-                    .ok_or_else(|| gw_rpc_err("invalid", None, None))
+                    .ok_or_else(|| gw_rpc_err("invalid", None, None, Some("cursor")))
             };
             let (start, end) = if let Some(after) = p.after.as_deref() {
                 let idx = parse_cursor(after)?;
@@ -1094,10 +1287,6 @@ async fn handle_rpc(
             }
             Ok(Value::Object(out))
         }
-        "messages.expand_forward" => {
-            let key = params.get("expand_ref").and_then(Value::as_str).unwrap_or("");
-            st.forwards.get(key).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None))
-        }
         "search.messages" => {
             let q = params.get("query").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
             let chat = params.get("chat").and_then(Value::as_str);
@@ -1125,67 +1314,29 @@ async fn handle_rpc(
         }
         "messages.send" => {
             if let Some(fault) = st.send_faults.pop_front() {
-                return Err(gw_rpc_err(&fault.code, fault.retry_after_ms, fault.scope.as_deref()));
+                return Err(fault_to_rpc_err(&fault));
             }
-            let is_card = params.get("card").is_some();
-            let (chat, thread, parent, content, card_val, expected_sender, idempotency_key) = if is_card {
-                let p: StrictBotCardSend = parse_strict(params)?;
-                let summary = p
-                    .card
-                    .get("config")
-                    .and_then(|c| c.get("summary"))
-                    .and_then(|s| s.get("content"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Interactive card")
-                    .to_string();
-                let title = p
-                    .card
-                    .get("header")
-                    .and_then(|h| h.get("title"))
-                    .and_then(|t| t.get("content"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let content = json!({
-                    "type": "card",
-                    "title": title,
-                    "markdown": summary,
-                    "summary": summary,
-                    "raw": p.card,
-                    "schema": "2.0",
-                    "actions": {}
-                });
-                (p.chat, p.thread, p.reply_to, content, Some(p.card), p.expected_sender, p.idempotency_key)
-            } else {
-                let p: StrictMessagesSend = parse_strict(params)?;
-                validate_strict_outgoing(&p.content, &p.mentions, false)?;
-                (
-                    p.chat,
-                    p.thread,
-                    p.reply_to,
-                    strict_content_to_wire(&p.content),
-                    None,
-                    p.expected_sender,
-                    p.idempotency_key,
-                )
-            };
-            check_idempotency_key(&idempotency_key)?;
-            if let Some(exp) = expected_sender.as_deref()
+            let p: StrictMessagesSend = parse_strict(params)?;
+            if !st.has_feature("outbound_rich.v1") && (p.thread.is_some() || p.reply_to.is_some()) {
+                return Err(gw_rpc_err("invalid", None, None, Some("thread")));
+            }
+            validate_strict_outgoing(&st, &p.content, &p.mentions, false)?;
+            check_idempotency_key(&p.idempotency_key)?;
+            if let Some(exp) = p.expected_sender.as_deref()
                 && exp != ME
             {
-                return Err(gw_rpc_err("sender_changed", None, None));
+                return Err(gw_rpc_err("sender_changed", None, None, None));
             }
+            let content = strict_content_to_wire(&p.content);
             let id = st.alloc_msg_id();
             let ts = st.alloc_ts();
-            if let Some(card) = card_val {
-                st.cards.insert(id.clone(), card);
-            }
             let msg = json!({
                 "id": id,
                 "om": format!("om_open_{id}"),
-                "chat": chat,
-                "thread": thread,
-                "parent": parent,
-                "sender": { "id": ME, "name": "Ada", "kind": st.self_kind },
+                "chat": p.chat,
+                "thread": p.thread,
+                "parent": p.reply_to,
+                "sender": { "id": ME, "name": "Ada", "kind": "user" },
                 "created_ms": ts,
                 "content": content,
             });
@@ -1193,7 +1344,7 @@ async fn handle_rpc(
             st.broadcast_change(json!({
                 "kind": "message",
                 "op": "upsert",
-                "chat": chat,
+                "chat": p.chat,
                 "mine": true,
                 "at_ms": ts,
                 "message": msg,
@@ -1202,82 +1353,35 @@ async fn handle_rpc(
         }
         "messages.reply" => {
             if let Some(fault) = st.send_faults.pop_front() {
-                return Err(gw_rpc_err(&fault.code, fault.retry_after_ms, fault.scope.as_deref()));
+                return Err(fault_to_rpc_err(&fault));
             }
-            let is_card = params.get("card").is_some();
-            let (
-                msg_param,
-                in_thread,
-                thread_param,
-                reply_to_param,
-                content,
-                card_val,
-                expected_sender,
-                idempotency_key,
-            ) = if is_card {
-                let p: StrictBotCardReply = parse_strict(params)?;
-                let summary = p
-                    .card
-                    .get("config")
-                    .and_then(|c| c.get("summary"))
-                    .and_then(|s| s.get("content"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Interactive card")
-                    .to_string();
-                let content = json!({
-                    "type": "card",
-                    "markdown": summary,
-                    "summary": summary,
-                    "raw": p.card,
-                    "schema": "2.0",
-                    "actions": {}
-                });
-                (
-                    p.message,
-                    p.in_thread,
-                    p.thread,
-                    p.reply_to,
-                    content,
-                    Some(p.card),
-                    p.expected_sender,
-                    p.idempotency_key,
-                )
-            } else {
-                let p: StrictMessagesReply = parse_strict(params)?;
-                validate_strict_outgoing(&p.content, &p.mentions, false)?;
-                (
-                    p.message,
-                    p.in_thread,
-                    p.thread,
-                    p.reply_to,
-                    strict_content_to_wire(&p.content),
-                    None,
-                    p.expected_sender,
-                    p.idempotency_key,
-                )
-            };
-            check_idempotency_key(&idempotency_key)?;
-            if let Some(exp) = expected_sender.as_deref()
+            let p: StrictMessagesReply = parse_strict(params)?;
+            if !st.has_feature("outbound_rich.v1") && (p.thread.is_some() || p.reply_to.is_some()) {
+                return Err(gw_rpc_err("invalid", None, None, Some("thread")));
+            }
+            validate_strict_outgoing(&st, &p.content, &p.mentions, false)?;
+            check_idempotency_key(&p.idempotency_key)?;
+            if let Some(exp) = p.expected_sender.as_deref()
                 && exp != ME
             {
-                return Err(gw_rpc_err("sender_changed", None, None));
+                return Err(gw_rpc_err("sender_changed", None, None, None));
             }
-            let msg_opt = (!msg_param.is_empty()).then_some(msg_param);
-            if let (Some(m), Some(r)) = (msg_opt.as_deref(), reply_to_param.as_deref())
+            let msg_opt = (!p.message.is_empty()).then_some(p.message);
+            if let (Some(m), Some(r)) = (msg_opt.as_deref(), p.reply_to.as_deref())
                 && m != r
             {
-                return Err(gw_rpc_err("invalid", None, None));
+                return Err(gw_rpc_err("invalid", None, None, Some("reply_to")));
             }
-            let quote_param = reply_to_param.or(msg_opt);
-            if quote_param.is_none() && thread_param.is_none() {
-                return Err(gw_rpc_err("invalid", None, None));
+            let quote_param = p.reply_to.or(msg_opt);
+            if quote_param.is_none() && p.thread.is_none() {
+                return Err(gw_rpc_err("invalid", None, None, Some("message")));
             }
             let chat = quote_param
                 .as_deref()
                 .and_then(|id| st.messages.get(id))
                 .and_then(|m| m["chat"].as_str())
                 .or_else(|| {
-                    thread_param.as_deref().and_then(|t| {
+                    p.thread.as_deref().and_then(|t| {
                         st.messages
                             .get(t)
                             .or_else(|| st.messages.values().find(|m| m["thread"].as_str() == Some(t)))
@@ -1287,20 +1391,18 @@ async fn handle_rpc(
                 .unwrap_or(SPACE_ID)
                 .to_string();
             let thread =
-                thread_param.or_else(|| if in_thread { quote_param.as_ref().map(|m| format!("th_{m}")) } else { None });
+                p.thread.or_else(|| if p.in_thread { quote_param.as_ref().map(|m| format!("th_{m}")) } else { None });
             let parent = quote_param;
+            let content = strict_content_to_wire(&p.content);
             let id = st.alloc_msg_id();
             let ts = st.alloc_ts();
-            if let Some(card) = card_val {
-                st.cards.insert(id.clone(), card);
-            }
             let msg = json!({
                 "id": id,
                 "om": format!("om_open_{id}"),
                 "chat": chat,
                 "thread": thread,
                 "parent": parent,
-                "sender": { "id": ME, "name": "Ada", "kind": st.self_kind },
+                "sender": { "id": ME, "name": "Ada", "kind": "user" },
                 "created_ms": ts,
                 "content": content,
             });
@@ -1316,74 +1418,45 @@ async fn handle_rpc(
             Ok(msg)
         }
         "messages.edit" => {
-            let is_card = params.get("card").is_some();
-            let (id, new_content, card_val, expected_sender) = if is_card {
-                let p: StrictBotCardEdit = parse_strict(params)?;
-                let summary = p
-                    .card
-                    .get("config")
-                    .and_then(|c| c.get("summary"))
-                    .and_then(|s| s.get("content"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Interactive card")
-                    .to_string();
-                let content = json!({
-                    "type": "card",
-                    "markdown": summary,
-                    "summary": summary,
-                    "raw": p.card,
-                    "schema": "2.0",
-                    "actions": {}
-                });
-                (p.message, content, Some(p.card), None)
-            } else {
-                let p: StrictMessagesEdit = parse_strict(params)?;
-                validate_strict_outgoing(&p.content, &p.mentions, true)?;
-                (p.message, strict_content_to_wire(&p.content), None, p.expected_sender)
-            };
-            if let Some(exp) = expected_sender.as_deref()
+            let p: StrictMessagesEdit = parse_strict(params)?;
+            if !st.has_feature("outbound_rich.v1") && p.expected_sender.is_some() {
+                return Err(gw_rpc_err("invalid", None, None, Some("expected_sender")));
+            }
+            validate_strict_outgoing(&st, &p.content, &p.mentions, true)?;
+            if let Some(exp) = p.expected_sender.as_deref()
                 && exp != ME
             {
-                return Err(gw_rpc_err("sender_changed", None, None));
+                return Err(gw_rpc_err("sender_changed", None, None, None));
             }
             let edited_ms = st.alloc_ts();
-            if !st.messages.contains_key(&id) {
-                return Err(gw_rpc_err("message_not_found", None, None));
+            if !st.messages.contains_key(&p.message) {
+                return Err(gw_rpc_err("not_found", None, None, None));
             }
-            if let Some(card) = card_val {
-                st.cards.insert(id.clone(), card);
-            }
-            let msg = st.messages.get_mut(&id).unwrap();
+            let new_content = strict_content_to_wire(&p.content);
+            let msg = st.messages.get_mut(&p.message).unwrap();
             msg["content"] = new_content;
             msg["edited_ms"] = json!(edited_ms);
             Ok(msg.clone())
         }
-        "interactions.ack" => {
-            let id = params.get("interaction_id").and_then(Value::as_str).unwrap_or("").to_string();
-            st.interaction_acks.push((id, params));
-            Ok(json!({ "ok": true }))
-        }
         "messages.recall" => {
             let p: StrictMessagesRecall = parse_strict(params)?;
-            let deleted_ms = st.alloc_ts();
             let Some(msg) = st.messages.get_mut(&p.message) else {
-                return Err(gw_rpc_err("message_not_found", None, None));
+                return Err(gw_rpc_err("not_found", None, None, None));
             };
             msg["recalled"] = json!(true);
-            msg["deleted_ms"] = json!(deleted_ms);
             Ok(json!({}))
         }
         "reactions.add" => {
             let p: StrictReactionParams = parse_strict(params)?;
             if p.message.is_empty() || p.emoji.is_empty() {
-                return Err(gw_rpc_err("invalid", None, None));
+                return Err(gw_rpc_err("invalid", None, None, Some("emoji")));
             }
             Ok(json!({ "reaction": p.emoji, "count": 1 }))
         }
         "reactions.remove" => {
             let p: StrictReactionParams = parse_strict(params)?;
             if p.message.is_empty() || p.emoji.is_empty() {
-                return Err(gw_rpc_err("invalid", None, None));
+                return Err(gw_rpc_err("invalid", None, None, Some("emoji")));
             }
             Ok(json!({ "reaction": p.emoji, "count": 0 }))
         }
@@ -1391,7 +1464,7 @@ async fn handle_rpc(
             st.revoked_self = true;
             Ok(json!({ "revoked": true }))
         }
-        _ => Err(gw_rpc_err("unsupported", None, None)),
+        _ => Err(gw_rpc_err("unsupported", None, None, None)),
     }
 }
 
@@ -1399,7 +1472,8 @@ async fn http_media_get(State(app): State<AppState>, AxumPath(key): AxumPath<Str
     if !check_auth(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let st = app.state.lock().await;
+    let mut st = app.state.lock().await;
+    st.media_get_requests.push(key.clone());
     match st.media.get(&key) {
         Some(item) => (StatusCode::OK, [("content-type", item.mime.clone())], item.bytes.clone()).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -1415,13 +1489,28 @@ async fn http_media_upload(
     if !check_auth(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let mut st = app.state.lock().await;
+    if let Some(fault) = st.upload_faults.pop_front() {
+        let mut resp = (fault.status, axum::Json(fault.body)).into_response();
+        if let Some(secs) = fault.retry_after_secs
+            && let Ok(hv) = HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut().insert(header::RETRY_AFTER, hv);
+        }
+        return resp;
+    }
+    if !st.has_scope("messages.send") {
+        return (StatusCode::FORBIDDEN, axum::Json(gw_rpc_err("scope", None, None, None))).into_response();
+    }
     let Some(name) = query.get("name").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-        return (StatusCode::BAD_REQUEST, axum::Json(gw_rpc_err("invalid", None, None))).into_response();
+        return (StatusCode::BAD_REQUEST, axum::Json(gw_rpc_err("invalid", None, None, Some("name")))).into_response();
     };
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, axum::Json(gw_rpc_err("invalid", None, None, Some("body")))).into_response();
+    }
     let mime =
         headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
     let is_image = mime.starts_with("image/");
-    let mut st = app.state.lock().await;
     let idx = st.next_media;
     st.next_media += 1;
     let key = if is_image { format!("u.i.up_{idx}") } else { format!("u.f.up_{idx}") };
@@ -1440,13 +1529,12 @@ async fn http_media_upload(
         .into_response()
 }
 
-/// Side-channel `ConformanceHarness` driving `MockGateway` with realistic Feishu payloads.
+/// Side-channel `ConformanceHarness` driving `MockGateway` with authentic `openlark-protocol` payloads.
 pub struct GatewayHarness {
     gw: Arc<MockGateway>,
 }
 
 fn content_to_gw_payload(content: &MessageContent) -> (Value, Vec<Value>) {
-    // Convert channel.v2 test stimuli into realistic Feishu gateway payloads to prove real translation!
     if let Some(ContentBlock::Card { card }) = content.blocks.first() {
         let title = card.header.as_ref().map(|h| h.title.clone());
         let raw_header = card.header.as_ref().map(|h| {
@@ -1499,20 +1587,23 @@ fn content_to_gw_payload(content: &MessageContent) -> (Value, Vec<Value>) {
                 },
                 "schema": "2.0",
                 "actions": actions,
-                "native_url": content.provenance.native_url,
             }),
             Vec::new(),
         );
     }
 
     if let Some(ContentBlock::Unsupported { unsupported }) = content.blocks.first() {
+        let summary = match (unsupported.title.as_deref(), unsupported.summary.as_deref()) {
+            (Some(t), Some(s)) => format!("{t}: {s}"),
+            (Some(t), None) => t.to_string(),
+            (None, Some(s)) => s.to_string(),
+            (None, None) => unsupported.platform_type.clone(),
+        };
         return (
             json!({
                 "type": "other",
                 "lark_type": unsupported.platform_type,
-                "title": unsupported.title,
-                "summary": unsupported.summary,
-                "native_url": unsupported.native_url,
+                "summary": summary,
             }),
             Vec::new(),
         );
@@ -1520,7 +1611,7 @@ fn content_to_gw_payload(content: &MessageContent) -> (Value, Vec<Value>) {
 
     let atts = content.attachments();
     if !atts.is_empty() {
-        let images: Vec<Value> = atts
+        let attachments: Vec<Value> = atts
             .iter()
             .map(|a| {
                 json!({
@@ -1538,13 +1629,13 @@ fn content_to_gw_payload(content: &MessageContent) -> (Value, Vec<Value>) {
             json!({
                 "type": "post",
                 "markdown": content.plain_fallback,
-                "images": images,
+                "attachments": attachments,
             }),
             Vec::new(),
         );
     }
 
-    // Check if any paragraph contains mentions -> emit authentic Feishu `@_user_1` + mentions array!
+    // Emit authentic `openlark-protocol` `@Name` + `mentions: [{ user, name }]`.
     let mut mentions = Vec::new();
     let mut text = String::new();
     let mut has_mention = false;
@@ -1555,13 +1646,13 @@ fn content_to_gw_payload(content: &MessageContent) -> (Value, Vec<Value>) {
                     InlineNode::Text { text: t } => text.push_str(t),
                     InlineNode::Mention { target: MentionTarget::User { principal, .. } } => {
                         has_mention = true;
-                        let key = format!("@_user_{}", mentions.len() + 1);
+                        let label = principal.readable_label().to_string();
                         mentions.push(json!({
                             "user": principal.id.as_str(),
-                            "name": principal.readable_label(),
-                            "key": key,
+                            "name": label,
                         }));
-                        text.push_str(&key);
+                        text.push('@');
+                        text.push_str(&label);
                     }
                     _ => {}
                 }
@@ -1659,16 +1750,10 @@ impl ConformanceHarness for GatewayHarness {
         }));
     }
 
-    async fn inject_peer_delete(&self, target: MessageLocator, reason: DeleteReason) {
+    async fn inject_peer_delete(&self, target: MessageLocator, _reason: DeleteReason) {
         let mut st = self.gw.state.lock().await;
         let ts = st.alloc_ts();
         let id = target.source_id.as_ref().map(|s| s.as_str().to_string()).unwrap_or_default();
-        let reason_str = match reason {
-            DeleteReason::RecalledBySender => "recalled_by_sender",
-            DeleteReason::RemovedByModerator => "removed_by_moderator",
-            DeleteReason::Expired => "expired",
-            DeleteReason::Unknown => "unknown",
-        };
         st.broadcast_change(json!({
             "kind": "message",
             "op": "recall",
@@ -1676,8 +1761,6 @@ impl ConformanceHarness for GatewayHarness {
             "message_id": id,
             "mine": false,
             "at_ms": ts,
-            "reason": reason_str,
-            "actor": { "id": PEER, "name": "Bob", "kind": "user" },
         }));
     }
 
@@ -1685,29 +1768,28 @@ impl ConformanceHarness for GatewayHarness {
         let mut st = self.gw.state.lock().await;
         let id = st.alloc_msg_id();
         let ts = st.alloc_ts();
-        let notice_kind = match event.notice_kind {
-            SystemNoticeKind::MemberJoined => "member_joined",
-            SystemNoticeKind::MemberLeft => "member_left",
-            SystemNoticeKind::SpaceRenamed => "space_renamed",
-            SystemNoticeKind::PinNotice => "pin_notice",
-            SystemNoticeKind::Announcement => "announcement",
-            SystemNoticeKind::CallActivity => "call_activity",
-            SystemNoticeKind::Other => "other",
+        let system_type: Option<i32> = match event.notice_kind {
+            SystemNoticeKind::SpaceRenamed => Some(1),
+            SystemNoticeKind::MemberJoined => Some(7),
+            SystemNoticeKind::CallActivity => Some(96),
+            _ => None,
         };
-        // Emit as an authentic Feishu system message (`sender.kind == "system"` & `content.type == "system"`).
+        let mut content = json!({ "type": "system", "text": event.content.plain_fallback });
+        if let Some(code) = system_type {
+            content["system_type"] = json!(code);
+        }
         let msg = json!({
             "id": id,
             "chat": event.space_id.as_str(),
-            "sender": { "id": "system", "kind": "system" },
+            "sender": { "id": "0", "kind": "system" },
             "created_ms": ts,
-            "content": { "type": "system", "text": event.content.plain_fallback },
+            "content": content,
         });
         st.broadcast_change(json!({
             "kind": "message",
             "op": "upsert",
             "chat": event.space_id.as_str(),
             "at_ms": ts,
-            "notice_kind": notice_kind,
             "message": msg,
         }));
         true
@@ -1751,44 +1833,28 @@ impl ConformanceHarness for GatewayHarness {
         true
     }
 
-    async fn mark_cursor_too_old(&self, sync_token: SyncCursor) -> bool {
-        {
-            let mut st = self.gw.state.lock().await;
-            let ts = st.alloc_ts();
-            st.broadcast_change(json!({
-                "kind": "cursor_expired",
-                "message_id": sync_token.as_str(),
-                "at_ms": ts,
-            }));
-        }
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        true
+    async fn mark_cursor_too_old(&self, _sync_token: SyncCursor) -> bool {
+        // Real `openlark-protocol` has no `cursor_expired` push kind.
+        false
     }
 
     async fn inject_stream_gap(
         &self,
-        reason: StreamGapReason,
+        _reason: StreamGapReason,
         affected_spaces: GapScope,
-        from_ms: TimestampMs,
+        _from_ms: TimestampMs,
         to_ms: TimestampMs,
     ) -> bool {
         let mut st = self.gw.state.lock().await;
-        let reason_str = match reason {
-            StreamGapReason::UpstreamReconnect => "upstream_reconnect",
-            StreamGapReason::BufferOverflow => "buffer_overflow",
-            StreamGapReason::CursorExpired => "cursor_expired",
-            StreamGapReason::PermissionChanged => "permission_changed",
-        };
         let chats: Vec<String> = match affected_spaces {
             GapScope::All => Vec::new(),
             GapScope::List { spaces } => spaces.into_iter().map(|s| s.as_str().to_string()).collect(),
         };
         st.broadcast_change(json!({
             "kind": "gap",
-            "reason": reason_str,
+            "from": 0,
+            "to": 0,
             "chats": chats,
-            "from_ms": from_ms.as_i64(),
-            "to_ms": to_ms.as_i64(),
             "at_ms": to_ms.as_i64(),
         }));
         true
@@ -1801,21 +1867,20 @@ impl ConformanceHarness for GatewayHarness {
                     ErrorDetail::RateLimited { retry_after_ms } => retry_after_ms,
                     _ => None,
                 };
-                GatewayFault { code: "rate_limited".into(), retry_after_ms, scope: None }
+                GatewayFault { code: "rate_limited".into(), retry_after_ms, ..GatewayFault::default() }
             }
             ChannelErrorCode::UpstreamUnavailable => {
-                GatewayFault { code: "upstream_unavailable".into(), retry_after_ms: None, scope: None }
+                GatewayFault { code: "upstream".into(), ..GatewayFault::default() }
             }
-            ChannelErrorCode::PermissionDenied => {
-                let scope = match error.detail {
-                    ErrorDetail::MissingScope { scope_code } => Some(scope_code),
-                    _ => None,
-                };
-                GatewayFault { code: "missing_scope".into(), retry_after_ms: None, scope }
-            }
-            ChannelErrorCode::TargetForbidden => {
-                GatewayFault { code: "target_forbidden".into(), retry_after_ms: None, scope: None }
-            }
+            ChannelErrorCode::PermissionDenied => match error.detail {
+                // Real `openlark-protocol::ErrorCode::Scope` carries no scope string on the wire;
+                // `messages.send` maps it to the gateway's own `"messages.send"` scope.
+                ErrorDetail::MissingScope { scope_code } if scope_code == "messages.send" => {
+                    GatewayFault { code: "scope".into(), ..GatewayFault::default() }
+                }
+                _ => return false,
+            },
+            ChannelErrorCode::TargetForbidden => GatewayFault { code: "forbidden".into(), ..GatewayFault::default() },
             _ => return false,
         };
         self.gw.state.lock().await.send_faults.push_back(fault);
@@ -1828,100 +1893,80 @@ impl ConformanceHarness for GatewayHarness {
         write_policy: WritePolicy,
         reason_code: Option<String>,
     ) -> bool {
-        {
+        let wait_subscribe = {
             let mut st = self.gw.state.lock().await;
-            let ts = st.alloc_ts();
-            let auth_str = match auth_state {
-                AuthState::Ready => "ready",
-                AuthState::AuthRequired => "auth_required",
-                AuthState::Locked => "locked",
-                AuthState::Degraded => "degraded",
-            };
-            let wp_str = match write_policy {
-                WritePolicy::Allowed => "allowed",
-                WritePolicy::Restricted => "restricted",
-                WritePolicy::Forbidden => "forbidden",
-            };
-            st.broadcast_change(json!({
-                "kind": "auth_state",
-                "auth_state": auth_str,
-                "write_mode": wp_str,
-                "reason_code": reason_code,
-                "at_ms": ts,
-            }));
+            if st.saved_scopes.is_none() {
+                st.saved_scopes = Some(st.scopes.clone());
+                st.saved_write_mode = Some(st.write_mode.clone());
+            }
+            let base_scopes = st.saved_scopes.clone().unwrap_or_default();
+            match auth_state {
+                AuthState::Ready => {
+                    st.session = "ok".to_string();
+                    st.upstream = Some(json!({ "status": "ok" }));
+                }
+                AuthState::Degraded => {
+                    st.session = "ok".to_string();
+                    st.upstream = Some(json!({ "status": "degraded", "reason": reason_code }));
+                }
+                AuthState::AuthRequired => {
+                    st.session = "expired".to_string();
+                    st.upstream = Some(json!({ "status": "down", "reason": reason_code }));
+                }
+                AuthState::Locked => {
+                    st.session = "locked".to_string();
+                    st.upstream = Some(json!({ "status": "down", "reason": reason_code }));
+                }
+            }
+            match write_policy {
+                WritePolicy::Allowed => {
+                    st.scopes = base_scopes;
+                    if !st.has_scope("messages.send") {
+                        st.scopes.push("messages.send".to_string());
+                    }
+                    st.write_mode = Some("open".to_string());
+                }
+                WritePolicy::Restricted => {
+                    st.scopes = base_scopes;
+                    if !st.has_scope("messages.send") {
+                        st.scopes.push("messages.send".to_string());
+                    }
+                    st.write_mode = Some("self".to_string());
+                }
+                WritePolicy::Forbidden => {
+                    st.scopes = base_scopes
+                        .into_iter()
+                        .filter(|s| !matches!(s.as_str(), "messages.send" | "messages.recall" | "reactions.write"))
+                        .collect();
+                    st.write_mode = None;
+                }
+            }
+            st.session == "ok" && st.has_feature("changes.v1") && st.has_scope("messages.read")
+        };
+
+        let prev_hello = self.gw.current_hello_gen();
+        let prev_sub = self.gw.current_subscribe_gen();
+        self.gw.drop_active_connections();
+        if wait_subscribe {
+            self.gw.wait_for_subscribe_gen(prev_sub).await;
+        } else {
+            self.gw.wait_for_hello_gen(prev_hello).await;
         }
-        tokio::time::sleep(Duration::from_millis(40)).await;
         true
     }
 
-    async fn seed_forward(&self, expand_ref: ForwardExpandRef, bundle: ForwardedBundle) -> bool {
-        let items: Vec<Value> = bundle
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| {
-                json!({
-                    "id": format!("fwd_item_{i}"),
-                    "chat": SPACE_ID,
-                    "sender": { "id": item.sender.id.as_str(), "name": item.sender.readable_label(), "kind": "user" },
-                    "created_ms": item.created_at.as_i64(),
-                    "content": { "type": "text", "text": item.content.plain_fallback },
-                })
-            })
-            .collect();
-        self.gw.state.lock().await.forwards.insert(
-            expand_ref.as_str().to_string(),
-            json!({
-                "title": bundle.title,
-                "item_count": bundle.item_count,
-                "items": items,
-                "native_url": bundle.native_url,
-            }),
-        );
-        true
+    async fn seed_forward(&self, _expand_ref: ForwardExpandRef, _bundle: ForwardedBundle) -> bool {
+        // Real `openlark-gateway` has no `messages.expand_forward` RPC.
+        false
     }
 
-    async fn inject_interaction(&self, event: InteractionEvent) -> bool {
-        let mut st = self.gw.state.lock().await;
-        let ts = st.alloc_ts();
-        let mid = event
-            .target
-            .source_id
-            .as_ref()
-            .map(|s| s.as_str().to_string())
-            .or_else(|| event.target.platform_id.as_ref().map(|p| p.as_str().to_string()));
-        st.broadcast_change(json!({
-            "kind": "interaction",
-            "chat": event.space_id.as_str(),
-            "thread": event.thread_id.as_ref().map(|t| t.as_str()),
-            "message_id": mid,
-            "interaction_id": event.interaction_id.as_str(),
-            "deadline_ms": event.deadline_ms,
-            "action_id": event.action_id.as_str(),
-            "values": event.values,
-            "actor": {
-                "id": event.actor.id.as_str(),
-                "name": event.actor.readable_label(),
-                "kind": "user",
-            },
-            "at_ms": ts,
-        }));
-        true
+    async fn inject_interaction(&self, _event: InteractionEvent) -> bool {
+        // Real `openlark-gateway` operates in delegated user mode with no card callback events.
+        false
     }
 
-    async fn mark_interaction_expired(&self, id: InteractionId, deadline_ms: u32, _elapsed_ms: u64) -> bool {
-        {
-            let mut st = self.gw.state.lock().await;
-            let ts = st.alloc_ts();
-            st.broadcast_change(json!({
-                "kind": "interaction_expired",
-                "interaction_id": id.as_str(),
-                "deadline_ms": deadline_ms,
-                "at_ms": ts,
-            }));
-        }
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        true
+    async fn mark_interaction_expired(&self, _id: InteractionId, _deadline_ms: u32, _elapsed_ms: u64) -> bool {
+        false
     }
 }
 

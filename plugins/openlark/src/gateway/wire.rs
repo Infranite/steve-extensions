@@ -1,8 +1,7 @@
-//! Lenient serde types for the `openlark-protocol v0` gateway interface.
+//! Wire serde types for the `openlark-protocol v0` gateway interface.
 //!
-//! Only fields read by this plugin are deserialized; unknown future fields are ignored cleanly.
-//! Optional extensions (G1/G2/G3 rich media, system messages, edits, member counts, tenant name)
-//! default cleanly so older gateways continue to work without shims.
+//! Every struct and field here matches `openlark-protocol` verbatim (no invented or transitional
+//! compatibility fields). Unknown future fields sent by newer gateways are ignored cleanly.
 
 use std::collections::BTreeMap;
 
@@ -21,6 +20,10 @@ pub struct User {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub union_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enterprise_email: Option<String>,
@@ -29,6 +32,13 @@ pub struct User {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub en_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<bool>,
+    /// `user`, `bot`, `app`, or `system`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<String>,
     /// Upstream static-resource key of the user's avatar (`im_avatars.v1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,30 +46,15 @@ pub struct User {
     /// Gateway media proxy ref (`a.u.<user>.<b64url_key>`) downloadable via `GET /v0/media/{ref}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external: Option<bool>,
-    /// `user`, `bot`, `app`, or `system`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
 }
 
+/// Real `openlark-protocol::hello::Tenant`: only `id` and optional `name`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tenant {
     #[serde(default)]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Optional explicit tenant kind reported by newer gateways (`enterprise` | `personal` | `community` | `unknown`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    /// Optional native Feishu tenant_tag (`0` = enterprise, `2` = personal/individual).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant_tag: Option<i32>,
-    /// Optional verified corporate email domains reported by the gateway.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub verified_domains: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -68,9 +63,23 @@ pub struct Account {
     pub user: Option<User>,
     #[serde(default)]
     pub tenant: Option<Tenant>,
-    /// `ok`, `expired` or `locked`.
+    /// `ok`, `expired`, or `locked`.
     #[serde(default)]
     pub session: String,
+}
+
+/// Real `openlark-protocol::push::UpstreamStatus` carried in `hello.upstream` and `upstream.status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GwUpstreamStatus {
+    /// `ok`, `degraded`, or `down`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub since_ms: Option<i64>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -83,9 +92,12 @@ pub struct HelloResult {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub features: Vec<String>,
-    /// Gateway write policy: `self`, `allowlist`, `open`, or `forbidden`.
+    /// Gateway write-target policy: `self`, `allowlist`, or `open`.
     #[serde(default)]
     pub write_mode: Option<String>,
+    /// Current upstream link health (Lark session + push stream).
+    #[serde(default)]
+    pub upstream: Option<GwUpstreamStatus>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -94,19 +106,31 @@ pub struct Me {
     pub tenant: Tenant,
 }
 
+/// Real `openlark-protocol::types::Chat`.
+///
+/// Note `member_count` is the **human** member count excluding bots (`chat_members.v1`), and
+/// `bot_count` is the bot member count.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Chat {
     pub id: String,
     /// Platform open chat id (`oc_...`), used as `shared_space_key` when present.
     #[serde(default)]
     pub oc: Option<String>,
-    /// `p2p`, `self`, `group`, `topic`, or `channel`.
+    /// `p2p`, `group`, or `topic`.
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
-    pub topic: Option<String>,
+    pub external: Option<bool>,
+    /// Human member count, excluding bots (`chat_members.v1`).
+    #[serde(default)]
+    pub member_count: Option<u32>,
+    /// Bot member count (`chat_members.v1`).
+    #[serde(default)]
+    pub bot_count: Option<u32>,
+    #[serde(default)]
+    pub owner_id: Option<String>,
     #[serde(default)]
     pub avatar_url: Option<String>,
     /// Upstream static-resource key of the chat's avatar (`im_avatars.v1`).
@@ -115,22 +139,6 @@ pub struct Chat {
     /// Gateway media proxy ref (`a.c.<chat>.<b64url_key>`) downloadable via `GET /v0/media/{ref}`.
     #[serde(default)]
     pub avatar_ref: Option<String>,
-    #[serde(default)]
-    pub external: Option<bool>,
-    #[serde(default)]
-    pub member_count: Option<u64>,
-    #[serde(default)]
-    pub human_member_count: Option<u32>,
-    #[serde(default)]
-    pub user_count: Option<u32>,
-    #[serde(default)]
-    pub bot_member_count: Option<u32>,
-    #[serde(default)]
-    pub bot_count: Option<u32>,
-    #[serde(default)]
-    pub archived: bool,
-    #[serde(default)]
-    pub native_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -147,8 +155,6 @@ pub struct ChatMember {
     pub user: User,
     #[serde(default)]
     pub role: Option<String>,
-    #[serde(default)]
-    pub joined_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -165,22 +171,22 @@ pub struct ChatMembersPage {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Mention {
-    /// A user id, `all`, or `here`.
+    /// A user id or `all`.
     #[serde(default)]
     pub user: String,
     #[serde(default)]
     pub name: Option<String>,
-    /// Optional raw placeholder key in Feishu payloads (e.g. `@_user_1`).
-    #[serde(default)]
-    pub key: Option<String>,
 }
 
+/// Real `openlark-protocol::types::PostAttachment` (`post_rich.v1` / `card_raw.v1`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct GwAttachment {
-    #[serde(rename = "ref", default)]
-    pub media: String,
     #[serde(rename = "type", default)]
     pub kind: String,
+    #[serde(rename = "ref", default)]
+    pub media: String,
+    #[serde(default)]
+    pub key: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -191,36 +197,6 @@ pub struct GwAttachment {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
-    #[serde(default)]
-    pub duration_ms: Option<u64>,
-    #[serde(default)]
-    pub is_voice_note: bool,
-    #[serde(default)]
-    pub transcript: Option<String>,
-    #[serde(default)]
-    pub caption: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct GwCardHeader {
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub subtitle: Option<String>,
-    #[serde(default)]
-    pub tone: Option<String>,
-    #[serde(default)]
-    pub template: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct GwCardField {
-    #[serde(default)]
-    pub label: String,
-    #[serde(default)]
-    pub value: String,
-    #[serde(default)]
-    pub short: bool,
 }
 
 /// One action resolved from an inbound card's action table (`card_raw.v1`).
@@ -234,18 +210,7 @@ pub struct GwCardActionLink {
     pub url: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct GwReactionSummary {
-    pub emoji: String,
-    #[serde(default)]
-    pub count: u32,
-    #[serde(default, alias = "users")]
-    pub reactors: Vec<String>,
-    #[serde(default)]
-    pub mine: bool,
-}
-
-/// A message body. `type` says which of the other fields are set.
+/// Real `openlark-protocol::types::Content`. `type` selects which fields are populated.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Content {
     #[serde(rename = "type", default)]
@@ -256,7 +221,7 @@ pub struct Content {
     pub title: Option<String>,
     #[serde(default)]
     pub markdown: Option<String>,
-    /// The media reference of an image, file, audio, video, or sticker.
+    /// Media reference of an `image` or `file` message.
     #[serde(rename = "ref", default)]
     pub media: Option<String>,
     #[serde(default)]
@@ -269,14 +234,6 @@ pub struct Content {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
-    #[serde(default)]
-    pub duration_ms: Option<u64>,
-    #[serde(default)]
-    pub is_voice_note: bool,
-    #[serde(default)]
-    pub transcript: Option<String>,
-    #[serde(default)]
-    pub caption: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
@@ -292,14 +249,9 @@ pub struct Content {
     /// Machine reason code when `unknown` is true (`decode_error`, `missing_template`, `empty_expansion`).
     #[serde(default)]
     pub reason: Option<String>,
+    /// Embedded resources in `post` (`post_rich.v1`) and `card` (`card_raw.v1`).
     #[serde(default)]
     pub attachments: Vec<GwAttachment>,
-    #[serde(default)]
-    pub images: Vec<GwAttachment>,
-    #[serde(default)]
-    pub header: Option<GwCardHeader>,
-    #[serde(default)]
-    pub fields: Vec<GwCardField>,
     /// Action entries keyed by action id (`card_raw.v1`, `BTreeMap<String, CardActionLink>`).
     #[serde(default)]
     pub actions: BTreeMap<String, GwCardActionLink>,
@@ -315,36 +267,20 @@ pub struct Content {
     /// Lark card id, when present (`card_raw.v1`).
     #[serde(default)]
     pub card_id: Option<String>,
-    #[serde(default)]
-    pub footer: Option<String>,
-    #[serde(default)]
-    pub items: Vec<Message>,
-    #[serde(default)]
-    pub item_count: Option<u32>,
-    #[serde(default)]
-    pub expand_ref: Option<String>,
-    #[serde(default)]
-    pub object_kind: Option<String>,
-    #[serde(default)]
-    pub object_id: Option<String>,
-    #[serde(default)]
-    pub url: Option<String>,
 }
 
+/// Real `openlark-protocol::types::Message`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Message {
     pub id: String,
     /// Open-platform `om_` id (`om` in `openlark-protocol::types::Message`).
-    #[serde(default, alias = "om")]
-    pub platform_id: Option<String>,
+    #[serde(default)]
+    pub om: Option<String>,
     /// The gateway's id of the chat.
     pub chat: String,
-    /// The thread id (or root message id) when the message belongs to a thread.
+    /// Thread root message id when the message belongs to a thread.
     #[serde(default)]
     pub thread: Option<String>,
-    /// The root message id of a thread.
-    #[serde(default)]
-    pub root: Option<String>,
     /// The message this one quotes / answers.
     #[serde(default)]
     pub parent: Option<String>,
@@ -356,17 +292,11 @@ pub struct Message {
     #[serde(default)]
     pub recalled: bool,
     #[serde(default)]
-    pub deleted_ms: Option<i64>,
-    #[serde(default)]
-    pub delete_reason: Option<String>,
-    #[serde(default)]
     pub content: Content,
     #[serde(default)]
     pub mentions: Vec<Mention>,
     #[serde(default)]
-    pub reactions: Vec<GwReactionSummary>,
-    #[serde(default)]
-    pub native_url: Option<String>,
+    pub from_app: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -420,13 +350,13 @@ pub struct GwReactionChange {
     pub auto: bool,
 }
 
-/// One journal entry. `message` stays raw so an entry the plugin cannot parse still moves cursor.
+/// Real `openlark-protocol::change::Change`. `message` stays raw so an unparseable entry still advances seq.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Change {
     pub seq: u64,
     #[serde(default)]
     pub kind: String,
-    /// `upsert`, `update`, `recall`, `delete`, etc.
+    /// `upsert`, `update`, `recall`, `delete`.
     #[serde(default)]
     pub op: Option<String>,
     #[serde(default)]
@@ -438,6 +368,11 @@ pub struct Change {
     /// Structured reaction add/remove delta on `kind = "reaction"` changes (`reactions_events.v1`).
     #[serde(default)]
     pub reaction: Option<GwReactionChange>,
+    /// Id of a non-IM object (`calendar`, `meeting`, `person`, `team`).
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub event: Option<Value>,
     /// `unavailable` when the gateway could not attach the message.
     #[serde(default)]
     pub body: Option<String>,
@@ -455,41 +390,6 @@ pub struct Change {
     /// A `gap` covers positions of `chats` (all chats when empty).
     #[serde(default)]
     pub chats: Vec<String>,
-    #[serde(default)]
-    pub from_ms: Option<i64>,
-    #[serde(default)]
-    pub to_ms: Option<i64>,
-    #[serde(default)]
-    pub reason: Option<String>,
-    /// Optional actor / system / auth metadata.
-    #[serde(default)]
-    pub actor: Option<User>,
-    #[serde(default)]
-    pub notice_kind: Option<String>,
-    #[serde(default)]
-    pub text: Option<String>,
-    #[serde(default)]
-    pub auth_state: Option<String>,
-    #[serde(default)]
-    pub write_mode: Option<String>,
-    #[serde(default)]
-    pub reason_code: Option<String>,
-    /// Calendar / non-IM object identifier.
-    #[serde(default)]
-    pub object_id: Option<String>,
-    #[serde(default)]
-    pub event: Option<Value>,
-    /// Interactive card callback (`kind = "interaction"` / `"interaction_expired"`).
-    #[serde(default)]
-    pub interaction_id: Option<String>,
-    #[serde(default)]
-    pub deadline_ms: Option<u32>,
-    #[serde(default)]
-    pub action_id: Option<String>,
-    #[serde(default)]
-    pub values: BTreeMap<String, String>,
-    #[serde(default)]
-    pub thread: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -506,17 +406,21 @@ pub struct Subscribed {
 pub struct PushStatus {
     #[serde(default)]
     pub connected: bool,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
-/// One department node in `org.v1` responses.
+/// One department node in `org.v1` responses (`Department` and `DepartmentNode`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct GwDepartment {
     #[serde(default)]
-    pub id: String,
+    pub id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default, alias = "parent")]
-    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
 }
 
 /// One department path returned inside `people.get` (`departments.paths[]`).
@@ -538,42 +442,42 @@ pub struct GwDepartmentPaths {
     pub paths: Vec<GwDepartmentPath>,
 }
 
-/// Directory status flags returned on `openlark-protocol::org::Person`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// Real `openlark-protocol::org::PersonStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GwPersonStatus {
     #[serde(default)]
     pub resigned: bool,
     #[serde(default)]
     pub frozen: bool,
+    #[serde(default)]
+    pub guest: bool,
     #[serde(default = "default_true_wire")]
     pub registered: bool,
 }
 
-/// A user's directory profile (`people.batch`, `org.department`, `org.report_line`, `org.reports`).
+impl Default for GwPersonStatus {
+    fn default() -> Self {
+        Self { resigned: false, frozen: false, guest: false, registered: true }
+    }
+}
+
+/// Real `openlark-protocol::org::Person` (`people.batch`, `org.department`, `org.report_line`, `org.reports`).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Person {
     #[serde(flatten)]
     pub user: User,
     #[serde(default)]
-    pub title: Option<String>,
+    pub description: Option<String>,
     #[serde(default)]
-    pub job_title: Option<String>,
+    pub status: GwPersonStatus,
     #[serde(default)]
-    pub manager_id: Option<String>,
-    #[serde(default)]
-    pub manager: Option<String>,
-    #[serde(default)]
-    pub department_chain: Vec<GwDepartment>,
-    #[serde(default)]
-    pub status: Option<GwPersonStatus>,
-    #[serde(default = "default_true_wire")]
-    pub active: bool,
+    pub bot_app_id: Option<String>,
 }
 
 impl Person {
     /// Active status honoring `openlark-protocol::org::PersonStatus` (`!resigned && !frozen`).
     pub fn is_active(&self) -> bool {
-        self.status.as_ref().map_or(self.active, |s| !s.resigned && !s.frozen)
+        !self.status.resigned && !self.status.frozen
     }
 }
 
@@ -581,9 +485,11 @@ impl Person {
 pub struct People {
     #[serde(default)]
     pub people: Vec<Person>,
+    #[serde(default)]
+    pub missing: Vec<String>,
 }
 
-/// Response of `people.get`.
+/// Real `openlark-protocol::org::PeopleGetResult`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GwPersonCard {
     #[serde(default)]
@@ -591,25 +497,19 @@ pub struct GwPersonCard {
     #[serde(default)]
     pub manager: Option<String>,
     #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
     pub departments: Option<GwDepartmentPaths>,
+    #[serde(default)]
+    pub leads_departments: bool,
 }
 
-/// Response of `org.root`.
+/// Real `openlark-protocol::org::OrgRootResult`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GwOrgRoot {
     #[serde(default)]
     pub departments: Vec<GwDepartment>,
-    #[serde(default)]
-    pub next: Option<String>,
-    #[serde(default)]
-    pub cursor: Option<String>,
-    #[serde(default)]
-    pub has_more: Option<bool>,
 }
 
-/// Response of `org.department`.
+/// Real `openlark-protocol::org::OrgDepartmentResult`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GwOrgDepartment {
     #[serde(default)]
@@ -621,11 +521,7 @@ pub struct GwOrgDepartment {
     #[serde(default)]
     pub members: Vec<Person>,
     #[serde(default)]
-    pub next: Option<String>,
-    #[serde(default)]
     pub cursor: Option<String>,
-    #[serde(default)]
-    pub has_more: Option<bool>,
 }
 
 /// One entry in `org.report_line` (`chain[]`) or `org.reports` (`items[]`).
@@ -633,48 +529,49 @@ pub struct GwOrgDepartment {
 pub struct GwOrgChainEntry {
     #[serde(default)]
     pub person: Option<Person>,
-    #[serde(default, alias = "kind")]
-    pub relationship: Option<String>,
+    #[serde(default)]
+    pub department: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
-/// Response of `org.report_line`.
+/// Real `openlark-protocol::org::OrgReportLineResult`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GwOrgReportLine {
     #[serde(default)]
     pub chain: Vec<GwOrgChainEntry>,
 }
 
-/// Response of `org.reports`.
+/// Real `openlark-protocol::org::OrgReportsResult`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GwOrgReports {
     #[serde(default)]
     pub items: Vec<GwOrgChainEntry>,
     #[serde(default)]
-    pub next: Option<String>,
-    #[serde(default)]
     pub cursor: Option<String>,
 }
 
-/// One hit in `people.search`.
+/// Real `openlark-protocol::org::PersonHit`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GwPeopleSearchHit {
+    pub user: User,
     #[serde(default)]
-    pub user: Option<Person>,
-    #[serde(flatten)]
-    pub flat: Option<Person>,
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub avatar_key: Option<String>,
+    #[serde(default)]
+    pub chat: Option<String>,
 }
 
-/// Response of `people.search`.
+/// Real `openlark-protocol::org::PeopleSearchResult`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GwPeopleSearchPage {
     #[serde(default)]
     pub items: Vec<GwPeopleSearchHit>,
     #[serde(default)]
-    pub next: Option<String>,
-    #[serde(default)]
     pub cursor: Option<String>,
     #[serde(default)]
-    pub has_more: Option<bool>,
+    pub total: Option<u32>,
 }
 
 #[cfg(test)]
@@ -712,6 +609,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(p.user.id.as_str(), "1");
+        assert!(p.is_active());
         assert_eq!(p.user.avatar_url.as_deref(), Some("https://cdn.example.com/u.png"));
         assert_eq!(p.user.avatar_key.as_deref(), Some("v2_abc"));
         assert_eq!(p.user.avatar_ref.as_deref(), Some("a.u.1.djJfYWJj"));
@@ -720,11 +618,15 @@ mod tests {
             "id": "c_group",
             "kind": "group",
             "name": "Core",
+            "member_count": 4,
+            "bot_count": 1,
             "avatar_key": "v2_chat_key",
             "avatar_ref": "a.c.c_group.djJfY2hhdF9rZXk"
         }))
         .unwrap();
         assert!(group_chat.avatar_url.is_none());
+        assert_eq!(group_chat.member_count, Some(4));
+        assert_eq!(group_chat.bot_count, Some(1));
         assert_eq!(group_chat.avatar_key.as_deref(), Some("v2_chat_key"));
         assert_eq!(group_chat.avatar_ref.as_deref(), Some("a.c.c_group.djJfY2hhdF9rZXk"));
     }

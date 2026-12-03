@@ -1,5 +1,5 @@
-//! One connection to the gateway's agent socket: JSON-RPC requests out, answers and
-//! `changes.batch` notifications in.
+//! One connection to the gateway's agent socket: JSON-RPC requests out, answers plus
+//! `changes.batch` and `upstream.status` notifications in.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use super::wire::{Change, HelloResult, PROTOCOL};
+use super::wire::{Change, GwUpstreamStatus, HelloResult, PROTOCOL};
 use crate::config::{Endpoints, Timing};
 
 /// The gateway's close code for a revoked credential.
@@ -30,15 +30,15 @@ pub enum GwError {
     Unauthorized,
     #[error("the gateway did not answer in time")]
     Timeout,
-    /// An error the gateway answered, by its `data.code`.
+    /// An error the gateway answered, matching `openlark-protocol::error::ErrorData`.
     #[error("the gateway answered {code}")]
-    Rpc { code: String, retry_after_ms: Option<u64>, scope: Option<String> },
+    Rpc { code: String, retry_after_ms: Option<u64>, lark_code: Option<i64>, field: Option<String> },
     #[error("the gateway did not follow its protocol: {0}")]
     Protocol(&'static str),
 }
 
 impl GwError {
-    /// The gateway's error code, when it answered one.
+    /// The gateway's `data.code`, when it answered one.
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::Rpc { code, .. } => Some(code),
@@ -57,6 +57,7 @@ struct Request {
 pub struct GwConn {
     tx: mpsc::Sender<Request>,
     closed: watch::Receiver<Option<GwError>>,
+    upstream: watch::Receiver<Option<GwUpstreamStatus>>,
     call_timeout: Duration,
     pub hello: HelloResult,
 }
@@ -85,8 +86,9 @@ pub async fn connect(
     let wants_changes = changes.is_some();
     let (tx, rx) = mpsc::channel(64);
     let (closed_tx, closed) = watch::channel(None);
-    tokio::spawn(pump(socket, rx, changes, timing.gateway_idle, closed_tx));
-    let mut conn = GwConn { tx, closed, call_timeout: timing.call_timeout, hello: HelloResult::default() };
+    let (upstream_tx, upstream) = watch::channel(None);
+    tokio::spawn(pump(socket, rx, changes, upstream_tx, timing.gateway_idle, closed_tx));
+    let mut conn = GwConn { tx, closed, upstream, call_timeout: timing.call_timeout, hello: HelloResult::default() };
     let hello: HelloResult = conn
         .call(
             "hello",
@@ -124,6 +126,11 @@ impl GwConn {
         let _ = self.tx.try_send(Request { method, params, reply: None });
     }
 
+    /// Watch channel updated whenever the gateway pushes an `upstream.status` notification.
+    pub fn upstream_watch(&self) -> watch::Receiver<Option<GwUpstreamStatus>> {
+        self.upstream.clone()
+    }
+
     /// Why the connection ended, or `Down` while that is not known.
     pub fn end(&self) -> GwError {
         self.closed.borrow().clone().unwrap_or(GwError::Down)
@@ -143,11 +150,17 @@ impl GwConn {
     }
 }
 
+enum IncomingEvent {
+    Changes(Vec<Change>),
+    Upstream(GwUpstreamStatus),
+}
+
 /// Owns the socket until it ends or every handle is dropped.
 async fn pump(
     mut socket: Socket,
     mut requests: mpsc::Receiver<Request>,
     changes: Option<mpsc::Sender<Vec<Change>>>,
+    upstream: watch::Sender<Option<GwUpstreamStatus>>,
     idle: Duration,
     closed: watch::Sender<Option<GwError>>,
 ) {
@@ -177,12 +190,15 @@ async fn pump(
                             break GwError::Protocol("a frame that is not JSON");
                         };
                         match incoming(v, &mut pending) {
-                            Some(batch) => {
+                            Some(IncomingEvent::Changes(batch)) => {
                                 // a feed nobody reads any more ends the connection
                                 let Some(feed) = &changes else { continue };
                                 if feed.send(batch).await.is_err() {
                                     break GwError::Down;
                                 }
+                            }
+                            Some(IncomingEvent::Upstream(status)) => {
+                                let _ = upstream.send(Some(status));
                             }
                             None => continue,
                         }
@@ -205,16 +221,24 @@ async fn pump(
     let _ = closed.send(Some(end));
 }
 
-/// Routes one frame: an answer goes to its caller, a change batch is returned.
-fn incoming(v: Value, pending: &mut HashMap<u64, oneshot::Sender<Result<Value, GwError>>>) -> Option<Vec<Change>> {
+/// Routes one frame: an answer goes to its caller; `changes.batch` and `upstream.status`
+/// notifications are returned to the pump.
+fn incoming(v: Value, pending: &mut HashMap<u64, oneshot::Sender<Result<Value, GwError>>>) -> Option<IncomingEvent> {
     if let Some(method) = v.get("method").and_then(Value::as_str) {
-        if method != "changes.batch" {
-            return None;
+        match method {
+            "changes.batch" => {
+                let items = v.get("params").and_then(|p| p.get("items")).and_then(Value::as_array)?;
+                // an entry that cannot be read is dropped here; the positions around it still arrive
+                let batch: Vec<Change> = items.iter().filter_map(|i| serde_json::from_value(i.clone()).ok()).collect();
+                return if batch.is_empty() { None } else { Some(IncomingEvent::Changes(batch)) };
+            }
+            "upstream.status" => {
+                let params = v.get("params")?.clone();
+                let status: GwUpstreamStatus = serde_json::from_value(params).ok()?;
+                return Some(IncomingEvent::Upstream(status));
+            }
+            _ => return None,
         }
-        let items = v.get("params").and_then(|p| p.get("items")).and_then(Value::as_array)?;
-        // an entry that cannot be read is dropped here; the positions around it still arrive
-        let batch: Vec<Change> = items.iter().filter_map(|i| serde_json::from_value(i.clone()).ok()).collect();
-        return if batch.is_empty() { None } else { Some(batch) };
     }
     let reply = pending.remove(&v.get("id").and_then(Value::as_u64)?)?;
     let result = match v.get("error") {
@@ -229,13 +253,14 @@ fn rpc_error(e: &Value) -> GwError {
     let data = e.get("data");
     let code = data.and_then(|d| d.get("code")).and_then(Value::as_str).unwrap_or("internal");
     let retry_after_ms = data.and_then(|d| d.get("retry_after_ms")).and_then(Value::as_u64);
-    let scope = data
-        .and_then(|d| d.get("scope").or_else(|| d.get("scope_code")))
+    let lark_code = data.and_then(|d| d.get("lark_code")).and_then(Value::as_i64);
+    let field = data
+        .and_then(|d| d.get("field"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    GwError::Rpc { code: code.to_string(), retry_after_ms, scope }
+    GwError::Rpc { code: code.to_string(), retry_after_ms, lark_code, field }
 }
 
 #[cfg(test)]
@@ -243,34 +268,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_error_is_read_by_its_code() {
+    fn an_error_is_read_by_its_real_openlark_protocol_fields() {
         let e = rpc_error(
             &json!({"code": -32000, "message": "slow", "data": {"code": "rate_limited", "retry_after_ms": 700}}),
         );
-        assert_eq!(e, GwError::Rpc { code: "rate_limited".into(), retry_after_ms: Some(700), scope: None });
-        let perm = rpc_error(
-            &json!({"code": -32009, "message": "denied", "data": {"code": "missing_scope", "scope": "im:message:send"}}),
-        );
         assert_eq!(
-            perm,
-            GwError::Rpc { code: "missing_scope".into(), retry_after_ms: None, scope: Some("im:message:send".into()) }
+            e,
+            GwError::Rpc { code: "rate_limited".into(), retry_after_ms: Some(700), lark_code: None, field: None }
         );
+
+        let withdrawn = rpc_error(&json!({
+            "code": -32000,
+            "message": "message recalled",
+            "data": {"code": "upstream", "lark_code": 230011}
+        }));
+        assert_eq!(
+            withdrawn,
+            GwError::Rpc { code: "upstream".into(), retry_after_ms: None, lark_code: Some(230011), field: None }
+        );
+
+        let invalid = rpc_error(&json!({
+            "code": -32602,
+            "message": "bad field",
+            "data": {"code": "invalid", "field": "mentions"}
+        }));
+        assert_eq!(
+            invalid,
+            GwError::Rpc {
+                code: "invalid".into(),
+                retry_after_ms: None,
+                lark_code: None,
+                field: Some("mentions".into())
+            }
+        );
+
         assert_eq!(rpc_error(&json!({"code": -32603})).code(), Some("internal"));
     }
 
     #[test]
-    fn answers_and_batches_are_told_apart() {
+    fn answers_batches_and_upstream_status_are_routed_cleanly() {
         let mut pending = HashMap::new();
         let (tx, mut rx) = oneshot::channel();
         pending.insert(4, tx);
         assert!(incoming(json!({"jsonrpc": "2.0", "id": 4, "result": {"a": 1}}), &mut pending).is_none());
         assert_eq!(rx.try_recv().unwrap(), Ok(json!({"a": 1})));
-        let batch = incoming(
+
+        let Some(IncomingEvent::Changes(batch)) = incoming(
             json!({"jsonrpc": "2.0", "method": "changes.batch", "params": {"items": [{"seq": 3, "kind": "message"}]}}),
             &mut pending,
-        )
-        .unwrap();
+        ) else {
+            panic!("expected changes batch");
+        };
         assert_eq!(batch[0].seq, 3);
+
+        let Some(IncomingEvent::Upstream(up)) = incoming(
+            json!({"jsonrpc": "2.0", "method": "upstream.status", "params": {"status": "degraded", "reason": "no pong"}}),
+            &mut pending,
+        ) else {
+            panic!("expected upstream status");
+        };
+        assert_eq!(up.status, "degraded");
+        assert_eq!(up.reason.as_deref(), Some("no pong"));
+
         assert!(incoming(json!({"jsonrpc": "2.0", "method": "other", "params": {}}), &mut pending).is_none());
     }
 }

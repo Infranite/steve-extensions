@@ -162,7 +162,8 @@ impl OpenLarkDriver {
 
     async fn cal_calendars_list(&self) -> CalResult {
         let me = self.identity().ok();
-        let res: GwCalendarsList = self.gw("calendar.calendars.list", json!({"fresh": false})).await?;
+        let res: GwCalendarsList =
+            self.gw_scoped("calendar.calendars.list", json!({"fresh": false}), Some("calendar.read")).await?;
         let mut cals: Vec<GwCalendar> = res.calendars.into_iter().filter(|c| c.kind != "resource").collect();
         // Prefer the account's own calendar and shown calendars when capped at MAX_CALENDARS.
         cals.sort_by_key(|c| (!c.own, !c.shown));
@@ -198,7 +199,11 @@ impl OpenLarkDriver {
         while cursor < to_ms && out.len() < MAX_EVENTS {
             let seg_end = cursor.saturating_add(CHUNK_MS).min(to_ms);
             let page: GwEventsList = self
-                .gw("calendar.events.list", json!({"start_ms": cursor, "end_ms": seg_end, "calendars": [calendar]}))
+                .gw_scoped(
+                    "calendar.events.list",
+                    json!({"start_ms": cursor, "end_ms": seg_end, "calendars": [calendar]}),
+                    Some("calendar.read"),
+                )
                 .await?;
             if !page.failed_calendars.is_empty() {
                 return Err(ChannelError::simple(
@@ -235,7 +240,7 @@ impl OpenLarkDriver {
         let raw = match self.link.call::<Value>("calendar.events.get", gw_params).await {
             Ok(v) => v,
             Err(GwError::Rpc { code, .. }) if code == "not_found" => return Ok(json!({"event": null})),
-            Err(e) => return Err(self.gw_err(e).await),
+            Err(e) => return Err(self.gw_err_with(e, map::NotFoundKind::Message, Some("calendar.read")).await),
         };
         let ev: GwEvent = serde_json::from_value(raw).map_err(|_| {
             ChannelError::simple(ChannelErrorCode::InternalError, RetryDirective::Never, ErrorScope::Operation)
@@ -619,7 +624,6 @@ mod tests {
             },
             tenant_id: "t1".into(),
             tenant_name: None,
-            ..Identity::default()
         };
         let cal = map_calendar(
             GwCalendar {
@@ -660,7 +664,6 @@ mod tests {
             },
             tenant_id: "t1".into(),
             tenant_name: None,
-            ..Identity::default()
         };
         let att_personal = map_person(
             &GwAttendee {

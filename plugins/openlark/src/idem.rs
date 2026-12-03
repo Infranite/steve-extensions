@@ -15,9 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use steve_channel_api::{
-    ChannelError, EditReceipt, IdempotencyKey, MessageReceipt, ReactionReceipt, TimestampMs, TurnHandle, TurnReceipt,
-};
+use steve_channel_api::{ChannelError, EditReceipt, IdempotencyKey, MessageReceipt, ReactionReceipt, TimestampMs};
 
 use crate::store;
 
@@ -38,11 +36,6 @@ pub enum StoredReceipt {
     Edit(EditReceipt),
     Delete,
     Reaction(Option<ReactionReceipt>),
-    TurnOpen(TurnHandle),
-    TurnClose(TurnReceipt),
-    Prompt(MessageReceipt),
-    Settle(EditReceipt),
-    Notify(MessageReceipt),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

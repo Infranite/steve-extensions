@@ -87,7 +87,7 @@ impl OpenLarkDriver {
                 )
                 .with_platform_raw_code("forbidden"));
             }
-            Err(e) => return Err(self.gw_err(e).await),
+            Err(e) => return Err(self.gw_err_with(e, crate::map::NotFoundKind::Message, Some(spec.scope)).await),
         };
 
         let Some(obj) = result.as_object_mut() else {
@@ -678,12 +678,12 @@ mod tests {
         LinkState {
             status: LinkStatus::Up,
             session: Session::Ok,
+            upstream: None,
             push_connected: Some(true),
             identity: Some(Identity {
                 user: User { id: "100".into(), name: Some("Ada".into()), ..Default::default() },
                 tenant_id: "t1".into(),
                 tenant_name: Some("Acme".into()),
-                ..Identity::default()
             }),
             features: vec![
                 "calendar.v1",

@@ -69,7 +69,6 @@ pub async fn main() -> ExitCode {
         }
     };
 
-    driver.shutdown_live_turns().await;
     let _ = stop_tx.send(true);
     if let Err(e) = result {
         tracing::error!("server error: {e}");

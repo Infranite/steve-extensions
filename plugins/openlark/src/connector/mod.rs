@@ -78,6 +78,7 @@ mod tests {
             status: LinkStatus::Up,
             session: Session::Ok,
             push_connected: Some(true),
+            upstream: None,
             identity: None,
             features: features.iter().map(|s| (*s).to_string()).collect(),
             scopes: scopes.iter().map(|s| (*s).to_string()).collect(),

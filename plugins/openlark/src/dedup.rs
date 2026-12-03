@@ -1,7 +1,6 @@
 //! Persistent 1,024-entry SHA-256 inbound WebSocket redelivery deduplicator (ported from the
-//! `dsh-plugin-lark` project, `src/inbound-dedup.ts`, Apache-2.0), deterministic Feishu `uuid`
-//! generator (ported from `botmux` `dedupeUuid`), and per-account transient rate-limit pacer /
-//! breaker (`botmux` `api-gate.ts`).
+//! `dsh-plugin-lark` project, `src/inbound-dedup.ts`, Apache-2.0), `openlark-protocol`
+//! `idempotency_key` normalizer, and per-account transient rate-limit pacer / breaker.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,9 +14,6 @@ use crate::store;
 
 /// Bounded FIFO window matching `dsh-plugin-lark`'s `INBOUND_DEDUP_LIMIT`.
 pub const INBOUND_DEDUP_LIMIT: usize = 1_024;
-
-/// Maximum URL-safe Feishu `uuid` length enforced by Feishu `im/v1/messages`.
-pub const MAX_FEISHU_UUID_LEN: usize = 50;
 
 /// Consecutive transient rate-limit / upstream failures before tripping the per-account breaker.
 pub const PACER_BREAKER_THRESHOLD: u32 = 5;
@@ -153,24 +149,7 @@ pub fn gateway_idempotency_key(idempotency_key: &str) -> String {
     format!("st-{}", &digest[..40])
 }
 
-/// Deterministically derives a Feishu-safe `uuid` (`<= 50` URL-safe ASCII chars) from any
-/// `channel.v2` `idempotency_key` (ported from `botmux` `dedupeUuid`).
-pub fn feishu_dedupe_uuid(idempotency_key: &str) -> String {
-    let trimmed = idempotency_key.trim();
-    if !trimmed.is_empty()
-        && trimmed.len() <= MAX_FEISHU_UUID_LEN
-        && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return trimmed.to_string();
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(b"steve-openlark/feishu-uuid/v1:");
-    hasher.update(trimmed.as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    format!("st-{}", &digest[..40])
-}
-
-/// Per-account transient failure & rate-limit circuit breaker (`botmux` `api-gate.ts`).
+/// Per-account transient failure & rate-limit circuit breaker.
 ///
 /// Single transient errors (including a single `429 RateLimited`) are surfaced faithfully to the
 /// Hub so its outbox/scheduler can honor `RetryDirective::AfterMs` without blocking unrelated
@@ -250,12 +229,15 @@ mod tests {
     }
 
     #[test]
-    fn feishu_uuid_stays_url_safe_and_bounded() {
-        assert_eq!(feishu_dedupe_uuid("idem-abc_123"), "idem-abc_123");
-        let long = feishu_dedupe_uuid(&format!("space:1/turn:2:{}", "x".repeat(80)));
-        assert!(long.len() <= MAX_FEISHU_UUID_LEN);
-        assert!(long.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-        assert_eq!(long, feishu_dedupe_uuid(&format!("space:1/turn:2:{}", "x".repeat(80))));
+    fn gateway_idempotency_key_stays_ascii_graphic_and_bounded() {
+        assert_eq!(gateway_idempotency_key("idem-abc_123:v1"), "idem-abc_123:v1");
+        let long = gateway_idempotency_key(&format!("space:1/turn:2:{}", "x".repeat(80)));
+        assert!(long.len() <= MAX_GATEWAY_IDEMPOTENCY_KEY_LEN);
+        assert!(long.bytes().all(|b| b.is_ascii_graphic()));
+        assert_eq!(long, gateway_idempotency_key(&format!("space:1/turn:2:{}", "x".repeat(80))));
+        let spaced = gateway_idempotency_key("has space");
+        assert!(spaced.starts_with("st-"));
+        assert!(spaced.len() <= MAX_GATEWAY_IDEMPOTENCY_KEY_LEN);
     }
 
     #[test]

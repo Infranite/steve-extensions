@@ -36,12 +36,13 @@ async fn certifies_full_provider_over_unix_socket_and_smv2_media() {
     let sock = unique_socket_path(dir.path());
     let _server = UnixChannelServer::bind(&sock, driver).unwrap();
 
-    // Wait briefly for the driver's single gateway connection to complete hello + changes.subscribe.
+    // Wait for the driver's single gateway connection to complete hello + changes.subscribe.
     let client = WireChannelDriver::connect_unix(&sock, WireTiming::default()).await.unwrap();
     let hello = client.hello().await.unwrap();
     assert_eq!(hello.tenant.kind, TenantKind::Enterprise);
     assert_eq!(hello.tenant.name.as_deref(), Some(TENANT_NAME));
     assert!(hello.capabilities.directory.is_usable());
+    assert_eq!(gw.connection_count(), 1, "unified provider must open exactly ONE gateway connection at startup");
     drop(client);
 
     let harness = gw.harness();
@@ -55,7 +56,7 @@ async fn certifies_full_provider_over_unix_socket_and_smv2_media() {
     );
 
     assert!(gw.state.lock().await.revoked_self, "disconnect(revoke_upstream: true) must call cred.revoke_self");
-    assert_eq!(gw.connection_count(), 1, "unified provider must open exactly ONE gateway connection");
+    assert_eq!(gw.max_concurrent_connections(), 1, "unified provider must keep at most ONE concurrent gateway socket");
     let _ = stop_tx.send(true);
 }
 
@@ -65,6 +66,9 @@ async fn certifies_full_provider_over_ws_and_http_media() {
     let gw = MockGateway::start(GatewayState::full()).await;
     let (stop_tx, stop_rx) = watch::channel(false);
     let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+
+    let _ = driver.hello().await.unwrap();
+    assert_eq!(gw.connection_count(), 1, "unified provider must open exactly ONE gateway connection at startup");
 
     let server = WsChannelServer::start(HUB_TOKEN, driver).await.unwrap();
     let harness = gw.harness();
@@ -82,7 +86,7 @@ async fn certifies_full_provider_over_ws_and_http_media() {
     .unwrap();
     eprintln!("{report}");
     report.assert_certified();
-    assert_eq!(gw.connection_count(), 1, "unified provider must open exactly ONE gateway connection");
+    assert_eq!(gw.max_concurrent_connections(), 1, "unified provider must keep at most ONE concurrent gateway socket");
     let _ = stop_tx.send(true);
 }
 
@@ -205,7 +209,7 @@ async fn certifies_personal_account_without_org_metadata_or_directory() {
     let _server = UnixChannelServer::bind(&sock, driver.clone()).unwrap();
 
     let hello = driver.hello().await.unwrap();
-    assert_eq!(hello.tenant.kind, TenantKind::Personal);
+    assert_eq!(hello.tenant.kind, TenantKind::Unknown);
     assert!(hello.tenant.name.is_none());
     assert!(hello.tenant.tenant_key.is_none());
     assert!(hello.tenant.verified_domains.is_empty());
@@ -251,8 +255,8 @@ async fn four_tier_sender_name_fallback_resolves_across_tiers_and_persists_name_
             "chat": SPACE_ID,
             "sender": { "id": PEER, "name": "Bob", "kind": "user" },
             "created_ms": now - 5_000,
-            "content": { "type": "text", "text": "ping @_user_1" },
-            "mentions": [{ "user": "u_mention_only", "name": "Mentioned Colleague", "key": "@_user_1" }]
+            "content": { "type": "text", "text": "ping @Mentioned Colleague" },
+            "mentions": [{ "user": "u_mention_only", "name": "Mentioned Colleague" }]
         }),
     );
 
@@ -336,15 +340,13 @@ async fn four_tier_sender_name_fallback_resolves_across_tiers_and_persists_name_
 
     // Restart driver against the SAME data_dir: Tier 3 `name-book.json` resolves `u_cached_user`
     // even when a new message omits inline sender name!
+    let prev_sub = gw.current_subscribe_gen();
     let _ = stop_tx.send(true);
     let (stop_tx2, stop_rx2) = watch::channel(false);
     let driver2 = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx2);
-    // Wait for live gateway link + changes.subscribe before pushing the next event.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while driver2.health().await.unwrap().auth_state != steve_channel_api::AuthState::Ready {
-        assert!(tokio::time::Instant::now() < deadline, "restarted driver did not reach Ready");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // Deterministically await live gateway hello + changes.subscribe before pushing the next event.
+    gw.wait_for_subscribe_gen(prev_sub).await;
+    let _ = driver2.hello().await.unwrap();
     let (_sub2, mut rx2) = driver2.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
     push_unnamed("om_t3", "u_cached_user", None).await;
     let m5 = next_message(&mut rx2, "om_t3").await;
@@ -380,211 +382,11 @@ async fn same_account_reinstall_keeps_identical_account_identity_quadruple() {
 }
 
 #[tokio::test]
-async fn certifies_bot_provider_with_dsh_live_turn_and_interactivity_over_unix_socket() {
-    let dir = tempfile::tempdir().unwrap();
-    let gw = MockGateway::start(GatewayState::bot()).await;
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
-
-    let sock = unique_socket_path(dir.path());
-    let _server = UnixChannelServer::bind(&sock, driver).unwrap();
-
-    let client = WireChannelDriver::connect_unix(&sock, WireTiming::default()).await.unwrap();
-    let hello = client.hello().await.unwrap();
-    assert_eq!(hello.account_mode, steve_channel_api::AccountMode::Bot);
-    assert!(hello.capabilities.live_turn.is_usable());
-    assert!(hello.capabilities.interactivity.is_usable());
-    assert!(hello.capabilities.cards.spec().unwrap().can_send_outbound);
-    drop(client);
-
-    let harness = gw.harness();
-    let cfg = conformance_cfg();
-    let report = ConformanceSuite::run_unix(&sock, WireTiming::default(), Some(&harness), &cfg).await.unwrap();
-    eprintln!("{report}");
-    report.assert_certified();
-
-    assert!(
-        report.cases_in(SuiteGroup::TLiveTurn).iter().all(|c| c.verdict == CaseVerdict::Passed),
-        "Bot openlark MUST pass every T-LiveTurn conformance case"
-    );
-    assert!(
-        report.cases_in(SuiteGroup::TInteractive).iter().all(|c| c.verdict == CaseVerdict::Passed),
-        "Bot openlark MUST pass every T-Interactive conformance case"
-    );
-    let _ = stop_tx.send(true);
-}
-
-#[tokio::test]
-async fn bot_live_turn_renders_dsh_card_uploads_loading_gif_prevalidates_callbacks_and_terminalizes() {
+async fn delegated_user_reports_unsupported_capabilities_maps_230011_and_dedups_redeliveries() {
     use steve_channel_api::{
-        AccountMode, ActivityStatus, CloseTurnReq, IdempotencyKey, InteractionAction, MessageContent, OpenTurnReq,
-        OutboundTarget, PrincipalId, ToolCategory, TurnEvent, TurnEventReq, TurnId, TurnPlanItem, TurnPlanStatus,
-        TurnTerminalStatus,
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    let gw = MockGateway::start(GatewayState::bot()).await;
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
-
-    let hello = driver.hello().await.unwrap();
-    assert_eq!(hello.account_mode, AccountMode::Bot);
-    let self_id = hello.self_principal.id.clone();
-
-    let turn_id = TurnId::new("turn_dsh_verify_1");
-    let handle = driver
-        .open_turn(OpenTurnReq {
-            turn_id: turn_id.clone(),
-            idempotency_key: IdempotencyKey::new("idem-dsh-open-1"),
-            expected_sender: self_id.clone(),
-            expected_mode: AccountMode::Bot,
-            target: OutboundTarget::main_timeline(SPACE_ID),
-            requester: PrincipalRef::human(PEER, "Bob"),
-            can_stop: true,
-            locale: Some("zh-CN".to_string()),
-        })
-        .await
-        .unwrap();
-    let card_msg_id = handle.locator.as_ref().unwrap().source_id.as_ref().unwrap().as_str().to_string();
-
-    // Verify loading.gif uploaded and referenced as custom_icon on initial Card 2.0 (NO header while running).
-    {
-        let st = gw.state.lock().await;
-        let card = st.cards.get(&card_msg_id).expect("initial live card stored");
-        assert_eq!(card["schema"], "2.0");
-        assert!(card.get("header").is_none());
-        let elems = card["body"]["elements"].as_array().unwrap();
-        let panel = elems.iter().find(|e| e["element_id"] == "execution_panel").unwrap();
-        assert_eq!(panel["expanded"], true);
-        assert_eq!(panel["elements"][0]["icon"]["tag"], "custom_icon");
-        assert!(elems.iter().any(|e| e["element_id"] == "turn_stop"));
-    }
-
-    // Stream reasoning + tool activity + plan (structural transitions flush immediately).
-    driver
-        .push_turn_event(TurnEventReq {
-            turn_id: turn_id.clone(),
-            seq: 1,
-            event: TurnEvent::ReasoningDelta { text: "Checking build logs".to_string() },
-        })
-        .await
-        .unwrap();
-    driver
-        .push_turn_event(TurnEventReq {
-            turn_id: turn_id.clone(),
-            seq: 2,
-            event: TurnEvent::ActivityStarted {
-                activity_id: "a1".to_string(),
-                category: ToolCategory::Shell,
-                name: "cargo test".to_string(),
-                detail: Some("running suite".to_string()),
-            },
-        })
-        .await
-        .unwrap();
-    driver
-        .push_turn_event(TurnEventReq {
-            turn_id: turn_id.clone(),
-            seq: 3,
-            event: TurnEvent::PlanReplaced {
-                items: vec![TurnPlanItem { content: "Fix issue".to_string(), status: TurnPlanStatus::InProgress }],
-            },
-        })
-        .await
-        .unwrap();
-
-    // Verify unauthorized bystander click on TurnStop is rejected locally at plugin pre-validation!
-    let (_sub, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
-    let (stop_action_id, stop_vals) = InteractionAction::TurnStop { turn_id: turn_id.clone() }.to_action_and_values();
-    {
-        let mut st = gw.state.lock().await;
-        st.broadcast_change(json!({
-            "kind": "interaction",
-            "chat": SPACE_ID,
-            "message_id": card_msg_id,
-            "interaction_id": "int_bystander_stop",
-            "deadline_ms": 2500,
-            "action_id": stop_action_id.as_str(),
-            "values": stop_vals,
-            "actor": { "id": "u_stranger_99", "name": "Stranger", "kind": "user" },
-            "at_ms": TimestampMs::now_utc().as_i64(),
-        }));
-    }
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert!(
-        rx.try_recv().is_err(),
-        "bystander callback must be rejected locally without forwarding InteractionTriggered to Hub"
-    );
-    {
-        let st = gw.state.lock().await;
-        assert!(
-            st.interaction_acks.iter().any(|(id, body)| {
-                id == "int_bystander_stop" && body.get("kind").and_then(|v| v.as_str()) == Some("toast")
-            }),
-            "local pre-validation rejection must send toast ack to gateway"
-        );
-    }
-
-    // Graceful shutdown terminalizes the active card to Cancelled (grey header, collapsed panel, no stop button).
-    let closed_n = driver.shutdown_live_turns().await;
-    assert_eq!(closed_n, 1);
-    {
-        let st = gw.state.lock().await;
-        let card = st.cards.get(&card_msg_id).unwrap();
-        assert_eq!(card["header"]["template"], "grey");
-        let elems = card["body"]["elements"].as_array().unwrap();
-        assert_eq!(elems[0]["expanded"], false);
-        assert!(!elems.iter().any(|e| e["element_id"] == "turn_stop"));
-    }
-
-    // Failed initial card open degrades gracefully to plain-text fallback on close_turn.
-    {
-        let mut st = gw.state.lock().await;
-        st.send_faults.push_back(common::GatewayFault {
-            code: "upstream_unavailable".to_string(),
-            retry_after_ms: None,
-            scope: None,
-        });
-    }
-    let fb_turn = TurnId::new("turn_dsh_fallback");
-    let fb_handle = driver
-        .open_turn(OpenTurnReq {
-            turn_id: fb_turn.clone(),
-            idempotency_key: IdempotencyKey::new("idem-dsh-fb-open"),
-            expected_sender: self_id.clone(),
-            expected_mode: AccountMode::Bot,
-            target: OutboundTarget::main_timeline(SPACE_ID),
-            requester: PrincipalRef::human(PEER, "Bob"),
-            can_stop: true,
-            locale: Some("zh-CN".to_string()),
-        })
-        .await
-        .unwrap();
-    assert!(fb_handle.locator.is_none());
-    let fb_rcpt = driver
-        .close_turn(CloseTurnReq {
-            turn_id: fb_turn,
-            idempotency_key: IdempotencyKey::new("idem-dsh-fb-close"),
-            expected_sender: self_id,
-            expected_mode: AccountMode::Bot,
-            status: TurnTerminalStatus::Completed,
-            final_markdown: Some("Plain-text fallback answer.".to_string()),
-            error: None,
-            usage: None,
-            footer: None,
-        })
-        .await
-        .unwrap();
-    assert!(fb_rcpt.primary_locator.is_some());
-    assert!(!fb_rcpt.degradations.is_empty());
-    let _ = (ActivityStatus::Succeeded, MessageContent::plain(""), PrincipalId::new("x"));
-    let _ = stop_tx.send(true);
-}
-
-#[tokio::test]
-async fn delegated_user_reports_live_turn_mode_unsupported_maps_230011_and_dedups_redeliveries() {
-    use steve_channel_api::{
-        AccountMode, IdempotencyKey, MessageContent, MessageLocator, OutboundTarget, SendMessageReq, ThreadTarget,
+        AccountMode, ExpandForwardReq, ForwardExpandRef, IdempotencyKey, InteractionAck, InteractionId, MessageContent,
+        MessageLocator, OpenDirectSpaceReq, OpenTurnReq, OutboundTarget, PrincipalId, SendMessageReq, ThreadTarget,
+        TurnId,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -596,12 +398,55 @@ async fn delegated_user_reports_live_turn_mode_unsupported_maps_230011_and_dedup
     assert_eq!(hello.account_mode, AccountMode::DelegatedUser);
     assert_eq!(hello.capabilities.live_turn.gap_reason(), Some(&CapabilityGapReason::ModeUnsupported));
     assert_eq!(hello.capabilities.interactivity.gap_reason(), Some(&CapabilityGapReason::ModeUnsupported));
+    assert!(!hello.capabilities.history.spec().unwrap().supports_forward_expand);
+    assert!(!hello.capabilities.cards.spec().unwrap().can_send_outbound);
+    assert!(!hello.capabilities.audience.spec().unwrap().receives_membership_events);
 
-    // Feishu 230011 (withdrawn root message) maps cleanly to ChannelErrorCode::MessageNotFound.
+    // Unsupported gateway RPCs fail honestly without making phantom gateway calls.
+    let err_dm = driver
+        .open_direct_space(OpenDirectSpaceReq {
+            expected_sender: hello.self_principal.id.clone(),
+            expected_mode: AccountMode::DelegatedUser,
+            peer: PrincipalId::from(PEER),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_dm.code, ChannelErrorCode::CapabilityUnsupported);
+
+    let err_fwd = driver
+        .expand_forward(ExpandForwardReq {
+            locator: MessageLocator::from_source(SPACE_ID, "om_fwd_1"),
+            expand_ref: ForwardExpandRef::from("fwd_1"),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_fwd.code, ChannelErrorCode::CapabilityUnsupported);
+
+    let err_ack =
+        driver.ack_interaction(&InteractionId::from("int_1"), InteractionAck::AcceptedSilent).await.unwrap_err();
+    assert_eq!(err_ack.code, ChannelErrorCode::CapabilityUnsupported);
+
+    let err_turn = driver
+        .open_turn(OpenTurnReq {
+            turn_id: TurnId::new("turn_unsupported_1"),
+            idempotency_key: IdempotencyKey::new("idem-turn-unsupported"),
+            expected_sender: hello.self_principal.id.clone(),
+            expected_mode: AccountMode::DelegatedUser,
+            target: OutboundTarget::main_timeline(SPACE_ID),
+            requester: PrincipalRef::human(PEER, "Bob"),
+            can_stop: true,
+            locale: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_turn.code, ChannelErrorCode::CapabilityUnsupported);
+
+    // Real openlark-gateway envelope: `code: "upstream"` with `data.lark_code: 230011` (withdrawn root)
+    // maps cleanly to `ChannelErrorCode::MessageNotFound`.
     gw.state.lock().await.send_faults.push_back(common::GatewayFault {
-        code: "230011".to_string(),
-        retry_after_ms: None,
-        scope: None,
+        code: "upstream".to_string(),
+        lark_code: Some(230_011),
+        ..common::GatewayFault::default()
     });
     let err = driver
         .send_message(SendMessageReq {
