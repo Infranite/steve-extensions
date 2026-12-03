@@ -4,7 +4,7 @@
     "en": "Steve extensions",
     "zh-CN": "Steve 官方插件库"
   },
-  "updated_at": 1796149210000,
+  "updated_at": 1796332816526,
   "plugins": [
     {
       "id": "openlark",
@@ -22,8 +22,8 @@
         "zh-CN": "飞书（以你的身份）"
       },
       "summary": {
-        "en": "Read and write Feishu / Lark as the signed-in person, not as a bot, through an openlark-gateway you run yourself.",
-        "zh-CN": "通过你自己运行的 openlark-gateway，以登录者本人而不是机器人的身份读写飞书。"
+        "en": "Unified Feishu / Lark provider (IM via channel.v2, Calendar via calendar.v1, and read-only multi-domain workplace ops) running as the signed-in person over a single openlark-gateway connection.",
+        "zh-CN": "统一飞书 Provider 插件（IM channel.v2、日历 calendar.v1 与只读多域办公能力），以登录者本人身份通过单条 openlark-gateway 连接运行。"
       },
       "capabilities": [
         {
@@ -51,6 +51,10 @@
           "risk": "act_as_user"
         },
         {
+          "id": "directory.read",
+          "risk": "read"
+        },
+        {
           "id": "calendar.read",
           "risk": "read"
         },
@@ -61,8 +65,55 @@
       ],
       "homepage": "https://github.com/Infranite/steve-extensions/tree/main/plugins/openlark",
       "revoke_hint": "openlark-gateway cred revoke <id>",
-      "latest": "0.2.0",
+      "latest": "0.3.0",
       "versions": [
+        {
+          "version": "0.3.0",
+          "released_at": 1796332816526,
+          "protocol": 2,
+          "entry": "bin/steve-plugin-openlark",
+          "changelog": "### Before upgrading\n\n- Upgrade Steve Hub to the channel.v2 release first, remove the retired `openlark-connector` plugin if installed, and configure a single `openlark` gateway credential with IM, `calendar.read`, and any desired read-only workspace scopes. (#14)\n- **Breaking:** `openlark` is now a unified `kind=provider` (`protocol: 2`) plugin replacing both legacy `openlark` (v1) and `openlark-connector`. (#14)\n\n### Features\n\n- **openlark:** unify provider on channel.v2 and merge openlark-connector (#14)\n\n  Upgrades the Feishu / Lark plugin (`openlark`) to channel.v2, combining IM, Calendar, and read-only workplace operations into a single unified plugin (replacing the separate `openlark-connector` plugin) over one gateway connection. The plugin binary can also use a Hub-managed gateway companion endpoint when a store package declares one.",
+          "config": [
+            {
+              "key": "gateway_url",
+              "label": {
+                "en": "Gateway address",
+                "zh-CN": "网关地址"
+              },
+              "hint": {
+                "en": "wss://… or https://…; ws:// and http:// only for a gateway on this machine",
+                "zh-CN": "wss://… 或 https://…；ws:// 和 http:// 只用于本机上的网关"
+              },
+              "secret": false,
+              "required": true
+            },
+            {
+              "key": "gateway_token",
+              "label": {
+                "en": "Gateway credential",
+                "zh-CN": "网关凭据"
+              },
+              "hint": {
+                "en": "Create with `openlark-gateway cred create`. Grant IM (`messages.*`, `chats.read`, `reactions.write`), `calendar.read`, and optional read scopes. Steve Hub permissions are separate.",
+                "zh-CN": "用 `openlark-gateway cred create` 创建。授予 IM、calendar.read 及所需只读域权限；Steve Hub 权限单独管理。"
+              },
+              "secret": true,
+              "required": true
+            }
+          ],
+          "artifacts": {
+            "aarch64-apple-darwin": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.3.0/openlark-0.3.0-aarch64-apple-darwin.tar.gz",
+              "sha256": "524a2c931e2a2b91d67098468c4d6b5fcfd3e60304e2cf44b7ca35bc2adc11f9",
+              "size_bytes": 4556061
+            },
+            "x86_64-unknown-linux-gnu": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.3.0/openlark-0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+              "sha256": "9e3430c22b20ff92d6e95794b3bd3ff3d644293a34071fb3062dd284e3dcefd4",
+              "size_bytes": 5068200
+            }
+          }
+        },
         {
           "version": "0.2.0",
           "released_at": 1796149210000,
