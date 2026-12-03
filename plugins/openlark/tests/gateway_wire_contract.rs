@@ -918,12 +918,21 @@ async fn history_thread_history_get_messages_spaces_members_and_org_directory_ro
     assert_eq!(mp2.members.len(), 1);
     assert!(mp2.complete);
 
+    gw.state.lock().await.members_complete_override = Some(Some(true));
+    let mp_mid_forced = driver
+        .list_members(MemberListReq { space_id: SPACE_ID.into(), page_token: None, limit: Some(2) })
+        .await
+        .unwrap();
+    assert!(mp_mid_forced.next_page_token.is_some());
+    assert!(!mp_mid_forced.complete, "intermediate page carrying next_page_token MUST fail closed to complete=false");
+
     gw.state.lock().await.members_complete_override = Some(None);
     let mp_unknown = driver
         .list_members(MemberListReq { space_id: SPACE_ID.into(), page_token: None, limit: Some(10) })
         .await
         .unwrap();
     assert!(!mp_unknown.complete, "omitted complete field from gateway MUST fail closed to false");
+    gw.state.lock().await.members_complete_override = None;
 
     // 7. `org.v1` directory calls pass strict `deny_unknown_fields` and map `PersonStatus.resigned`.
     let self_ctx = driver.directory_self_context().await.unwrap();

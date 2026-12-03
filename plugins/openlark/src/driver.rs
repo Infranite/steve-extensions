@@ -1283,7 +1283,9 @@ impl ChannelDriver for OpenLarkDriver {
                 }
             }
         }
-        Ok(MemberListPage { members, next_page_token: page.next_cursor, complete: page.complete.unwrap_or(false) })
+        let next_page_token = page.next_cursor.filter(|t| !t.trim().is_empty());
+        let complete = next_page_token.is_none() && page.complete.unwrap_or(false);
+        Ok(MemberListPage { members, next_page_token, complete })
     }
 
     async fn lookup_principals(&self, req: ProfileLookupReq) -> Result<ProfileLookupRes, ChannelError> {
