@@ -134,11 +134,12 @@ impl Default for Timing {
     }
 }
 
-/// Gateway endpoints derived from `gateway_url`: agent WebSocket and HTTP media base.
+/// Gateway endpoints derived from `gateway_url`: agent WebSocket, HTTP media download base, and HTTP upload route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoints {
     pub agent: Url,
     pub media: Url,
+    pub uploads: Url,
 }
 
 /// Runtime settings for the unified `openlark` provider.
@@ -318,13 +319,16 @@ pub fn endpoints(raw: &str) -> Result<Endpoints, ConfigError> {
     let path = url.path().trim_end_matches('/');
     let prefix = path.strip_suffix("/v0/agent").unwrap_or(path).to_string();
     let mut agent = url.clone();
-    let mut media = url;
+    let mut media = url.clone();
+    let mut uploads = url;
     let schemes = if secure { ("wss", "https") } else { ("ws", "http") };
     agent.set_scheme(schemes.0).map_err(|()| ConfigError::GatewayUrl("it is not a URL"))?;
     media.set_scheme(schemes.1).map_err(|()| ConfigError::GatewayUrl("it is not a URL"))?;
+    uploads.set_scheme(schemes.1).map_err(|()| ConfigError::GatewayUrl("it is not a URL"))?;
     agent.set_path(&format!("{prefix}/v0/agent"));
     media.set_path(&format!("{prefix}/v0/media/"));
-    Ok(Endpoints { agent, media })
+    uploads.set_path(&format!("{prefix}/v0/uploads"));
+    Ok(Endpoints { agent, media, uploads })
 }
 
 /// Ensures the data directory exists and is writable.
@@ -366,9 +370,11 @@ mod tests {
         let e = endpoints("ws://127.0.0.1:7788").unwrap();
         assert_eq!(e.agent.as_str(), "ws://127.0.0.1:7788/v0/agent");
         assert_eq!(e.media.as_str(), "http://127.0.0.1:7788/v0/media/");
+        assert_eq!(e.uploads.as_str(), "http://127.0.0.1:7788/v0/uploads");
         let e = endpoints("https://gateway.example.com/lark/v0/agent").unwrap();
         assert_eq!(e.agent.as_str(), "wss://gateway.example.com/lark/v0/agent");
         assert_eq!(e.media.as_str(), "https://gateway.example.com/lark/v0/media/");
+        assert_eq!(e.uploads.as_str(), "https://gateway.example.com/lark/v0/uploads");
         assert_eq!(endpoints("http://localhost:1/").unwrap().agent.as_str(), "ws://localhost:1/v0/agent");
     }
 

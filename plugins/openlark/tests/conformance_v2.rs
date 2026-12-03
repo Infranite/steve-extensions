@@ -101,7 +101,7 @@ async fn minimal_gateway_capabilities_stay_honest_and_report_manual_revoke_comma
     assert!(!hello.capabilities.threads.is_usable());
     assert!(!hello.capabilities.interactivity.is_usable());
     assert!(!hello.capabilities.read_state.is_usable());
-    assert!(!hello.capabilities.audience.spec().unwrap().can_list_spaces);
+    assert!(hello.capabilities.audience.spec().unwrap().can_list_spaces);
     assert!(!hello.capabilities.audience.spec().unwrap().can_list_members);
     assert!(!hello.capabilities.editing.spec().unwrap().can_edit_text);
     assert!(hello.capabilities.editing.spec().unwrap().receives_inbound_edits);

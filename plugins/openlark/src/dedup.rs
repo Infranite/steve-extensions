@@ -133,6 +133,26 @@ fn trim_to_limit(receipts: &mut HashMap<String, u64>, limit: usize) {
     }
 }
 
+/// Maximum `idempotency_key` length enforced by `openlark-protocol::im::IDEMPOTENCY_KEY_MAX`.
+pub const MAX_GATEWAY_IDEMPOTENCY_KEY_LEN: usize = 64;
+
+/// Deterministically normalizes any `channel.v2` `idempotency_key` into a valid
+/// `openlark-protocol` `idempotency_key` (`1..=64` printable ASCII graphic characters).
+pub fn gateway_idempotency_key(idempotency_key: &str) -> String {
+    let trimmed = idempotency_key.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= MAX_GATEWAY_IDEMPOTENCY_KEY_LEN
+        && trimmed.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return trimmed.to_string();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"steve-openlark/gateway-idem/v1:");
+    hasher.update(trimmed.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("st-{}", &digest[..40])
+}
+
 /// Deterministically derives a Feishu-safe `uuid` (`<= 50` URL-safe ASCII chars) from any
 /// `channel.v2` `idempotency_key` (ported from `botmux` `dedupeUuid`).
 pub fn feishu_dedupe_uuid(idempotency_key: &str) -> String {

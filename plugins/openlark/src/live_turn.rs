@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 use crate::cards::{
     self, CONTINUATION_CHUNK_RUNES, CardLocale, LOADING_GIF_BYTES, ToolCardEntry, TurnCardInput, TurnCardStatus,
 };
-use crate::dedup::feishu_dedupe_uuid;
+use crate::dedup::gateway_idempotency_key;
 use crate::gateway::link::Link;
 use crate::map::{self, NotFoundKind};
 
@@ -129,7 +129,7 @@ impl TurnRuntime {
 pub struct LiveTurnManager {
     link: Arc<Link>,
     http: reqwest::Client,
-    media_base_url: url::Url,
+    uploads_url: url::Url,
     gateway_token: String,
     stream_interval: Duration,
     loading_key: Mutex<LoadingKeyState>,
@@ -142,7 +142,7 @@ impl LiveTurnManager {
     pub fn new(
         link: Arc<Link>,
         http: reqwest::Client,
-        media_base_url: url::Url,
+        uploads_url: url::Url,
         gateway_token: String,
         stream_interval_ms: u32,
     ) -> Arc<Self> {
@@ -150,7 +150,7 @@ impl LiveTurnManager {
         Arc::new(Self {
             link,
             http,
-            media_base_url,
+            uploads_url,
             gateway_token,
             stream_interval: Duration::from_millis(u64::from(clamped_ms)),
             loading_key: Mutex::new(LoadingKeyState::Unchecked),
@@ -160,7 +160,7 @@ impl LiveTurnManager {
         })
     }
 
-    /// Ensures `assets/loading.gif` has been uploaded once per account when `media_upload.v1` is
+    /// Ensures `assets/loading.gif` has been uploaded once per account when `media.v1` is
     /// available, silently falling back to `None` (`standard_icon: loading_outlined`) on error.
     async fn resolve_loading_image_key(&self) -> Option<String> {
         {
@@ -173,7 +173,7 @@ impl LiveTurnManager {
         }
 
         let st = self.link.state();
-        if !st.has_feature("media_upload.v1") {
+        if !st.has_feature("media.v1") {
             *self.loading_key.lock().await = LoadingKeyState::Unavailable;
             return None;
         }
@@ -195,11 +195,10 @@ impl LiveTurnManager {
     async fn upload_loading_gif(&self) -> Option<String> {
         let resp = self
             .http
-            .post(self.media_base_url.clone())
+            .put(self.uploads_url.clone())
+            .query(&[("name", "loading.gif")])
             .bearer_auth(&self.gateway_token)
             .header(reqwest::header::CONTENT_TYPE, "image/gif")
-            .header("X-Media-Kind", "image")
-            .header("X-File-Name", "loading.gif")
             .body(LOADING_GIF_BYTES.to_vec())
             .send()
             .await
@@ -208,8 +207,9 @@ impl LiveTurnManager {
             return None;
         }
         let body: Value = resp.json().await.ok()?;
-        body.get("asset_id")
+        body.get("upload_ref")
             .or_else(|| body.get("img_key"))
+            .or_else(|| body.get("asset_id"))
             .or_else(|| body.get("ref"))
             .and_then(Value::as_str)
             .map(str::trim)
@@ -833,13 +833,12 @@ impl LiveTurnManager {
         let (method, mut params) = build_target_rpc(target)?;
         params.insert("card".into(), card_payload.clone());
         params.insert("msg_type".into(), json!("interactive"));
-        params.insert("idempotency_key".into(), json!(idempotency_key));
-        params.insert("uuid".into(), json!(feishu_dedupe_uuid(idempotency_key)));
+        params.insert("idempotency_key".into(), json!(gateway_idempotency_key(idempotency_key)));
 
         #[derive(Deserialize)]
         struct GwSendRes {
             id: String,
-            #[serde(default)]
+            #[serde(default, alias = "om")]
             platform_id: Option<String>,
             #[serde(default)]
             thread: Option<String>,
@@ -873,7 +872,6 @@ impl LiveTurnManager {
             return Err(ChannelError::invalid_field("target", "invalid_message_locator"));
         };
         let mut params = Map::new();
-        params.insert("chat".into(), json!(locator.space_id.as_str()));
         params.insert("message".into(), json!(msg_id));
         params.insert("card".into(), card_payload.clone());
         params.insert("msg_type".into(), json!("interactive"));
@@ -900,14 +898,13 @@ impl LiveTurnManager {
         idempotency_key: &str,
     ) -> Result<(MessageLocator, Option<ThreadId>), ChannelError> {
         let (method, mut params) = build_target_rpc(target)?;
-        params.insert("text".into(), json!(text));
-        params.insert("idempotency_key".into(), json!(idempotency_key));
-        params.insert("uuid".into(), json!(feishu_dedupe_uuid(idempotency_key)));
+        params.insert("content".into(), json!({ "type": "text", "text": text }));
+        params.insert("idempotency_key".into(), json!(gateway_idempotency_key(idempotency_key)));
 
         #[derive(Deserialize)]
         struct GwSendRes {
             id: String,
-            #[serde(default)]
+            #[serde(default, alias = "om")]
             platform_id: Option<String>,
             #[serde(default)]
             thread: Option<String>,
@@ -1067,7 +1064,6 @@ fn locators_match(expected: &MessageLocator, actual: &MessageLocator) -> bool {
 
 fn build_target_rpc(target: &OutboundTarget) -> Result<(&'static str, Map<String, Value>), ChannelError> {
     let mut params = Map::new();
-    params.insert("chat".into(), json!(target.space_id.as_str()));
     match &target.thread {
         ThreadTarget::MainTimeline => {
             if let Some(reply) = &target.reply_to {
@@ -1075,8 +1071,10 @@ fn build_target_rpc(target: &OutboundTarget) -> Result<(&'static str, Map<String
                     return Err(ChannelError::invalid_field("target.reply_to", "invalid_message_locator"));
                 };
                 params.insert("message".into(), json!(mid));
+                params.insert("in_thread".into(), json!(false));
                 Ok(("messages.reply", params))
             } else {
+                params.insert("chat".into(), json!(target.space_id.as_str()));
                 Ok(("messages.send", params))
             }
         }
@@ -1084,28 +1082,32 @@ fn build_target_rpc(target: &OutboundTarget) -> Result<(&'static str, Map<String
             let Some(mid) = locator_id(locator) else {
                 return Err(ChannelError::invalid_field("target.thread.locator", "invalid_message_locator"));
             };
-            params.insert("message".into(), json!(mid));
-            params.insert("reply_in_thread".into(), json!(true));
-            if let Some(reply) = &target.reply_to
-                && let Some(rid) = locator_id(reply)
-            {
-                params.insert("quote_message".into(), json!(rid));
+            params.insert("in_thread".into(), json!(true));
+            if let Some(reply) = &target.reply_to {
+                let Some(rid) = locator_id(reply) else {
+                    return Err(ChannelError::invalid_field("target.reply_to", "invalid_message_locator"));
+                };
+                if rid == mid {
+                    params.insert("message".into(), json!(mid));
+                } else {
+                    params.insert("thread".into(), json!(mid));
+                    params.insert("reply_to".into(), json!(rid));
+                }
+            } else {
+                params.insert("message".into(), json!(mid));
             }
             Ok(("messages.reply", params))
         }
         ThreadTarget::Existing { thread_id } => {
             params.insert("thread".into(), json!(thread_id.as_str()));
-            params.insert("reply_in_thread".into(), json!(true));
+            params.insert("in_thread".into(), json!(true));
             if let Some(reply) = &target.reply_to {
                 let Some(rid) = locator_id(reply) else {
                     return Err(ChannelError::invalid_field("target.reply_to", "invalid_message_locator"));
                 };
-                params.insert("message".into(), json!(rid));
-                Ok(("messages.reply", params))
-            } else {
-                params.insert("message".into(), json!(thread_id.as_str()));
-                Ok(("messages.reply", params))
+                params.insert("reply_to".into(), json!(rid));
             }
+            Ok(("messages.reply", params))
         }
         ThreadTarget::CreateTopic { .. } => Err(ChannelError::capability_unsupported(
             steve_channel_api::CapabilityKey::Threads,

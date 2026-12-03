@@ -9,24 +9,24 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 use steve_channel_api::{
-    ActionId, ActorOrigin, AssetId, AttachmentRef, CardAction, CardActionStyle, CardField, CardHeader, CardTone,
-    ChannelError, ChannelErrorCode, ChannelLimits, ContentBlock, ContentFidelity, ContentProvenance, DegradationCode,
-    DeleteReason, DepartmentId, DepartmentRef, ErrorScope, ExternalBoundary, ForwardExpandRef, ForwardedBundle,
-    ForwardedItem, IdempotencyKey, IdentityKey, IdentityKeyKind, InlineNode, MAX_DEPT_CHAIN_DEPTH,
-    MAX_REALM_CODE_BYTES, MAX_TENANT_NAME_BYTES, MAX_VERIFIED_DOMAINS, MediaKind, MemberRole, MentionTarget,
-    MessageContent, MessageCreatedEvent, MessageDeletedInfo, MessageLocator, MessageReactionSummary, MessageSourceId,
-    NameResolutionSource, OrgMemberProfile, OrgPersonRecord, PlatformMessageId, PrincipalId, PrincipalKind,
-    PrincipalRef, RealmId, RemoteSpaceId, RetryDirective, SemanticCard, SharedObject, SharedObjectKind, SpaceKind,
-    SpaceMember, SpaceMetadata, SystemNoticeEvent, SystemNoticeKind, TenantInfo, TenantKind, TextStyleFlags, ThreadId,
-    TimestampMs, UnsupportedBlock, UnsupportedCategory, is_valid_opaque_id,
+    ActorOrigin, AssetId, AttachmentRef, CardAction, CardField, CardHeader, CardTone, ChannelError, ChannelErrorCode,
+    ChannelLimits, ContentBlock, ContentFidelity, ContentProvenance, DegradationCode, DeleteReason, DepartmentId,
+    DepartmentRef, ErrorScope, ExternalBoundary, ForwardExpandRef, ForwardedBundle, ForwardedItem, IdempotencyKey,
+    IdentityKey, IdentityKeyKind, InlineNode, MAX_DEPT_CHAIN_DEPTH, MAX_REALM_CODE_BYTES, MAX_TENANT_NAME_BYTES,
+    MAX_VERIFIED_DOMAINS, MediaKind, MemberRole, MentionTarget, MessageContent, MessageCreatedEvent,
+    MessageDeletedInfo, MessageLocator, MessageReactionSummary, MessageSourceId, NameResolutionSource,
+    OrgMemberProfile, OrgPersonRecord, PlatformMessageId, PrincipalId, PrincipalKind, PrincipalRef, RealmId,
+    RemoteSpaceId, RetryDirective, SemanticCard, SharedObject, SharedObjectKind, SpaceKind, SpaceMember, SpaceMetadata,
+    SystemNoticeEvent, SystemNoticeKind, TenantInfo, TenantKind, TextStyleFlags, ThreadId, TimestampMs,
+    UnsupportedBlock, UnsupportedCategory, is_valid_opaque_id,
 };
 
 use crate::emoji;
 use crate::gateway::client::GwError;
 use crate::gateway::link::Identity;
 use crate::gateway::wire::{
-    Chat, ChatMember, Content, GwAttachment, GwCardAction, GwCardHeader, GwDepartment, GwPersonCard, Mention, Message,
-    Person, User,
+    Chat, ChatMember, Content, GwAttachment, GwCardActionLink, GwCardHeader, GwDepartment, GwPersonCard, Mention,
+    Message, Person, User,
 };
 
 /// Consumer email domains that MUST NOT be treated as verified corporate enterprise domains.
@@ -128,12 +128,29 @@ pub enum NotFoundKind {
     Thread,
 }
 
+/// One outbound `@mention` entry matching `openlark-protocol::types::Mention`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundMention {
+    pub user: String,
+    pub name: Option<String>,
+}
+
+/// One outbound attachment matching `openlark-protocol::types::Content::{Image,File}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundAttachment {
+    pub asset_id: AssetId,
+    pub kind: MediaKind,
+    pub name: Option<String>,
+}
+
 /// Outbound gateway payload derived from a [`MessageContent`] AST.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedOutbound {
     pub text: String,
+    pub title: Option<String>,
     pub markdown: Option<String>,
-    pub attachments: Vec<AssetId>,
+    pub mentions: Vec<OutboundMention>,
+    pub attachments: Vec<OutboundAttachment>,
     pub degradations: Vec<DegradationCode>,
 }
 
@@ -367,7 +384,7 @@ pub fn org_member_profile_from_card(card: &GwPersonCard) -> OrgMemberProfile {
         .map(str::trim)
         .filter(|s| is_valid_opaque_id(s))
         .map(PrincipalId::from);
-    let active = card.person.as_ref().is_none_or(|p| p.active);
+    let active = card.person.as_ref().is_none_or(Person::is_active);
     OrgMemberProfile { department_chain: chain, title, manager_id, active }
 }
 
@@ -403,7 +420,7 @@ pub fn org_person_record(p: &Person, fallback_tenant_key: Option<&RealmId>) -> O
         .map(str::trim)
         .filter(|s| is_valid_opaque_id(s))
         .map(PrincipalId::from);
-    let rec = OrgPersonRecord { principal, tenant_key, department_chain, title, manager_id, active: p.active };
+    let rec = OrgPersonRecord { principal, tenant_key, department_chain, title, manager_id, active: p.is_active() };
     rec.validate().ok()?;
     Some(rec)
 }
@@ -496,7 +513,11 @@ pub fn classify_system_notice(text: &str, explicit_kind: Option<&str>) -> System
     let lower = text.to_ascii_lowercase();
     if lower.contains("renamed") || text.contains("修改群名") || text.contains("将群名") {
         SystemNoticeKind::SpaceRenamed
-    } else if lower.contains("joined") || lower.contains("added") || text.contains("加入") || text.contains("邀请")
+    } else if lower.contains("joined")
+        || lower.contains("added")
+        || lower.contains("invited")
+        || text.contains("加入")
+        || text.contains("邀请")
     {
         SystemNoticeKind::MemberJoined
     } else if lower.contains("left") || lower.contains("removed") || text.contains("退出") || text.contains("移出")
@@ -513,24 +534,44 @@ pub fn classify_system_notice(text: &str, explicit_kind: Option<&str>) -> System
     }
 }
 
-/// Builds a [`SystemNoticeEvent`] from a Feishu system message.
+/// Builds a [`SystemNoticeEvent`] from a Feishu system message (`system_messages.v1`).
 pub fn system_notice_from_message(msg: &Message, self_id: &str, explicit_kind: Option<&str>) -> SystemNoticeEvent {
-    let raw = msg
+    let fallback_text = if msg.content.unknown {
+        msg.content
+            .summary
+            .as_deref()
+            .or(msg.content.text.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_forbidden_placeholder(s))
+            .map(str::to_string)
+            .unwrap_or_else(|| match msg.content.system_type {
+                Some(code) => format!("Feishu system notice (type {code})"),
+                None => "Space system activity".to_string(),
+            })
+    } else {
+        msg.content
+            .text
+            .as_deref()
+            .or(msg.content.summary.as_deref())
+            .or(msg.content.markdown.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_forbidden_placeholder(s))
+            .unwrap_or("Space system activity")
+            .to_string()
+    };
+    let inlines = parse_inlines_with_mentions(&fallback_text, &msg.mentions, self_id);
+    let fidelity = if msg.content.unknown { ContentFidelity::SummaryOnly } else { ContentFidelity::Full };
+    let platform_type = msg
         .content
-        .text
-        .as_deref()
-        .or(msg.content.summary.as_deref())
-        .or(msg.content.markdown.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !is_forbidden_placeholder(s))
-        .unwrap_or("Space system activity");
-    let inlines = parse_inlines_with_mentions(raw, &msg.mentions, self_id);
+        .system_type
+        .map(|code| format!("feishu_system_{code}"))
+        .or_else(|| Some("feishu_system".to_string()));
     let content = MessageContent::from_blocks(
         vec![ContentBlock::Paragraph { inlines }],
         ContentProvenance {
-            fidelity: ContentFidelity::Full,
+            fidelity,
             native_url: msg.native_url.clone().or_else(|| msg.content.native_url.clone()),
-            platform_type: Some("feishu_system".to_string()),
+            platform_type,
         },
     );
     let notice_kind = classify_system_notice(&content.plain_fallback, explicit_kind);
@@ -788,13 +829,18 @@ fn map_card_content(
     native_url: Option<String>,
     platform_type: Option<String>,
 ) -> MessageContent {
-    let header = c.header.as_ref().and_then(map_card_header).or_else(|| {
-        c.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|t| CardHeader {
-            title: t.to_string(),
-            subtitle: None,
-            tone: CardTone::Neutral,
-        })
-    });
+    let header = c
+        .header
+        .as_ref()
+        .and_then(map_card_header)
+        .or_else(|| extract_raw_card_header(c.raw.as_ref(), c.title.as_deref()))
+        .or_else(|| {
+            c.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|t| CardHeader {
+                title: t.to_string(),
+                subtitle: None,
+                tone: CardTone::Neutral,
+            })
+        });
     let mut body = Vec::new();
     if let Some(md) = c.markdown.as_deref().or(c.text.as_deref()).filter(|s| !s.trim().is_empty()) {
         body.extend(parse_markdown_blocks(md, mentions, self_id));
@@ -806,7 +852,12 @@ fn map_card_content(
         .filter(|f| !f.label.trim().is_empty() || !f.value.trim().is_empty())
         .map(|f| CardField { label: f.label.trim().to_string(), value: f.value.trim().to_string(), short: f.short })
         .collect();
-    let actions: Vec<CardAction> = c.actions.iter().filter_map(map_card_action).collect();
+    let raw_action_labels = extract_raw_card_action_labels(c.raw.as_ref());
+    let actions: Vec<CardAction> = c
+        .actions
+        .iter()
+        .filter_map(|(action_key, link)| map_card_action_link(action_key, link, &raw_action_labels))
+        .collect();
     let footer = c
         .footer
         .as_deref()
@@ -824,15 +875,26 @@ fn map_card_content(
         );
     }
 
+    let fidelity = if c.raw_omitted && body.is_empty() { ContentFidelity::SummaryOnly } else { ContentFidelity::Full };
     let card = SemanticCard { header, body, fields, actions, footer };
     MessageContent::from_blocks(
         vec![ContentBlock::Card { card }],
         ContentProvenance {
-            fidelity: ContentFidelity::Full,
+            fidelity,
             native_url,
             platform_type: platform_type.or_else(|| Some("interactive".to_string())),
         },
     )
+}
+
+fn parse_card_tone(raw: Option<&str>) -> CardTone {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("danger" | "red" | "carmine") => CardTone::Danger,
+        Some("warn" | "warning" | "orange" | "yellow") => CardTone::Warn,
+        Some("success" | "green" | "turquoise") => CardTone::Success,
+        Some("info" | "blue" | "indigo" | "wathet") => CardTone::Info,
+        _ => CardTone::Neutral,
+    }
 }
 
 fn map_card_header(h: &GwCardHeader) -> Option<CardHeader> {
@@ -840,13 +902,7 @@ fn map_card_header(h: &GwCardHeader) -> Option<CardHeader> {
     if title.is_empty() {
         return None;
     }
-    let tone = match h.tone.as_deref().or(h.template.as_deref()).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("danger" | "red" | "carmine") => CardTone::Danger,
-        Some("warn" | "warning" | "orange" | "yellow") => CardTone::Warn,
-        Some("success" | "green" | "turquoise") => CardTone::Success,
-        Some("info" | "blue" | "indigo" | "wathet") => CardTone::Info,
-        _ => CardTone::Neutral,
-    };
+    let tone = parse_card_tone(h.tone.as_deref().or(h.template.as_deref()));
     Some(CardHeader {
         title: title.to_string(),
         subtitle: h.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
@@ -854,22 +910,113 @@ fn map_card_header(h: &GwCardHeader) -> Option<CardHeader> {
     })
 }
 
-fn map_card_action(a: &GwCardAction) -> Option<CardAction> {
-    let label = a.label.trim();
-    if label.is_empty() {
-        return None;
+fn extract_card_text_field(val: Option<&Value>) -> Option<String> {
+    match val? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Object(obj) => obj
+            .get("content")
+            .or_else(|| obj.get("text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        _ => None,
     }
-    if a.kind.eq_ignore_ascii_case("link") || a.url.is_some() {
-        let url = a.url.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
-        return Some(CardAction::Link { label: label.to_string(), url: url.to_string() });
+}
+
+/// Extracts structured Card 1.0/2.0 header metadata (`title`, `subtitle`, `template` tone) from
+/// `Content::Card.raw["header"]` when `openlark-gateway` (`card_raw.v1`) attaches sanitized `raw`.
+fn extract_raw_card_header(raw: Option<&Value>, fallback_title: Option<&str>) -> Option<CardHeader> {
+    let header_obj = raw?.get("header")?.as_object()?;
+    let title = extract_card_text_field(header_obj.get("title"))
+        .or_else(|| fallback_title.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
+    let subtitle = extract_card_text_field(header_obj.get("subtitle"));
+    let tone = parse_card_tone(header_obj.get("template").and_then(Value::as_str));
+    Some(CardHeader { title, subtitle, tone })
+}
+
+/// Scans sanitized Card 1.0 / 2.0 `raw` JSON to recover button labels keyed by action id or URL.
+fn extract_raw_card_action_labels(raw: Option<&Value>) -> HashMap<String, String> {
+    fn walk(val: &Value, depth: usize, out: &mut HashMap<String, String>) {
+        if depth > 12 {
+            return;
+        }
+        match val {
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, depth + 1, out);
+                }
+            }
+            Value::Object(obj) => {
+                if obj.get("tag").and_then(Value::as_str) == Some("button")
+                    && let Some(label) = extract_card_text_field(obj.get("text"))
+                {
+                    for key_field in ["action_id", "element_id", "name"] {
+                        if let Some(id) = obj.get(key_field).and_then(Value::as_str).map(str::trim)
+                            && !id.is_empty()
+                        {
+                            out.entry(id.to_string()).or_insert_with(|| label.clone());
+                        }
+                    }
+                    if let Some(url) = obj.get("url").and_then(Value::as_str).map(str::trim)
+                        && !url.is_empty()
+                    {
+                        out.entry(url.to_string()).or_insert_with(|| label.clone());
+                    }
+                    if let Some(url) =
+                        obj.get("multi_url").and_then(|m| m.get("url")).and_then(Value::as_str).map(str::trim)
+                        && !url.is_empty()
+                    {
+                        out.entry(url.to_string()).or_insert_with(|| label.clone());
+                    }
+                    if let Some(behaviors) = obj.get("behaviors").and_then(Value::as_array) {
+                        for b in behaviors {
+                            if let Some(url) =
+                                b.get("default_url").or_else(|| b.get("url")).and_then(Value::as_str).map(str::trim)
+                                && !url.is_empty()
+                            {
+                                out.entry(url.to_string()).or_insert_with(|| label.clone());
+                            }
+                        }
+                    }
+                }
+                for child in obj.values() {
+                    if matches!(child, Value::Array(_) | Value::Object(_)) {
+                        walk(child, depth + 1, out);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-    let id = a.id.as_deref().map(str::trim).filter(|s| is_valid_opaque_id(s))?;
-    let style = match a.style.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("primary") => CardActionStyle::Primary,
-        Some("danger") => CardActionStyle::Danger,
-        _ => CardActionStyle::Default,
-    };
-    Some(CardAction::Button { action_id: ActionId::from(id), label: label.to_string(), style, disabled: a.disabled })
+
+    let mut labels = HashMap::new();
+    if let Some(root) = raw {
+        walk(root, 0, &mut labels);
+    }
+    labels
+}
+
+fn is_browsable_card_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("mailto:")
+}
+
+fn map_card_action_link(
+    action_key: &str,
+    link: &GwCardActionLink,
+    raw_labels: &HashMap<String, String>,
+) -> Option<CardAction> {
+    let url = link.url.as_deref().map(str::trim).filter(|u| is_browsable_card_url(u))?;
+    let label =
+        raw_labels.get(action_key).or_else(|| raw_labels.get(url)).cloned().unwrap_or_else(|| "Open link".to_string());
+    Some(CardAction::Link { label, url: url.to_string() })
 }
 
 fn append_embedded_attachments(blocks: &mut Vec<ContentBlock>, c: &Content) {
@@ -1360,8 +1507,8 @@ fn parse_inline_style(slice: &str) -> Option<(usize, TextStyleFlags, &str)> {
     None
 }
 
-/// Validates and renders a `channel.v2` [`MessageContent`] into gateway outbound text/markdown
-/// plus any attached asset IDs and explicit [`DegradationCode`]s.
+/// Validates and renders a `channel.v2` [`MessageContent`] into strict `openlark-protocol`
+/// outbound text/markdown, mentions, attachments, and explicit [`DegradationCode`]s.
 pub fn render_outbound_content(
     content: &MessageContent,
     limits: &ChannelLimits,
@@ -1371,11 +1518,12 @@ pub fn render_outbound_content(
     }
     let mut degradations = Vec::new();
     let mut attachments = Vec::new();
+    let mut mentions = Vec::new();
     let mut has_rich = false;
     let mut md_parts = Vec::new();
 
     for block in &content.blocks {
-        render_block_markdown(block, &mut md_parts, &mut attachments, &mut degradations, &mut has_rich);
+        render_block_markdown(block, &mut md_parts, &mut mentions, &mut attachments, &mut degradations, &mut has_rich);
     }
 
     let rendered = if md_parts.is_empty() { content.plain_fallback.clone() } else { md_parts.join("\n\n") };
@@ -1399,7 +1547,7 @@ pub fn render_outbound_content(
     }
 
     let markdown = has_rich.then(|| rendered.clone());
-    Ok(RenderedOutbound { text: rendered, markdown, attachments, degradations })
+    Ok(RenderedOutbound { text: rendered, title: None, markdown, mentions, attachments, degradations })
 }
 
 fn violation_code(v: &steve_channel_api::ContentViolation) -> &'static str {
@@ -1422,16 +1570,23 @@ fn push_unique_degradation(list: &mut Vec<DegradationCode>, code: DegradationCod
     }
 }
 
+fn push_unique_mention(list: &mut Vec<OutboundMention>, user: String, name: Option<String>) {
+    if !list.iter().any(|m| m.user == user) {
+        list.push(OutboundMention { user, name });
+    }
+}
+
 fn render_block_markdown(
     block: &ContentBlock,
     out: &mut Vec<String>,
-    attachments: &mut Vec<AssetId>,
+    mentions: &mut Vec<OutboundMention>,
+    attachments: &mut Vec<OutboundAttachment>,
     degradations: &mut Vec<DegradationCode>,
     has_rich: &mut bool,
 ) {
     match block {
         ContentBlock::Paragraph { inlines } | ContentBlock::Footer { inlines } => {
-            let line = render_inlines_markdown(inlines, has_rich);
+            let line = render_inlines_markdown(inlines, mentions, has_rich);
             if !line.is_empty() {
                 out.push(line);
             }
@@ -1439,7 +1594,7 @@ fn render_block_markdown(
         ContentBlock::Heading { level, inlines } => {
             *has_rich = true;
             let prefix = "#".repeat((*level).clamp(1, 6) as usize);
-            out.push(format!("{prefix} {}", render_inlines_markdown(inlines, has_rich)));
+            out.push(format!("{prefix} {}", render_inlines_markdown(inlines, mentions, has_rich)));
         }
         ContentBlock::List { ordered, start, items } => {
             *has_rich = true;
@@ -1447,7 +1602,7 @@ fn render_block_markdown(
             for (idx, item) in items.iter().enumerate() {
                 let mut item_parts = Vec::new();
                 for sub in item {
-                    render_block_markdown(sub, &mut item_parts, attachments, degradations, has_rich);
+                    render_block_markdown(sub, &mut item_parts, mentions, attachments, degradations, has_rich);
                 }
                 let text = item_parts.join(" ");
                 if *ordered {
@@ -1464,7 +1619,7 @@ fn render_block_markdown(
             *has_rich = true;
             let mut inner = Vec::new();
             for sub in blocks {
-                render_block_markdown(sub, &mut inner, attachments, degradations, has_rich);
+                render_block_markdown(sub, &mut inner, mentions, attachments, degradations, has_rich);
             }
             let quoted: Vec<String> = inner.join("\n").lines().map(|l| format!("> {l}")).collect();
             if !quoted.is_empty() {
@@ -1481,7 +1636,11 @@ fn render_block_markdown(
             out.push("---".to_string());
         }
         ContentBlock::Attachment { attachment } => {
-            attachments.push(attachment.asset_id.clone());
+            attachments.push(OutboundAttachment {
+                asset_id: attachment.asset_id.clone(),
+                kind: attachment.kind,
+                name: attachment.name.clone(),
+            });
             if let Some(caption) = attachment.caption.as_deref().filter(|s| !s.trim().is_empty()) {
                 out.push(caption.to_string());
             }
@@ -1497,13 +1656,13 @@ fn render_block_markdown(
                 }
             }
             for sub in &card.body {
-                render_block_markdown(sub, &mut lines, attachments, degradations, has_rich);
+                render_block_markdown(sub, &mut lines, mentions, attachments, degradations, has_rich);
             }
             for f in &card.fields {
                 lines.push(format!("**{}**: {}", f.label, f.value));
             }
             if let Some(footer) = &card.footer {
-                lines.push(render_inlines_markdown(footer, has_rich));
+                lines.push(render_inlines_markdown(footer, mentions, has_rich));
             }
             if !lines.is_empty() {
                 out.push(lines.join("\n"));
@@ -1537,14 +1696,14 @@ fn render_block_markdown(
     }
 }
 
-fn render_inlines_markdown(inlines: &[InlineNode], has_rich: &mut bool) -> String {
+fn render_inlines_markdown(inlines: &[InlineNode], mentions: &mut Vec<OutboundMention>, has_rich: &mut bool) -> String {
     let mut out = String::new();
     for node in inlines {
         match node {
             InlineNode::Text { text } => out.push_str(text),
             InlineNode::Styled { flags, children } => {
                 *has_rich = true;
-                let inner = render_inlines_markdown(children, has_rich);
+                let inner = render_inlines_markdown(children, mentions, has_rich);
                 let mut wrapped = inner;
                 if flags.code {
                     wrapped = format!("`{wrapped}`");
@@ -1563,15 +1722,22 @@ fn render_inlines_markdown(inlines: &[InlineNode], has_rich: &mut bool) -> Strin
             }
             InlineNode::Link { url, label } => {
                 *has_rich = true;
-                let label_text = render_inlines_markdown(label, has_rich);
+                let label_text = render_inlines_markdown(label, mentions, has_rich);
                 out.push_str(&format!("[{label_text}]({url})"));
             }
             InlineNode::Mention { target } => match target {
                 MentionTarget::User { principal, .. } => {
+                    let label = principal.readable_label();
                     out.push('@');
-                    out.push_str(principal.readable_label());
+                    out.push_str(label);
+                    if is_valid_opaque_id(principal.id.as_str()) {
+                        push_unique_mention(mentions, principal.id.as_str().to_string(), Some(label.to_string()));
+                    }
                 }
-                MentionTarget::All => out.push_str("@all"),
+                MentionTarget::All => {
+                    out.push_str("@all");
+                    push_unique_mention(mentions, "all".to_string(), None);
+                }
                 MentionTarget::Here => out.push_str("@here"),
                 MentionTarget::Role { label, .. } => {
                     out.push('@');
@@ -1589,15 +1755,61 @@ fn render_inlines_markdown(inlines: &[InlineNode], has_rich: &mut bool) -> Strin
     out
 }
 
-/// Builds gateway RPC params for `messages.send` / `messages.reply` with optional markdown/attachments.
-pub fn attach_outbound_body(params: &mut Map<String, Value>, rendered: &RenderedOutbound) {
-    params.insert("text".to_string(), json!(rendered.text));
-    if let Some(md) = &rendered.markdown {
-        params.insert("markdown".to_string(), json!(md));
+/// Attaches strict `openlark-protocol::types::Content` (`content`) and optional `mentions` to
+/// `messages.send`, `messages.reply`, or `messages.edit` RPC params.
+///
+/// - When `allow_media` is `true` and `rendered.attachments` is non-empty, emits `Content::Image`
+///   or `Content::File` without `mentions` (the gateway rejects mentions on image/file messages).
+/// - When `rendered.markdown` is present, emits `Content::Post` (`title` optional, `markdown`).
+/// - Otherwise emits `Content::Text` (`text`).
+pub fn attach_outbound_body(params: &mut Map<String, Value>, rendered: &RenderedOutbound, allow_media: bool) {
+    if allow_media && let Some(att) = rendered.attachments.first() {
+        let content = match att.kind {
+            MediaKind::Image => json!({
+                "type": "image",
+                "ref": att.asset_id.as_str(),
+            }),
+            _ => {
+                let name = att.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("attachment");
+                json!({
+                    "type": "file",
+                    "ref": att.asset_id.as_str(),
+                    "name": name,
+                })
+            }
+        };
+        params.insert("content".to_string(), content);
+        return;
     }
-    if !rendered.attachments.is_empty() {
-        let refs: Vec<&str> = rendered.attachments.iter().map(AssetId::as_str).collect();
-        params.insert("attachments".to_string(), json!(refs));
+
+    if let Some(md) = &rendered.markdown {
+        let mut obj = Map::new();
+        obj.insert("type".to_string(), json!("post"));
+        if let Some(title) = rendered.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("title".to_string(), json!(title));
+        }
+        obj.insert("markdown".to_string(), json!(md));
+        params.insert("content".to_string(), Value::Object(obj));
+    } else {
+        params.insert(
+            "content".to_string(),
+            json!({
+                "type": "text",
+                "text": rendered.text,
+            }),
+        );
+    }
+
+    if !rendered.mentions.is_empty() {
+        let wire_mentions: Vec<Value> = rendered
+            .mentions
+            .iter()
+            .map(|m| match &m.name {
+                Some(name) => json!({ "user": m.user, "name": name }),
+                None => json!({ "user": m.user }),
+            })
+            .collect();
+        params.insert("mentions".to_string(), Value::Array(wire_mentions));
     }
 }
 
@@ -1692,7 +1904,14 @@ pub fn map_gw_error(err: GwError, not_found: NotFoundKind) -> ChannelError {
                 "cursor_unknown" => {
                     ChannelError::simple(ChannelErrorCode::CursorUnknown, RetryDirective::Never, ErrorScope::Operation)
                 }
-                "invalid_params" | "invalid_request" => ChannelError::invalid_field("params", "gateway_rejected"),
+                "sender_changed" => ChannelError::simple(
+                    ChannelErrorCode::AccountChanged,
+                    RetryDirective::Never,
+                    ErrorScope::Connection,
+                ),
+                "invalid" | "invalid_params" | "invalid_request" => {
+                    ChannelError::invalid_field("params", "gateway_rejected")
+                }
                 "upstream_unavailable" | "unavailable" | "upstream" => ChannelError::simple(
                     ChannelErrorCode::UpstreamUnavailable,
                     RetryDirective::Backoff,

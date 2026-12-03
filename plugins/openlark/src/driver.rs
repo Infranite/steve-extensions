@@ -45,7 +45,7 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 use crate::cards::MAX_ANSWER_RUNES;
 use crate::config::Settings;
 use crate::connector;
-use crate::dedup::{AccountPacer, InboundDedupStore, feishu_dedupe_uuid};
+use crate::dedup::{AccountPacer, InboundDedupStore, gateway_idempotency_key};
 use crate::emoji;
 use crate::gateway::client::GwError;
 use crate::gateway::link::{Identity, Link, LinkState, LinkStatus, Session};
@@ -93,6 +93,21 @@ const MANUAL_REVOKE_COMMAND: &str = "openlark-gateway cred list && openlark-gate
 
 /// Prefix for resumable `channel.v2` cursors issued by this plugin.
 const CURSOR_PREFIX: &str = "gw:";
+
+/// Valid `openlark-protocol::change::ChangeKind` values requested on `changes.subscribe`.
+const SUBSCRIBE_CHANGE_KINDS: &[&str] = &["message", "chat", "reaction", "gap"];
+
+/// `openlark-protocol::im::CHATS_LIST_MAX`.
+const GATEWAY_CHATS_LIST_MAX: u32 = 100;
+
+/// `openlark-protocol::im::MEMBERS_MAX`.
+const GATEWAY_MEMBERS_MAX: u32 = 200;
+
+/// `openlark-protocol::im::HISTORY_MAX`.
+const GATEWAY_HISTORY_MAX: u32 = 100;
+
+/// `openlark-protocol::org::limits::PEOPLE_SEARCH_MAX`.
+const GATEWAY_PEOPLE_SEARCH_MAX: u32 = 50;
 
 /// Live override applied when the gateway pushes explicit `auth_state` / `write_mode` transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,7 +220,7 @@ impl OpenLarkDriver {
         let live_turns = LiveTurnManager::new(
             Arc::clone(&link),
             http.clone(),
-            settings.gateway.media.clone(),
+            settings.gateway.uploads.clone(),
             settings.gateway_token.as_str().to_string(),
             DEFAULT_STREAM_UPDATE_INTERVAL_MS,
         );
@@ -364,7 +379,7 @@ impl OpenLarkDriver {
         if !st.has_feature("org.v1") || !st.has_scope("people.read") {
             return None;
         }
-        let card = self.link.call::<GwPersonCard>("people.get", json!({ "reference": identity.user.id })).await.ok()?;
+        let card = self.link.call::<GwPersonCard>("people.get", json!({ "user": identity.user.id })).await.ok()?;
         let profile = map::org_member_profile_from_card(&card);
         if profile.validate().is_ok() {
             *self.self_org_cache.lock().await = Some(profile.clone());
@@ -483,7 +498,7 @@ impl OpenLarkDriver {
                             }
                         }
                     }
-                    book.record_member_scan_page(space_id, page.next, page.complete);
+                    book.record_member_scan_page(space_id, page.next_cursor, page.complete.unwrap_or(false));
                 }
                 if let Some(name) = found {
                     sender.display_name = Some(name);
@@ -496,24 +511,30 @@ impl OpenLarkDriver {
         // Tier 4b: bounded surrounding `@mention` scan (<= MENTION_SCAN_WINDOW_PAGES pages).
         if st.has_feature("history_time.v1") && st.has_scope("messages.read") && is_valid_opaque_id(space_id) {
             let mut cursor: Option<String> = None;
-            let from_ms = created_ms.saturating_sub(MENTION_SCAN_LOOKBACK_MS);
+            let from_ms = created_ms.saturating_sub(MENTION_SCAN_LOOKBACK_MS).max(0);
             let to_ms = created_ms.saturating_add(MENTION_SCAN_LOOKAHEAD_MS);
             for _ in 0..MENTION_SCAN_WINDOW_PAGES {
                 let mut params = Map::new();
                 params.insert("chat".to_string(), json!(space_id));
-                params.insert("after_ms".to_string(), json!(from_ms));
-                params.insert("before_ms".to_string(), json!(to_ms));
                 params.insert("limit".to_string(), json!(NAME_SCAN_PAGE_LIMIT));
                 if let Some(cur) = cursor.take() {
-                    params.insert("cursor".to_string(), json!(cur));
+                    params.insert("after".to_string(), json!(cur));
+                } else {
+                    params.insert("at_ms".to_string(), json!(from_ms));
+                    params.insert("at_direction".to_string(), json!("after"));
                 }
                 let Ok(page) = self.link.call::<GwHistoryPage>("messages.history", Value::Object(params)).await else {
                     break;
                 };
                 let mut found: Option<String> = None;
+                let mut passed_window = false;
                 {
                     let mut book = self.name_book.lock().await;
                     for item in &page.items {
+                        if item.created_ms > to_ms {
+                            passed_window = true;
+                            continue;
+                        }
                         if let Some(name) = map::display(&item.sender) {
                             book.record(&item.sender.id, &name, NameResolutionSource::MessageInline);
                             if item.sender.id == sender.id.as_str() && found.is_none() {
@@ -539,7 +560,10 @@ impl OpenLarkDriver {
                     sender.name_source = Some(NameResolutionSource::MentionWindow);
                     return;
                 }
-                cursor = page.prev.or(page.next);
+                if passed_window {
+                    break;
+                }
+                cursor = page.next;
                 if cursor.is_none() {
                     break;
                 }
@@ -678,9 +702,9 @@ impl OpenLarkDriver {
 
         let after = self.stream_hub.lock().await.last_gw_seq;
         let params = if after > 0 {
-            json!({ "after": after, "kinds": ["message", "reaction", "system_notice", "gap", "auth_state", "cursor_expired"] })
+            json!({ "after": after, "kinds": SUBSCRIBE_CHANGE_KINDS })
         } else {
-            json!({ "from_head": true, "kinds": ["message", "reaction", "system_notice", "gap", "auth_state", "cursor_expired"] })
+            json!({ "from_head": true, "kinds": SUBSCRIBE_CHANGE_KINDS })
         };
         match conn.call::<Subscribed>("changes.subscribe", params).await {
             Ok(sub) => {
@@ -745,29 +769,35 @@ impl OpenLarkDriver {
                     let Some(msg_id) = ch.message_id.as_deref().filter(|s| is_valid_opaque_id(s)) else {
                         continue;
                     };
-                    let Some(emoji_raw) = ch.emoji.as_deref().filter(|s| !s.trim().is_empty()) else {
+                    let Some(rx) = ch.reaction else {
                         continue;
                     };
-                    let op = match ch.op.as_deref() {
-                        Some("remove") | Some("delete") => ReactionOp::Remove,
+                    let emoji_raw = rx.emoji.trim();
+                    if emoji_raw.is_empty() {
+                        continue;
+                    }
+                    let op = match rx.action.trim().to_ascii_lowercase().as_str() {
+                        "remove" | "delete" => ReactionOp::Remove,
                         _ => ReactionOp::Add,
                     };
-                    let actor_user = ch.actor.clone().unwrap_or_default();
-                    let actor = map::principal_ref(&actor_user, None);
-                    let actor_origin = if ch.mine || actor.id.as_str() == self_id {
+                    let actor = map::principal_ref(&rx.user, None);
+                    let actor_origin = if rx.auto {
+                        ActorOrigin::SelfViaPlugin { idempotency_key: None }
+                    } else if rx.mine || ch.mine || actor.id.as_str() == self_id {
                         ActorOrigin::SelfManual
                     } else {
                         ActorOrigin::Peer
                     };
+                    let rx_occurred_at = rx.at_ms.map(TimestampMs::new).unwrap_or(occurred_at);
                     let event = InboundEvent::ReactionChanged(ReactionChangedEvent {
                         target: MessageLocator::from_source(space_id, msg_id),
                         actor,
                         actor_origin,
                         emoji: emoji::lark_key_to_emoji_ref(emoji_raw),
                         op,
-                        reaction_id: ch.reaction_id.as_deref().filter(|s| is_valid_opaque_id(s)).map(ReactionId::from),
+                        reaction_id: None,
                     });
-                    self.push_inbound_event(event, occurred_at).await;
+                    self.push_inbound_event(event, rx_occurred_at).await;
                 }
                 "gap" => {
                     let reason = match ch.reason.as_deref() {
@@ -1299,10 +1329,13 @@ impl ChannelDriver for OpenLarkDriver {
             params.insert("cursor".to_string(), json!(tok));
         }
         if let Some(lim) = req.limit {
-            params.insert("limit".to_string(), json!(lim.clamp(1, 200)));
+            params.insert("limit".to_string(), json!(lim.clamp(1, GATEWAY_CHATS_LIST_MAX)));
         }
         let page: ChatListPage = self.gw("chats.list", Value::Object(params)).await?;
-        Ok(SpaceListPage { spaces: page.items.iter().map(map::space_metadata).collect(), next_page_token: page.next })
+        Ok(SpaceListPage {
+            spaces: page.items.iter().map(map::space_metadata).collect(),
+            next_page_token: page.next_cursor,
+        })
     }
 
     async fn list_members(&self, req: MemberListReq) -> Result<MemberListPage, ChannelError> {
@@ -1321,7 +1354,7 @@ impl ChannelDriver for OpenLarkDriver {
             params.insert("cursor".to_string(), json!(tok));
         }
         if let Some(lim) = req.limit {
-            params.insert("limit".to_string(), json!(lim.clamp(1, 200)));
+            params.insert("limit".to_string(), json!(lim.clamp(1, GATEWAY_MEMBERS_MAX)));
         }
         let page: ChatMembersPage = match self.link.call("chats.members", Value::Object(params)).await {
             Ok(p) => p,
@@ -1336,7 +1369,7 @@ impl ChannelDriver for OpenLarkDriver {
                 }
             }
         }
-        Ok(MemberListPage { members, next_page_token: page.next, complete: page.complete })
+        Ok(MemberListPage { members, next_page_token: page.next_cursor, complete: page.complete.unwrap_or(false) })
     }
 
     async fn lookup_principals(&self, req: ProfileLookupReq) -> Result<ProfileLookupRes, ChannelError> {
@@ -1443,11 +1476,7 @@ impl ChannelDriver for OpenLarkDriver {
                 out.push(None);
                 continue;
             };
-            match self
-                .link
-                .call::<GwMessage>("messages.get", json!({ "chat": loc.space_id.as_str(), "message": msg_id }))
-                .await
-            {
+            match self.link.call::<GwMessage>("messages.get", json!({ "message": msg_id })).await {
                 Ok(m) => {
                     let plugin_idem = if m.sender.id == self_id {
                         let (preview, _) = map::message_content(&m, &self_id);
@@ -1487,18 +1516,38 @@ impl ChannelDriver for OpenLarkDriver {
             return Err(ChannelError::invalid_field("space_id", "invalid_opaque_id"));
         }
         let max_lim = self.build_limits().clamped_to_ceiling().history_max_limit as u32;
-        let limit = req.limit.clamp(1, max_lim);
+        let limit = req.limit.clamp(1, max_lim.min(GATEWAY_HISTORY_MAX));
         let mut params = Map::new();
         params.insert("chat".to_string(), json!(req.space_id.as_str()));
-        params.insert("after_ms".to_string(), json!(req.from_ms.as_i64()));
-        params.insert("before_ms".to_string(), json!(req.to_ms.as_i64()));
         params.insert("limit".to_string(), json!(limit));
         if let Some(tok) = req.page_token {
-            params.insert("cursor".to_string(), json!(tok));
+            match req.order {
+                HistoryOrder::Asc => {
+                    params.insert("after".to_string(), json!(tok));
+                }
+                HistoryOrder::Desc => {
+                    params.insert("before".to_string(), json!(tok));
+                }
+            }
+        } else {
+            match req.order {
+                HistoryOrder::Asc => {
+                    params.insert("at_ms".to_string(), json!(req.from_ms.as_i64().max(0)));
+                    params.insert("at_direction".to_string(), json!("after"));
+                }
+                HistoryOrder::Desc => {
+                    params.insert("at_ms".to_string(), json!(req.to_ms.as_i64().max(0)));
+                    params.insert("at_direction".to_string(), json!("before"));
+                }
+            }
         }
         let page: GwHistoryPage = match self.link.call("messages.history", Value::Object(params)).await {
             Ok(p) => p,
             Err(e) => return Err(self.gw_err_with(e, NotFoundKind::Space).await),
+        };
+        let passed_window = match req.order {
+            HistoryOrder::Asc => page.items.iter().any(|m| m.created_ms >= req.to_ms.as_i64()),
+            HistoryOrder::Desc => page.items.iter().any(|m| m.created_ms < req.from_ms.as_i64()),
         };
         let self_id = st.identity.map(|i| i.user.id).unwrap_or_default();
         let mut messages: Vec<MessageCreatedEvent> = page
@@ -1516,9 +1565,13 @@ impl ChannelDriver for OpenLarkDriver {
             HistoryOrder::Asc => messages.sort_by_key(|m| m.created_at),
             HistoryOrder::Desc => messages.sort_by_key(|m| std::cmp::Reverse(m.created_at)),
         }
-        let next_page_token = match req.order {
-            HistoryOrder::Asc => page.next,
-            HistoryOrder::Desc => page.prev,
+        let next_page_token = if passed_window {
+            None
+        } else {
+            match req.order {
+                HistoryOrder::Asc => page.next,
+                HistoryOrder::Desc => page.prev,
+            }
         };
         Ok(HistoryPage { messages, next_page_token, complete: true })
     }
@@ -1534,15 +1587,25 @@ impl ChannelDriver for OpenLarkDriver {
             ));
         }
         let max_lim = self.build_limits().clamped_to_ceiling().history_max_limit as u32;
-        let limit = req.limit.clamp(1, max_lim);
+        let limit = req.limit.clamp(1, max_lim.min(GATEWAY_HISTORY_MAX));
         let mut params = Map::new();
         params.insert("chat".to_string(), json!(req.space_id.as_str()));
         params.insert("thread".to_string(), json!(req.thread_id.as_str()));
         params.insert("limit".to_string(), json!(limit));
         if let Some(tok) = req.page_token {
-            params.insert("cursor".to_string(), json!(tok));
+            match req.order {
+                HistoryOrder::Asc => {
+                    params.insert("after".to_string(), json!(tok));
+                }
+                HistoryOrder::Desc => {
+                    params.insert("before".to_string(), json!(tok));
+                }
+            }
+        } else if req.order == HistoryOrder::Asc {
+            params.insert("at_ms".to_string(), json!(0));
+            params.insert("at_direction".to_string(), json!("after"));
         }
-        let page: GwHistoryPage = match self.link.call("messages.thread_history", Value::Object(params)).await {
+        let page: GwHistoryPage = match self.link.call("messages.history", Value::Object(params)).await {
             Ok(p) => p,
             Err(e) => return Err(self.gw_err_with(e, NotFoundKind::Thread).await),
         };
@@ -1691,9 +1754,7 @@ impl ChannelDriver for OpenLarkDriver {
                 continue;
             }
             // Prefer hydrating full message via `messages.get` when available; fall back to search hit.
-            if let Ok(full) =
-                self.link.call::<GwMessage>("messages.get", json!({ "chat": space_id, "message": msg_id })).await
-            {
+            if let Ok(full) = self.link.call::<GwMessage>("messages.get", json!({ "message": msg_id })).await {
                 let origin = if full.sender.id == self_id { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
                 messages.push(map::message_created(&full, &self_id, origin, true));
             } else {
@@ -1778,17 +1839,16 @@ impl ChannelDriver for OpenLarkDriver {
         {
             params.insert("card".to_string(), crate::cards::render_semantic_card(card));
             params.insert("msg_type".to_string(), json!("interactive"));
-            params.insert("text".to_string(), json!(rendered.text));
         } else {
-            map::attach_outbound_body(&mut params, &rendered);
+            map::attach_outbound_body(&mut params, &rendered, true);
         }
-        params.insert("idempotency_key".to_string(), json!(req.idempotency_key.as_str()));
-        params.insert("uuid".to_string(), json!(feishu_dedupe_uuid(req.idempotency_key.as_str())));
+        params.insert("idempotency_key".to_string(), json!(gateway_idempotency_key(req.idempotency_key.as_str())));
+        params.insert("expected_sender".to_string(), json!(req.expected_sender.as_str()));
 
         #[derive(Deserialize)]
         struct GwSendRes {
             id: String,
-            #[serde(default)]
+            #[serde(default, alias = "om")]
             platform_id: Option<String>,
             #[serde(default)]
             thread: Option<String>,
@@ -1874,9 +1934,9 @@ impl ChannelDriver for OpenLarkDriver {
         }
 
         let mut params = Map::new();
-        params.insert("chat".to_string(), json!(req.target.space_id.as_str()));
         params.insert("message".to_string(), json!(msg_id));
-        map::attach_outbound_body(&mut params, &rendered);
+        map::attach_outbound_body(&mut params, &rendered, false);
+        params.insert("expected_sender".to_string(), json!(req.expected_sender.as_str()));
 
         #[derive(Deserialize)]
         struct GwEditRes {
@@ -1920,11 +1980,7 @@ impl ChannelDriver for OpenLarkDriver {
         {
             return Ok(());
         }
-        match self
-            .link
-            .call::<Value>("messages.recall", json!({ "chat": req.target.space_id.as_str(), "message": msg_id }))
-            .await
-        {
+        match self.link.call::<Value>("messages.recall", json!({ "message": msg_id })).await {
             Ok(_) => {
                 self.idem.lock().await.record(&req.idempotency_key, "delete", payload_hash, StoredReceipt::Delete);
                 Ok(())
@@ -1956,22 +2012,11 @@ impl ChannelDriver for OpenLarkDriver {
             return Ok(receipt);
         }
 
-        let (method, params) = match req.op {
-            ReactionOp::Add => (
-                "reactions.add",
-                json!({ "chat": req.target.space_id.as_str(), "message": msg_id, "emoji": lark_emoji }),
-            ),
-            ReactionOp::Remove => {
-                let mut m = Map::new();
-                m.insert("chat".to_string(), json!(req.target.space_id.as_str()));
-                m.insert("message".to_string(), json!(msg_id));
-                m.insert("emoji".to_string(), json!(lark_emoji));
-                if let Some(rid) = &req.reaction_id {
-                    m.insert("reaction_id".to_string(), json!(rid.as_str()));
-                }
-                ("reactions.remove", Value::Object(m))
-            }
+        let method = match req.op {
+            ReactionOp::Add => "reactions.add",
+            ReactionOp::Remove => "reactions.remove",
         };
+        let params = json!({ "message": msg_id, "emoji": lark_emoji });
 
         let val = match self.link.call::<Value>(method, params).await {
             Ok(v) => v,
@@ -1981,6 +2026,7 @@ impl ChannelDriver for OpenLarkDriver {
             ReactionOp::Add => {
                 let rid = val
                     .get("reaction_id")
+                    .or_else(|| val.get("reaction"))
                     .or_else(|| val.get("id"))
                     .and_then(Value::as_str)
                     .filter(|s| is_valid_opaque_id(s))
@@ -2388,18 +2434,27 @@ impl ChannelDriver for OpenLarkDriver {
         }
         let sha256_hex = hex::encode(Sha256::digest(&req.bytes));
         let size_bytes = req.bytes.len() as u64;
-        let mut builder = self
+        let default_name = match req.kind {
+            MediaKind::Image => "upload.png",
+            _ => "upload.bin",
+        };
+        let upload_name = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default_name);
+        let resp = self
             .http
-            .post(self.settings.gateway.media.clone())
+            .put(self.settings.gateway.uploads.clone())
+            .query(&[("name", upload_name)])
             .header("Authorization", format!("Bearer {}", self.settings.gateway_token.as_str()))
             .header("Content-Type", &req.mime)
-            .header("X-Media-Kind", req.kind.code());
-        if let Some(name) = &req.name {
-            builder = builder.header("X-Media-Name", name);
-        }
-        let resp = builder.body(req.bytes).send().await.map_err(|_| {
-            ChannelError::simple(ChannelErrorCode::UpstreamUnavailable, RetryDirective::Backoff, ErrorScope::Operation)
-        })?;
+            .body(req.bytes)
+            .send()
+            .await
+            .map_err(|_| {
+                ChannelError::simple(
+                    ChannelErrorCode::UpstreamUnavailable,
+                    RetryDirective::Backoff,
+                    ErrorScope::Operation,
+                )
+            })?;
         if !resp.status().is_success() {
             return Err(ChannelError::simple(
                 ChannelErrorCode::UpstreamUnavailable,
@@ -2409,7 +2464,7 @@ impl ChannelDriver for OpenLarkDriver {
         }
         #[derive(Deserialize)]
         struct GwUploadRes {
-            #[serde(alias = "ref")]
+            #[serde(alias = "upload_ref", alias = "ref")]
             asset_id: String,
         }
         let parsed: GwUploadRes = resp.json().await.map_err(|_| {
@@ -2464,7 +2519,7 @@ impl ChannelDriver for OpenLarkDriver {
             let mut visited = HashSet::new();
             visited.insert(identity.user.id.clone());
             if let Ok(line) =
-                self.link.call::<GwOrgReportLine>("org.report_line", json!({ "reference": identity.user.id })).await
+                self.link.call::<GwOrgReportLine>("org.report_line", json!({ "user": identity.user.id })).await
             {
                 let mut book = self.name_book.lock().await;
                 for entry in line.chain {
@@ -2484,7 +2539,7 @@ impl ChannelDriver for OpenLarkDriver {
             }
 
             if let Ok(reports) =
-                self.link.call::<GwOrgReports>("org.reports", json!({ "reference": identity.user.id })).await
+                self.link.call::<GwOrgReports>("org.reports", json!({ "user": identity.user.id })).await
             {
                 let mut seen_reports = HashSet::new();
                 seen_reports.insert(identity.user.id.clone());
@@ -2579,7 +2634,7 @@ impl ChannelDriver for OpenLarkDriver {
             }
             let local_offset = parse_dir_offset(req.cursor.as_ref())?;
             let mut params = Map::new();
-            params.insert("reference".to_string(), json!(parent_id.as_str()));
+            params.insert("department".to_string(), json!(parent_id.as_str()));
             params.insert("limit".to_string(), json!(limit));
             if local_offset.is_none()
                 && let Some(cur) = req.cursor.as_ref()
@@ -2593,14 +2648,7 @@ impl ChannelDriver for OpenLarkDriver {
         }
 
         let local_offset = parse_dir_offset(req.cursor.as_ref())?;
-        let mut params = Map::new();
-        params.insert("limit".to_string(), json!(limit));
-        if local_offset.is_none()
-            && let Some(cur) = req.cursor.as_ref()
-        {
-            params.insert("cursor".to_string(), json!(cur.as_str()));
-        }
-        let root: GwOrgRoot = self.gw("org.root", Value::Object(params)).await?;
+        let root: GwOrgRoot = self.gw("org.root", json!({})).await?;
         let all: Vec<DepartmentRef> = root.departments.iter().filter_map(map::department_ref).collect();
         let gw_next = root.next.or(root.cursor).filter(|s| !s.trim().is_empty());
         Ok(slice_department_page(all, local_offset, limit, gw_next, root.has_more))
@@ -2626,7 +2674,7 @@ impl ChannelDriver for OpenLarkDriver {
         let limit = req.limit.clamp(1, cap) as usize;
         let local_offset = parse_dir_offset(req.cursor.as_ref())?;
         let mut params = Map::new();
-        params.insert("reference".to_string(), json!(req.department_id.as_str()));
+        params.insert("department".to_string(), json!(req.department_id.as_str()));
         params.insert("limit".to_string(), json!(limit));
         if local_offset.is_none()
             && let Some(cur) = req.cursor.as_ref()
@@ -2667,7 +2715,7 @@ impl ChannelDriver for OpenLarkDriver {
         if req.limit > MAX_DIRECTORY_PAGE_LIMIT {
             return Err(ChannelError::invalid_field("limit", "exceeds_max_directory_page_limit"));
         }
-        let cap = spec.max_page_limit.clamp(1, MAX_DIRECTORY_PAGE_LIMIT);
+        let cap = spec.max_page_limit.clamp(1, MAX_DIRECTORY_PAGE_LIMIT).min(GATEWAY_PEOPLE_SEARCH_MAX);
         let limit = req.limit.clamp(1, cap) as usize;
         let page: GwPeopleSearchPage =
             self.gw("people.search", json!({ "query": req.query.trim(), "limit": limit })).await?;
@@ -2819,11 +2867,8 @@ fn build_capabilities(
     let attachments = if !allowed(CapabilityKey::Attachments) {
         CapabilityState::unavailable(CapabilityGapReason::DisabledByRemotePolicy)
     } else if has("media.v1", "messages.read") {
-        let writable = if can_send && st.has_feature("media_upload.v1") {
-            vec![MediaKind::Image, MediaKind::File]
-        } else {
-            Vec::new()
-        };
+        let writable =
+            if can_send && st.has_feature("media.v1") { vec![MediaKind::Image, MediaKind::File] } else { Vec::new() };
         CapabilityState::available(AttachmentSpec {
             readable_kinds: vec![
                 MediaKind::Image,
@@ -2909,7 +2954,7 @@ fn build_capabilities(
     };
 
     let can_react = write_policy != WritePolicy::Forbidden && has("im.v1", "reactions.write");
-    let recv_react = st.has_feature("reaction_events.v1") && can_read_im;
+    let recv_react = st.has_feature("reactions_events.v1") && can_read_im;
     let reactions = if !allowed(CapabilityKey::Reactions) {
         CapabilityState::unavailable(CapabilityGapReason::DisabledByRemotePolicy)
     } else if can_react || recv_react {
@@ -2946,7 +2991,7 @@ fn build_capabilities(
         CapabilityState::unavailable(CapabilityGapReason::DisabledByRemotePolicy)
     } else if has("im.v1", "chats.read") {
         CapabilityState::available(AudienceSpec {
-            can_list_spaces: st.has_feature("chats_list.v1"),
+            can_list_spaces: true,
             can_list_members: st.has_feature("chat_members.v1"),
             reports_member_count: true,
             reports_external_boundary: true,
@@ -3068,7 +3113,6 @@ fn locator_primary_id(loc: &MessageLocator) -> Option<&str> {
 
 fn build_send_rpc(target: &OutboundTarget) -> Result<(&'static str, Map<String, Value>), ChannelError> {
     let mut params = Map::new();
-    params.insert("chat".to_string(), json!(target.space_id.as_str()));
     match &target.thread {
         ThreadTarget::MainTimeline => {
             if let Some(reply) = &target.reply_to {
@@ -3076,8 +3120,10 @@ fn build_send_rpc(target: &OutboundTarget) -> Result<(&'static str, Map<String, 
                     return Err(ChannelError::invalid_field("target.reply_to", "invalid_message_locator"));
                 };
                 params.insert("message".to_string(), json!(mid));
+                params.insert("in_thread".to_string(), json!(false));
                 Ok(("messages.reply", params))
             } else {
+                params.insert("chat".to_string(), json!(target.space_id.as_str()));
                 Ok(("messages.send", params))
             }
         }
@@ -3085,28 +3131,32 @@ fn build_send_rpc(target: &OutboundTarget) -> Result<(&'static str, Map<String, 
             let Some(mid) = locator_primary_id(locator) else {
                 return Err(ChannelError::invalid_field("target.thread.locator", "invalid_message_locator"));
             };
-            params.insert("message".to_string(), json!(mid));
-            params.insert("reply_in_thread".to_string(), json!(true));
-            if let Some(reply) = &target.reply_to
-                && let Some(rid) = locator_primary_id(reply)
-            {
-                params.insert("quote_message".to_string(), json!(rid));
+            params.insert("in_thread".to_string(), json!(true));
+            if let Some(reply) = &target.reply_to {
+                let Some(rid) = locator_primary_id(reply) else {
+                    return Err(ChannelError::invalid_field("target.reply_to", "invalid_message_locator"));
+                };
+                if rid == mid {
+                    params.insert("message".to_string(), json!(mid));
+                } else {
+                    params.insert("thread".to_string(), json!(mid));
+                    params.insert("reply_to".to_string(), json!(rid));
+                }
+            } else {
+                params.insert("message".to_string(), json!(mid));
             }
             Ok(("messages.reply", params))
         }
         ThreadTarget::Existing { thread_id } => {
             params.insert("thread".to_string(), json!(thread_id.as_str()));
-            params.insert("reply_in_thread".to_string(), json!(true));
+            params.insert("in_thread".to_string(), json!(true));
             if let Some(reply) = &target.reply_to {
                 let Some(rid) = locator_primary_id(reply) else {
                     return Err(ChannelError::invalid_field("target.reply_to", "invalid_message_locator"));
                 };
-                params.insert("message".to_string(), json!(rid));
-                Ok(("messages.reply", params))
-            } else {
-                params.insert("message".to_string(), json!(thread_id.as_str()));
-                Ok(("messages.reply", params))
+                params.insert("reply_to".to_string(), json!(rid));
             }
+            Ok(("messages.reply", params))
         }
         ThreadTarget::CreateTopic { .. } => {
             Err(ChannelError::capability_unsupported(CapabilityKey::Threads, CapabilityGapReason::PlatformUnsupported))
