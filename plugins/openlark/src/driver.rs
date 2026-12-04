@@ -5,7 +5,7 @@
 //! (`workspace_ops.v1`) on the same connection, with honest dynamic capability negotiation,
 //! 48h persistent idempotency, G4 echo attribution, bounded backpressure, and upstream revoke.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -29,16 +29,16 @@ use steve_channel_api::{
     MAX_DIRECT_REPORTS_SEED, MAX_DIRECTORY_PAGE_LIMIT, MAX_REPORTING_CHAIN_HOPS, MEMBER_SCAN_MAX_PAGES_PER_ROUND,
     MENTION_SCAN_WINDOW_PAGES, MarkReadReq, MediaDownloadReq, MediaKind, MediaPayload, MediaUploadReq, MediaUploadRes,
     MemberListPage, MemberListReq, MessageCreatedEvent, MessageDeletedEvent, MessageEditedEvent, MessageLocator,
-    MessageReceipt, MessageSourceId, MissingScopeNotice, NameResolutionSource, OpenDirectSpaceReq, OpenTurnReq,
-    OrgMemberProfile, OrgPersonPage, OrgPersonRecord, OutboundTarget, PlatformCode, PlatformMessageId, PluginId,
-    PrincipalId, PrincipalKind, PrincipalRef, ProactiveNotifyReq, ProfileCallReq, ProfileCallRes, ProfileDecl,
-    ProfileLookupReq, ProfileLookupRes, PromptApprovalReq, PromptHumanInputReq, RawJson, ReactionChangedEvent,
-    ReactionId, ReactionOp, ReactionReceipt, ReactionReq, ReactionSpec, RemoteSpaceId, ReplyQuoteSpec, RetryDirective,
-    RevokeStatus, RichTextSpec, SearchReq, SendMessageReq, SettleApprovalReq, SettleHumanInputReq, SpaceListPage,
-    SpaceListReq, SpaceMetadata, StreamGapEvent, StreamGapReason, SubscribeFrom, SubscribeReq, SubscribeRes,
-    SubscriptionId, SyncCursor, TenantInfo, TenantKind, TextStyleFlags, ThreadHistoryReq, ThreadId, ThreadModel,
-    ThreadSpec, ThreadTarget, TimestampMs, TurnEventReq, TurnHandle, TurnReceipt, TypingReq, UpstreamState,
-    WritePolicy, is_valid_idempotency_key, is_valid_opaque_id,
+    MessageReactionSummary, MessageReceipt, MessageSourceId, MissingScopeNotice, NameResolutionSource,
+    OpenDirectSpaceReq, OpenTurnReq, OrgMemberProfile, OrgPersonPage, OrgPersonRecord, OutboundTarget, PlatformCode,
+    PlatformMessageId, PluginId, PrincipalId, PrincipalKind, PrincipalRef, ProactiveNotifyReq, ProfileCallReq,
+    ProfileCallRes, ProfileDecl, ProfileLookupReq, ProfileLookupRes, PromptApprovalReq, PromptHumanInputReq, RawJson,
+    ReactionChangedEvent, ReactionId, ReactionOp, ReactionReceipt, ReactionReq, ReactionSpec, RemoteSpaceId,
+    ReplyQuoteSpec, RetryDirective, RevokeStatus, RichTextSpec, SearchReq, SendMessageReq, SettleApprovalReq,
+    SettleHumanInputReq, SpaceListPage, SpaceListReq, SpaceMetadata, StreamGapEvent, StreamGapReason, SubscribeFrom,
+    SubscribeReq, SubscribeRes, SubscriptionId, SyncCursor, TenantInfo, TenantKind, TextStyleFlags, ThreadHistoryReq,
+    ThreadId, ThreadModel, ThreadSpec, ThreadTarget, TimestampMs, TurnEventReq, TurnHandle, TurnReceipt, TypingReq,
+    UpstreamState, WritePolicy, is_valid_idempotency_key, is_valid_opaque_id,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 
@@ -51,8 +51,8 @@ use crate::gateway::client::GwError;
 use crate::gateway::link::{Identity, Link, LinkState, LinkStatus, Session};
 use crate::gateway::wire::{
     Change, Chat, ChatListPage, ChatMembersPage, GwOrgDepartment, GwOrgReportLine, GwOrgReports, GwOrgRoot,
-    GwPeopleSearchPage, GwPersonCard, HistoryPage as GwHistoryPage, Mention as GwMention, Message as GwMessage, People,
-    Subscribed,
+    GwPeopleSearchPage, GwPersonCard, GwReactionCount, GwReactionsPage, HistoryPage as GwHistoryPage,
+    Mention as GwMention, Message as GwMessage, People, Subscribed, User as GwUser,
 };
 use crate::idem::{IdemCheck, IdemStore, StoredReceipt};
 use crate::map::{self, NotFoundKind};
@@ -103,6 +103,18 @@ const GATEWAY_MEMBERS_MAX: u32 = 200;
 /// `openlark-protocol::im::HISTORY_MAX`.
 const GATEWAY_HISTORY_MAX: u32 = 100;
 
+/// `openlark-protocol::im::REACTIONS_LIST_MAX`.
+const GATEWAY_REACTIONS_LIST_MAX: usize = 100;
+
+/// Maximum per-message reaction snapshots cached in RAM so cold/warm fallback `reactions.list` diffs stay bounded.
+const REACTION_SNAPSHOT_CACHE_MAX_ENTRIES: usize = 2_048;
+
+/// Window during which plugin-initiated `reactions.add`/`reactions.remove` echoes are recognized as `SelfViaPlugin`.
+const PLUGIN_REACTION_ECHO_TTL: Duration = Duration::from_secs(60);
+
+/// Maximum tracked recent plugin reaction operations kept for fallback echo attribution.
+const RECENT_PLUGIN_REACTIONS_MAX: usize = 512;
+
 /// `openlark-protocol::org::limits::PEOPLE_SEARCH_MAX`.
 const GATEWAY_PEOPLE_SEARCH_MAX: u32 = 50;
 
@@ -148,6 +160,89 @@ struct SubAckState {
 struct SpaceCacheEntry {
     meta: SpaceMetadata,
     expires_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct CachedReactionUser {
+    user: Option<GwUser>,
+    at_ms: Option<i64>,
+    is_mine: bool,
+}
+
+/// Active reactor map per message: `lark_emoji -> (user_id -> CachedReactionUser)`.
+type MessageReactionSnapshot = BTreeMap<String, BTreeMap<String, CachedReactionUser>>;
+
+#[derive(Default)]
+struct ReactionSnapshotCache {
+    entries: HashMap<String, MessageReactionSnapshot>,
+    order: VecDeque<String>,
+}
+
+impl ReactionSnapshotCache {
+    fn get(&self, msg_id: &str) -> Option<&MessageReactionSnapshot> {
+        self.entries.get(msg_id)
+    }
+
+    fn seed_if_absent(&mut self, msg_id: &str) {
+        if !self.entries.contains_key(msg_id) {
+            self.put(msg_id.to_string(), BTreeMap::new());
+        }
+    }
+
+    fn put(&mut self, msg_id: String, snap: MessageReactionSnapshot) {
+        if !self.entries.contains_key(&msg_id) {
+            while self.entries.len() >= REACTION_SNAPSHOT_CACHE_MAX_ENTRIES {
+                let Some(oldest) = self.order.pop_front() else { break };
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(msg_id.clone());
+        }
+        self.entries.insert(msg_id, snap);
+    }
+
+    fn apply_delta(
+        &mut self,
+        msg_id: &str,
+        emoji: &str,
+        op: ReactionOp,
+        user: &GwUser,
+        at_ms: Option<i64>,
+        is_mine: bool,
+    ) {
+        let uid = user.id.trim();
+        if uid.is_empty() {
+            return;
+        }
+        let mut snap = self.entries.get(msg_id).cloned().unwrap_or_default();
+        match op {
+            ReactionOp::Add => {
+                snap.entry(emoji.to_string())
+                    .or_default()
+                    .insert(uid.to_string(), CachedReactionUser { user: Some(user.clone()), at_ms, is_mine });
+            }
+            ReactionOp::Remove => {
+                if let Some(users) = snap.get_mut(emoji) {
+                    users.remove(uid);
+                    if users.is_empty() {
+                        snap.remove(emoji);
+                    }
+                }
+            }
+        }
+        self.put(msg_id.to_string(), snap);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RecentPluginReaction {
+    msg_id: String,
+    lark_emoji: String,
+    is_add: bool,
+    recorded_at: Instant,
+}
+
+fn is_decimal_id(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 type InflightMap<T> = std::sync::Mutex<HashMap<String, watch::Receiver<Option<Result<T, ChannelError>>>>>;
@@ -215,6 +310,8 @@ pub struct OpenLarkDriver {
     enabled_caps: Arc<Mutex<Option<HashSet<CapabilityKey>>>>,
     chat_map: Arc<ChatMapStore>,
     space_cache: Arc<Mutex<HashMap<String, SpaceCacheEntry>>>,
+    reaction_snapshots: Arc<Mutex<ReactionSnapshotCache>>,
+    recent_plugin_reactions: Arc<Mutex<VecDeque<RecentPluginReaction>>>,
     inflight_chats: InflightMap<SpaceMetadata>,
     inflight_resolves: InflightMap<String>,
     started_at_ms: TimestampMs,
@@ -260,6 +357,8 @@ impl OpenLarkDriver {
             enabled_caps: Arc::new(Mutex::new(initial_enabled)),
             chat_map,
             space_cache: Arc::new(Mutex::new(HashMap::new())),
+            reaction_snapshots: Arc::new(Mutex::new(ReactionSnapshotCache::default())),
+            recent_plugin_reactions: Arc::new(Mutex::new(VecDeque::new())),
             inflight_chats: std::sync::Mutex::new(HashMap::new()),
             inflight_resolves: std::sync::Mutex::new(HashMap::new()),
             started_at_ms: TimestampMs::now_utc(),
@@ -809,44 +908,88 @@ impl OpenLarkDriver {
                     self.ingest_message_change(ch, &self_id, occurred_at).await;
                 }
                 "reaction" => {
-                    let Some(internal_chat) =
-                        ch.chat.as_ref().map(|c| c.id().to_string()).filter(|s| is_valid_opaque_id(s))
-                    else {
-                        continue;
-                    };
                     let Some(msg_id) = ch.message_id.as_deref().filter(|s| is_valid_opaque_id(s)) else {
                         continue;
                     };
-                    let Some(rx) = ch.reaction else {
-                        continue;
-                    };
-                    let emoji_raw = rx.emoji.trim();
-                    if emoji_raw.is_empty() {
-                        continue;
-                    }
-                    let op = match rx.action.trim().to_ascii_lowercase().as_str() {
-                        "remove" | "delete" => ReactionOp::Remove,
-                        _ => ReactionOp::Add,
-                    };
-                    let actor = map::principal_ref(&rx.user, None);
-                    let actor_origin = if rx.auto {
-                        ActorOrigin::SelfViaPlugin { idempotency_key: None }
-                    } else if rx.mine || ch.mine || actor.id.as_str() == self_id {
-                        ActorOrigin::SelfManual
+                    let internal_chat =
+                        match ch.chat.as_ref().map(|c| c.id().to_string()).filter(|s| is_valid_opaque_id(s)) {
+                            Some(chat_id) => chat_id,
+                            None => {
+                                match self.link.call::<GwMessage>("messages.get", json!({ "message": msg_id })).await {
+                                    Ok(m) if is_valid_opaque_id(&m.chat) => {
+                                        tracing::debug!(
+                                            message_id = %msg_id,
+                                            chat = %m.chat,
+                                            "recovered missing reaction chat via messages.get"
+                                        );
+                                        m.chat
+                                    }
+                                    Ok(_) => {
+                                        tracing::debug!(
+                                            message_id = %msg_id,
+                                            "dropping reaction change: messages.get returned invalid chat id"
+                                        );
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        tracing::debug!(
+                                            message_id = %msg_id,
+                                            error = %e,
+                                            "dropping reaction change: missing chat and messages.get failed"
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
+                    if let Some(rx) = ch.reaction {
+                        let emoji_raw = rx.emoji.trim();
+                        if emoji_raw.is_empty() {
+                            continue;
+                        }
+                        let op = match rx.action.trim().to_ascii_lowercase().as_str() {
+                            "remove" | "delete" => ReactionOp::Remove,
+                            _ => ReactionOp::Add,
+                        };
+                        let is_add = matches!(op, ReactionOp::Add);
+                        let is_mine = rx.mine || ch.mine || (!self_id.is_empty() && rx.user.id.trim() == self_id);
+                        if let Some(name) = map::display(&rx.user)
+                            && !rx.user.id.trim().is_empty()
+                        {
+                            self.name_book.lock().await.record(
+                                rx.user.id.trim(),
+                                &name,
+                                NameResolutionSource::MessageInline,
+                            );
+                        }
+                        self.reaction_snapshots
+                            .lock()
+                            .await
+                            .apply_delta(msg_id, emoji_raw, op, &rx.user, rx.at_ms, is_mine);
+                        let actor = map::principal_ref(&rx.user, None);
+                        let plugin_echo =
+                            !rx.auto && is_mine && self.consume_recent_plugin_reaction(msg_id, emoji_raw, is_add).await;
+                        let actor_origin = if rx.auto || plugin_echo {
+                            ActorOrigin::SelfViaPlugin { idempotency_key: None }
+                        } else if is_mine {
+                            ActorOrigin::SelfManual
+                        } else {
+                            ActorOrigin::Peer
+                        };
+                        let rx_occurred_at = rx.at_ms.map(TimestampMs::new).unwrap_or(occurred_at);
+                        let space_id = self.resolve_external_space_id(&internal_chat).await;
+                        let event = InboundEvent::ReactionChanged(ReactionChangedEvent {
+                            target: MessageLocator::from_source(space_id, msg_id),
+                            actor,
+                            actor_origin,
+                            emoji: emoji::lark_key_to_emoji_ref(emoji_raw),
+                            op,
+                            reaction_id: None,
+                        });
+                        self.push_inbound_event(event, rx_occurred_at).await;
                     } else {
-                        ActorOrigin::Peer
-                    };
-                    let rx_occurred_at = rx.at_ms.map(TimestampMs::new).unwrap_or(occurred_at);
-                    let space_id = self.resolve_external_space_id(&internal_chat).await;
-                    let event = InboundEvent::ReactionChanged(ReactionChangedEvent {
-                        target: MessageLocator::from_source(space_id, msg_id),
-                        actor,
-                        actor_origin,
-                        emoji: emoji::lark_key_to_emoji_ref(emoji_raw),
-                        op,
-                        reaction_id: None,
-                    });
-                    self.push_inbound_event(event, rx_occurred_at).await;
+                        self.ingest_fallback_reaction(&internal_chat, msg_id, &self_id, occurred_at).await;
+                    }
                 }
                 "gap" => {
                     let affected_spaces = if ch.chats.is_empty() {
@@ -978,8 +1121,403 @@ impl OpenLarkDriver {
             map::resolve_actor_origin(if is_self { self_id } else { &msg.sender.id }, self_id, plugin_idem, false);
         let mut created = self.build_message_created_event(&msg, self_id, actor_origin, false).await;
         self.resolve_sender_name(&msg.chat, &mut created.sender, &msg.mentions, msg.created_ms).await;
+        self.reaction_snapshots.lock().await.seed_if_absent(&msg.id);
         self.push_inbound_event(InboundEvent::MessageCreated(created), TimestampMs::new(msg.created_ms)).await;
         self.inbound_dedup.lock().await.complete("msg", &dedup_key);
+    }
+
+    async fn record_recent_plugin_reaction(&self, msg_id: &str, lark_emoji: &str, is_add: bool) {
+        let now = Instant::now();
+        let mut recent = self.recent_plugin_reactions.lock().await;
+        while let Some(front) = recent.front() {
+            if now.duration_since(front.recorded_at) > PLUGIN_REACTION_ECHO_TTL {
+                recent.pop_front();
+            } else {
+                break;
+            }
+        }
+        while recent.len() >= RECENT_PLUGIN_REACTIONS_MAX {
+            recent.pop_front();
+        }
+        recent.push_back(RecentPluginReaction {
+            msg_id: msg_id.to_string(),
+            lark_emoji: lark_emoji.to_string(),
+            is_add,
+            recorded_at: now,
+        });
+    }
+
+    async fn consume_recent_plugin_reaction(&self, msg_id: &str, lark_emoji: &str, is_add: bool) -> bool {
+        let now = Instant::now();
+        let mut recent = self.recent_plugin_reactions.lock().await;
+        recent.retain(|entry| now.duration_since(entry.recorded_at) <= PLUGIN_REACTION_ECHO_TTL);
+        if let Some(pos) = recent
+            .iter()
+            .position(|entry| entry.msg_id == msg_id && entry.lark_emoji == lark_emoji && entry.is_add == is_add)
+        {
+            recent.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn self_gw_user(st: &LinkState) -> Option<GwUser> {
+        st.identity.as_ref().map(|i| i.user.clone())
+    }
+
+    async fn record_reaction_actor_names(&self, counts: &[GwReactionCount]) {
+        let mut book = self.name_book.lock().await;
+        for rc in counts {
+            for actor in &rc.actors {
+                let uid = actor.user.id.trim();
+                if !uid.is_empty()
+                    && let Some(name) = map::display(&actor.user)
+                {
+                    book.record(uid, &name, NameResolutionSource::MessageInline);
+                }
+            }
+        }
+    }
+
+    fn build_reaction_snapshot(
+        counts: &[GwReactionCount],
+        self_user: Option<&GwUser>,
+        self_id: &str,
+    ) -> MessageReactionSnapshot {
+        let mut snap = MessageReactionSnapshot::new();
+        for rc in counts {
+            let emoji = rc.emoji.trim();
+            if emoji.is_empty() {
+                continue;
+            }
+            if rc.count == 0 && rc.mine != Some(true) {
+                continue;
+            }
+            let mut users: BTreeMap<String, CachedReactionUser> = BTreeMap::new();
+            for actor in &rc.actors {
+                let uid = actor.user.id.trim();
+                if uid.is_empty() {
+                    continue;
+                }
+                let is_mine = actor.mine || (!self_id.is_empty() && uid == self_id);
+                users.insert(
+                    uid.to_string(),
+                    CachedReactionUser {
+                        user: Some(actor.user.clone()),
+                        at_ms: actor.at_ms.or(rc.updated_ms),
+                        is_mine,
+                    },
+                );
+            }
+            for raw_uid in &rc.users {
+                let uid = raw_uid.trim();
+                if uid.is_empty() {
+                    continue;
+                }
+                users.entry(uid.to_string()).or_insert_with(|| {
+                    let is_mine = !self_id.is_empty() && uid == self_id;
+                    CachedReactionUser {
+                        user: is_mine.then(|| self_user.cloned()).flatten(),
+                        at_ms: rc.updated_ms,
+                        is_mine,
+                    }
+                });
+            }
+            match rc.mine {
+                Some(false) if !self_id.is_empty() => {
+                    users.remove(self_id);
+                }
+                Some(true) if !self_id.is_empty() => {
+                    users.entry(self_id.to_string()).or_insert_with(|| CachedReactionUser {
+                        user: self_user.cloned(),
+                        at_ms: rc.updated_ms,
+                        is_mine: true,
+                    });
+                }
+                _ => {}
+            }
+            if !users.is_empty() {
+                snap.insert(emoji.to_string(), users);
+            }
+        }
+        snap
+    }
+
+    fn map_reaction_summaries(counts: &[GwReactionCount], self_id: &str) -> Vec<MessageReactionSummary> {
+        let mut out = Vec::new();
+        for rc in counts {
+            let emoji_raw = rc.emoji.trim();
+            if emoji_raw.is_empty() {
+                continue;
+            }
+            let mut reactors: Vec<PrincipalId> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for actor in &rc.actors {
+                let uid = actor.user.id.trim();
+                if is_valid_opaque_id(uid) && seen.insert(uid.to_string()) {
+                    reactors.push(PrincipalId::from(uid));
+                }
+            }
+            for raw_uid in &rc.users {
+                let uid = raw_uid.trim();
+                if is_valid_opaque_id(uid) && seen.insert(uid.to_string()) {
+                    reactors.push(PrincipalId::from(uid));
+                }
+            }
+            match rc.mine {
+                Some(true) if !self_id.is_empty() && is_valid_opaque_id(self_id) => {
+                    if seen.insert(self_id.to_string()) {
+                        reactors.push(PrincipalId::from(self_id));
+                    }
+                }
+                Some(false) if !self_id.is_empty() => {
+                    reactors.retain(|p| p.as_str() != self_id);
+                }
+                _ => {}
+            }
+            let includes_self = rc.mine.unwrap_or_else(|| {
+                !self_id.is_empty()
+                    && (rc.actors.iter().any(|a| a.mine || a.user.id.trim() == self_id)
+                        || rc.users.iter().any(|u| u.trim() == self_id))
+            });
+            let count = rc.count.max(reactors.len() as u32);
+            if count == 0 {
+                continue;
+            }
+            out.push(MessageReactionSummary {
+                emoji: emoji::lark_key_to_emoji_ref(emoji_raw),
+                count,
+                reactors,
+                includes_self,
+            });
+        }
+        out
+    }
+
+    async fn principal_ref_for_cached_reactor(
+        &self,
+        uid: &str,
+        entry: &CachedReactionUser,
+        self_user: Option<&GwUser>,
+    ) -> PrincipalRef {
+        let mut principal = if let Some(u) = entry.user.as_ref() {
+            map::principal_ref(u, None)
+        } else if entry.is_mine
+            && let Some(su) = self_user
+        {
+            map::principal_ref(su, None)
+        } else {
+            let id = if is_valid_opaque_id(uid) { PrincipalId::from(uid) } else { PrincipalId::from("unknown") };
+            PrincipalRef {
+                id,
+                kind: PrincipalKind::Human,
+                display_name: None,
+                name_source: Some(NameResolutionSource::Unresolved),
+                avatar_url: None,
+                avatar_asset_id: None,
+                is_external: false,
+                cross_app_keys: Vec::new(),
+            }
+        };
+        if principal.display_name.is_none()
+            && is_valid_opaque_id(uid)
+            && let Some(name) = self.name_book.lock().await.lookup(uid)
+        {
+            principal.display_name = Some(name);
+            principal.name_source = Some(NameResolutionSource::CachedRoster);
+        }
+        principal
+    }
+
+    async fn fetch_reactions_batched(&self, msg_ids: &[String]) -> HashMap<String, Vec<GwReactionCount>> {
+        let st = self.link.state();
+        if !st.has_feature("im.v1") || !st.has_scope("messages.read") {
+            return HashMap::new();
+        }
+        let mut unique_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for id in msg_ids {
+            let trimmed = id.trim();
+            if is_decimal_id(trimmed) && seen.insert(trimmed.to_string()) {
+                unique_ids.push(trimmed.to_string());
+            }
+        }
+        if unique_ids.is_empty() {
+            return HashMap::new();
+        }
+        let self_id = st.identity.as_ref().map(|i| i.user.id.as_str()).unwrap_or_default();
+        let self_user = Self::self_gw_user(&st);
+        let mut out: HashMap<String, Vec<GwReactionCount>> = HashMap::new();
+        for chunk in unique_ids.chunks(GATEWAY_REACTIONS_LIST_MAX) {
+            match self.link.call::<GwReactionsPage>("reactions.list", json!({ "messages": chunk })).await {
+                Ok(page) => {
+                    let returned = page.items.len();
+                    let mut by_msg: HashMap<String, Vec<GwReactionCount>> = HashMap::new();
+                    for item in page.items {
+                        self.record_reaction_actor_names(&item.reactions).await;
+                        by_msg.entry(item.message).or_default().extend(item.reactions);
+                    }
+                    {
+                        let mut cache = self.reaction_snapshots.lock().await;
+                        for id in chunk {
+                            let counts = by_msg.get(id).map(Vec::as_slice).unwrap_or(&[]);
+                            let snap = Self::build_reaction_snapshot(counts, self_user.as_ref(), self_id);
+                            cache.put(id.clone(), snap);
+                        }
+                    }
+                    tracing::debug!(queried = chunk.len(), returned, "hydrated message reactions via reactions.list");
+                    out.extend(by_msg);
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        error = %e,
+                        queried = chunk.len(),
+                        "best-effort reactions.list failed during history/get hydration"
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    async fn hydrate_message_reactions(&self, events: &mut [MessageCreatedEvent], self_id: &str) {
+        let msg_ids: Vec<String> =
+            events.iter().filter_map(|e| e.locator.source_id.as_ref().map(|s| s.as_str().to_string())).collect();
+        if msg_ids.is_empty() {
+            return;
+        }
+        let reactions_by_msg = self.fetch_reactions_batched(&msg_ids).await;
+        if reactions_by_msg.is_empty() {
+            return;
+        }
+        for ev in events {
+            let Some(msg_id) = ev.locator.source_id.as_ref().map(|s| s.as_str()) else { continue };
+            if let Some(counts) = reactions_by_msg.get(msg_id) {
+                ev.reactions = Self::map_reaction_summaries(counts, self_id);
+            }
+        }
+    }
+
+    async fn ingest_fallback_reaction(
+        &self,
+        internal_chat: &str,
+        msg_id: &str,
+        self_id: &str,
+        occurred_at: TimestampMs,
+    ) {
+        if !is_decimal_id(msg_id) {
+            tracing::debug!(
+                message_id = %msg_id,
+                "skipping fallback reactions.list for non-decimal message id"
+            );
+            return;
+        }
+        let st = self.link.state();
+        let self_user = Self::self_gw_user(&st);
+        let page = match self.link.call::<GwReactionsPage>("reactions.list", json!({ "messages": [msg_id] })).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::debug!(
+                    message_id = %msg_id,
+                    error = %e,
+                    "fallback reactions.list failed on unstructured reaction change"
+                );
+                return;
+            }
+        };
+        let counts: Vec<GwReactionCount> =
+            page.items.into_iter().filter(|it| it.message == msg_id).flat_map(|it| it.reactions).collect();
+        self.record_reaction_actor_names(&counts).await;
+        let next_snap = Self::build_reaction_snapshot(&counts, self_user.as_ref(), self_id);
+        let (was_cached, prev_snap) = {
+            let cache = self.reaction_snapshots.lock().await;
+            match cache.get(msg_id) {
+                Some(prev) => (true, prev.clone()),
+                None => (false, MessageReactionSnapshot::new()),
+            }
+        };
+
+        let mut pending_events: Vec<(InboundEvent, TimestampMs)> = Vec::new();
+        let space_id = self.resolve_external_space_id(internal_chat).await;
+
+        for (emoji_raw, next_users) in &next_snap {
+            let prev_users = prev_snap.get(emoji_raw);
+            for (uid, next_entry) in next_users {
+                if prev_users.is_some_and(|m| m.contains_key(uid)) {
+                    continue;
+                }
+                let actor = self.principal_ref_for_cached_reactor(uid, next_entry, self_user.as_ref()).await;
+                let actor_origin =
+                    if next_entry.is_mine && self.consume_recent_plugin_reaction(msg_id, emoji_raw, true).await {
+                        ActorOrigin::SelfViaPlugin { idempotency_key: None }
+                    } else if next_entry.is_mine {
+                        // On cold fallback diff without prior baseline, use `Unknown` so we never overwrite an
+                        // existing plugin/auto record in Hub while still qualifying as owner-handled when unmatched.
+                        if was_cached { ActorOrigin::SelfManual } else { ActorOrigin::Unknown }
+                    } else {
+                        ActorOrigin::Peer
+                    };
+                let ts = next_entry.at_ms.map(TimestampMs::new).unwrap_or(occurred_at);
+                pending_events.push((
+                    InboundEvent::ReactionChanged(ReactionChangedEvent {
+                        target: MessageLocator::from_source(space_id.clone(), msg_id),
+                        actor,
+                        actor_origin,
+                        emoji: emoji::lark_key_to_emoji_ref(emoji_raw),
+                        op: ReactionOp::Add,
+                        reaction_id: None,
+                    }),
+                    ts,
+                ));
+            }
+        }
+
+        let mut removed_count = 0usize;
+        if was_cached {
+            for (emoji_raw, prev_users) in &prev_snap {
+                let next_users = next_snap.get(emoji_raw);
+                for (uid, prev_entry) in prev_users {
+                    if next_users.is_some_and(|m| m.contains_key(uid)) {
+                        continue;
+                    }
+                    let actor = self.principal_ref_for_cached_reactor(uid, prev_entry, self_user.as_ref()).await;
+                    let actor_origin =
+                        if prev_entry.is_mine && self.consume_recent_plugin_reaction(msg_id, emoji_raw, false).await {
+                            ActorOrigin::SelfViaPlugin { idempotency_key: None }
+                        } else if prev_entry.is_mine {
+                            ActorOrigin::SelfManual
+                        } else {
+                            ActorOrigin::Peer
+                        };
+                    removed_count += 1;
+                    pending_events.push((
+                        InboundEvent::ReactionChanged(ReactionChangedEvent {
+                            target: MessageLocator::from_source(space_id.clone(), msg_id),
+                            actor,
+                            actor_origin,
+                            emoji: emoji::lark_key_to_emoji_ref(emoji_raw),
+                            op: ReactionOp::Remove,
+                            reaction_id: None,
+                        }),
+                        occurred_at,
+                    ));
+                }
+            }
+        }
+
+        let added_count = pending_events.len().saturating_sub(removed_count);
+        self.reaction_snapshots.lock().await.put(msg_id.to_string(), next_snap);
+        tracing::debug!(
+            message_id = %msg_id,
+            was_cached,
+            added_count,
+            removed_count,
+            "diffed fallback reaction update via reactions.list"
+        );
+        for (ev, ts) in pending_events {
+            self.push_inbound_event(ev, ts).await;
+        }
     }
 
     async fn build_message_created_event(
@@ -1579,13 +2117,14 @@ impl ChannelDriver for OpenLarkDriver {
             return Err(ChannelError::capability_unsupported(CapabilityKey::History, reason));
         }
         let self_id = st.identity.map(|i| i.user.id).unwrap_or_default();
-        let mut out = Vec::with_capacity(req.locators.len());
+        let mut events = Vec::new();
+        let mut positions = Vec::with_capacity(req.locators.len());
         for loc in &req.locators {
             if !loc.is_valid() {
                 return Err(ChannelError::invalid_field("locators", "invalid_message_locator"));
             }
             let Some(msg_id) = locator_primary_id(loc) else {
-                out.push(None);
+                positions.push(None);
                 continue;
             };
             match self.link.call::<GwMessage>("messages.get", json!({ "message": msg_id })).await {
@@ -1603,16 +2142,21 @@ impl ChannelDriver for OpenLarkDriver {
                     };
                     let origin =
                         map::resolve_actor_origin(&m.sender.id, &self_id, plugin_idem, map::is_system_message(&m));
-                    out.push(Some(self.build_message_created_event(&m, &self_id, origin, true).await));
+                    let ev = self.build_message_created_event(&m, &self_id, origin, true).await;
+                    positions.push(Some(events.len()));
+                    events.push(ev);
                 }
                 Err(GwError::Rpc { code, lark_code, .. })
                     if code.as_str() == "not_found" || lark_code == Some(map::LARK_CODE_MESSAGE_WITHDRAWN) =>
                 {
-                    out.push(None);
+                    positions.push(None);
                 }
                 Err(e) => return Err(self.gw_err_with(e, NotFoundKind::Message, Some("messages.read")).await),
             }
         }
+        self.hydrate_message_reactions(&mut events, &self_id).await;
+        let mut slots: Vec<Option<MessageCreatedEvent>> = events.into_iter().map(Some).collect();
+        let out = positions.into_iter().map(|idx| idx.and_then(|i| slots[i].take())).collect();
         Ok(out)
     }
 
@@ -1670,6 +2214,7 @@ impl ChannelDriver for OpenLarkDriver {
                 messages.push(self.build_message_created_event(&m, &self_id, origin, true).await);
             }
         }
+        self.hydrate_message_reactions(&mut messages, &self_id).await;
         match req.order {
             HistoryOrder::Asc => messages.sort_by_key(|m| m.created_at),
             HistoryOrder::Desc => messages.sort_by_key(|m| std::cmp::Reverse(m.created_at)),
@@ -1727,6 +2272,7 @@ impl ChannelDriver for OpenLarkDriver {
                 messages.push(self.build_message_created_event(&m, &self_id, origin, true).await);
             }
         }
+        self.hydrate_message_reactions(&mut messages, &self_id).await;
         match req.order {
             HistoryOrder::Asc => messages.sort_by_key(|m| m.created_at),
             HistoryOrder::Desc => messages.sort_by_key(|m| std::cmp::Reverse(m.created_at)),
@@ -2068,11 +2614,16 @@ impl ChannelDriver for OpenLarkDriver {
             ReactionOp::Add => "reactions.add",
             ReactionOp::Remove => "reactions.remove",
         };
+        let is_add = matches!(req.op, ReactionOp::Add);
         let params = json!({ "message": msg_id, "emoji": lark_emoji });
+        self.record_recent_plugin_reaction(msg_id, &lark_emoji, is_add).await;
 
         let val = match self.link.call::<Value>(method, params).await {
             Ok(v) => v,
-            Err(e) => return Err(self.gw_err_with(e, NotFoundKind::Message, Some("reactions.write")).await),
+            Err(e) => {
+                let _ = self.consume_recent_plugin_reaction(msg_id, &lark_emoji, is_add).await;
+                return Err(self.gw_err_with(e, NotFoundKind::Message, Some("reactions.write")).await);
+            }
         };
         let receipt = match req.op {
             ReactionOp::Add => {
@@ -2747,7 +3298,7 @@ fn subscribe_change_kinds(st: &LinkState) -> Vec<&'static str> {
         return Vec::new();
     }
     let mut kinds = vec!["message"];
-    if st.has_feature("reactions_events.v1") {
+    if st.has_feature("reactions_events.v1") || st.has_feature("im.v1") {
         kinds.push("reaction");
     }
     kinds.push("gap");

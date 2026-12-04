@@ -102,6 +102,8 @@ pub struct GatewayState {
     pub org_dept_strict_refetch: bool,
     org_dept_fixture_hits: HashMap<(String, Option<String>), usize>,
     pub messages: HashMap<String, Value>,
+    pub reactions: HashMap<String, Vec<Value>>,
+    pub reactions_list_faults: VecDeque<GatewayFault>,
     pub media: HashMap<String, StoredMedia>,
     pub media_get_requests: Vec<String>,
     pub upload_faults: VecDeque<UploadFault>,
@@ -289,6 +291,8 @@ impl GatewayState {
             org_dept_strict_refetch: false,
             org_dept_fixture_hits: HashMap::new(),
             messages: HashMap::new(),
+            reactions: HashMap::new(),
+            reactions_list_faults: VecDeque::new(),
             media: HashMap::new(),
             media_get_requests: Vec::new(),
             upload_faults: VecDeque::new(),
@@ -783,6 +787,12 @@ pub struct StrictReactionParams {
     pub message: String,
     #[serde(alias = "reaction")]
     pub emoji: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrictReactionsList {
+    pub messages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1557,6 +1567,28 @@ async fn handle_rpc(
                 return Err(gw_rpc_err("invalid", None, None, Some("emoji")));
             }
             Ok(json!({ "reaction": p.emoji, "count": 0 }))
+        }
+        "reactions.list" => {
+            if !st.has_scope("messages.read") {
+                return Err(gw_rpc_err("scope", None, None, None));
+            }
+            if let Some(fault) = st.reactions_list_faults.pop_front() {
+                return Err(fault_to_rpc_err(&fault));
+            }
+            let p: StrictReactionsList = parse_strict(params)?;
+            if p.messages.is_empty() || p.messages.len() > 100 {
+                return Err(gw_rpc_err("invalid", None, None, Some("messages")));
+            }
+            let mut items = Vec::new();
+            for id in p.messages {
+                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(gw_rpc_err("invalid", None, None, Some("messages")));
+                }
+                if let Some(reactions) = st.reactions.get(&id).filter(|list| !list.is_empty()) {
+                    items.push(json!({ "message": id, "reactions": reactions }));
+                }
+            }
+            Ok(json!({ "items": items }))
         }
         "cred.revoke_self" => {
             st.revoked_self = true;

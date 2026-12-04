@@ -37,13 +37,13 @@ use common::{
     GatewayFault, GatewayState, ME, MockGateway, OrgDeptPageFixture, PEER, SPACE_ID, StrictChangeKind,
     StrictChangesSubscribe, StrictMessagesEdit, StrictMessagesGet, StrictMessagesHistory, StrictMessagesRecall,
     StrictMessagesReply, StrictMessagesSend, StrictOrgDepartment, StrictOrgReports, StrictOrgRoot, StrictPeopleGet,
-    StrictReactionParams, StrictUserParams, UploadFault,
+    StrictReactionParams, StrictReactionsList, StrictUserParams, UploadFault,
 };
 
-async fn next_event<F>(
+async fn next_envelope<F>(
     rx: &mut tokio::sync::mpsc::Receiver<steve_channel_api::InboundBatch>,
     mut predicate: F,
-) -> InboundEvent
+) -> steve_channel_api::InboundEnvelope
 where
     F: FnMut(&InboundEvent) -> bool,
 {
@@ -53,10 +53,20 @@ where
         let batch = tokio::time::timeout(rem, rx.recv()).await.expect("timed out waiting for inbound event").unwrap();
         for env in batch.events {
             if predicate(&env.payload) {
-                return env.payload;
+                return env;
             }
         }
     }
+}
+
+async fn next_event<F>(
+    rx: &mut tokio::sync::mpsc::Receiver<steve_channel_api::InboundBatch>,
+    predicate: F,
+) -> InboundEvent
+where
+    F: FnMut(&InboundEvent) -> bool,
+{
+    next_envelope(rx, predicate).await.payload
 }
 
 #[tokio::test]
@@ -111,7 +121,7 @@ async fn changes_subscribe_succeeds_with_messages_read_only_without_chats_read()
         .map(|(_, p)| p.clone())
         .expect("changes.subscribe must succeed with messages.read alone");
     let parsed: StrictChangesSubscribe = serde_json::from_value(sub_params).unwrap();
-    assert_eq!(parsed.kinds, vec![StrictChangeKind::Message, StrictChangeKind::Gap]);
+    assert_eq!(parsed.kinds, vec![StrictChangeKind::Message, StrictChangeKind::Reaction, StrictChangeKind::Gap]);
 
     let _ = stop_tx.send(true);
 }
@@ -990,6 +1000,9 @@ async fn history_thread_history_get_messages_spaces_members_and_org_directory_ro
             }
             "messages.get" => {
                 let _: StrictMessagesGet = serde_json::from_value(params).unwrap();
+            }
+            "reactions.list" => {
+                let _: StrictReactionsList = serde_json::from_value(params).unwrap();
             }
             "people.get" => {
                 let _: StrictPeopleGet = serde_json::from_value(params).unwrap();
@@ -1885,6 +1898,239 @@ async fn directory_filters_cross_tenant_records_for_b9_isolation() {
     let search =
         driver.directory_search_people(DirectorySearchReq { query: "Foreign".into(), limit: 10 }).await.unwrap();
     assert!(search.people.is_empty(), "directory_search_people must exclude cross-tenant hits");
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn reaction_fallback_hydrates_owner_ok_and_diff_removals_and_recovers_missing_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::minimal();
+    // Pre-`reactions_events.v1` gateway + cold reaction cache scenario (`im.v1` + `messages.read` only).
+    state.features.push("im.v1".to_string());
+    state.scopes = vec!["chats.read".to_string(), "messages.read".to_string()];
+    state.messages.insert(
+        "7200000000000000601".to_string(),
+        json!({
+            "id": "7200000000000000601",
+            "chat": SPACE_ID,
+            "sender": { "id": PEER, "name": "Bob", "kind": "user" },
+            "created_ms": 1_730_000_010_000_i64,
+            "content": { "type": "text", "text": "status check?" },
+        }),
+    );
+    state.reactions.insert(
+        "7200000000000000601".to_string(),
+        vec![json!({
+            "emoji": "OK",
+            "count": 1,
+            "users": [ME],
+            "mine": true,
+            "updated_ms": 1_730_000_020_000_i64,
+            "actors": [{
+                "user": { "id": ME, "name": "Ada", "kind": "user", "avatar_ref": "a.u.me.ava" },
+                "at_ms": 1_730_000_020_000_i64,
+                "mine": true
+            }]
+        })],
+    );
+
+    let gw = MockGateway::start(state).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let _hello = driver.hello().await.unwrap();
+    gw.wait_for_subscribe_gen(0).await;
+
+    let (_, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+
+    // 1. Cold fallback change with omitted `chat` AND `reaction: None` must recover chat via
+    // `messages.get` and hydrate `OK` -> `👌` via `reactions.list`.
+    gw.state.lock().await.broadcast_change(json!({
+        "kind": "reaction",
+        "op": "update",
+        "message_id": "7200000000000000601",
+        "at_ms": 1_730_000_020_500_i64
+    }));
+
+    let ev1 = next_envelope(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let InboundEvent::ReactionChanged(r1) = ev1.payload else { unreachable!() };
+    assert_eq!(r1.target.space_id.as_str(), "oc_eng_shared_1");
+    assert_eq!(r1.target.source_id.as_ref().map(|s| s.as_str()), Some("7200000000000000601"));
+    assert_eq!(r1.emoji, EmojiRef::unicode("👌"));
+    assert_eq!(r1.op, ReactionOp::Add);
+    assert_eq!(r1.actor_origin, ActorOrigin::Unknown);
+    assert_eq!(r1.actor.avatar_asset_id.as_ref().map(|a| a.as_str()), Some("a.u.me.ava"));
+    assert_eq!(ev1.occurred_at.as_i64(), 1_730_000_020_000_i64);
+
+    // 2. Warm live message + peer reaction via fallback -> `SelfManual` when owner reacts later, and removal when emptied.
+    {
+        let mut st = gw.state.lock().await;
+        st.reactions.remove("7200000000000000601");
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": "update",
+            "chat": SPACE_ID,
+            "message_id": "7200000000000000601",
+            "at_ms": 1_730_000_025_000_i64
+        }));
+    }
+    let ev2 = next_event(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let InboundEvent::ReactionChanged(r2) = ev2 else { unreachable!() };
+    assert_eq!(r2.op, ReactionOp::Remove);
+    assert_eq!(r2.actor_origin, ActorOrigin::SelfManual);
+    assert_eq!(r2.emoji, EmojiRef::unicode("👌"));
+
+    // 3. Re-add on warm cache counts as `SelfManual`.
+    {
+        let mut st = gw.state.lock().await;
+        st.reactions.insert(
+            "7200000000000000601".to_string(),
+            vec![json!({ "emoji": "OK", "count": 1, "users": [ME], "mine": true })],
+        );
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": "update",
+            "chat": SPACE_ID,
+            "message_id": "7200000000000000601",
+            "at_ms": 1_730_000_026_000_i64
+        }));
+    }
+    let ev3 = next_event(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let InboundEvent::ReactionChanged(r3) = ev3 else { unreachable!() };
+    assert_eq!(r3.op, ReactionOp::Add);
+    assert_eq!(r3.actor_origin, ActorOrigin::SelfManual);
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn plugin_reaction_echo_classified_as_self_via_plugin_on_fallback_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::full()).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let _hello = driver.hello().await.unwrap();
+    gw.wait_for_subscribe_gen(0).await;
+
+    let (_, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+
+    let receipt = driver
+        .mutate_reaction(ReactionReq {
+            expected_sender: PrincipalId::from(ME),
+            expected_mode: AccountMode::DelegatedUser,
+            target: MessageLocator::from_source(SPACE_ID, "7200000000000000602"),
+            op: ReactionOp::Add,
+            reaction: steve_channel_api::ReactionValue::Emoji { emoji: EmojiRef::unicode("👀") },
+            reaction_id: None,
+            idempotency_key: steve_channel_api::IdempotencyKey::from("idem-rx-echo-1"),
+        })
+        .await
+        .unwrap();
+    assert!(receipt.is_some());
+
+    {
+        let mut st = gw.state.lock().await;
+        st.reactions.insert(
+            "7200000000000000602".to_string(),
+            vec![json!({ "emoji": "OnIt", "count": 1, "users": [ME], "mine": true })],
+        );
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": "update",
+            "chat": SPACE_ID,
+            "message_id": "7200000000000000602",
+            "at_ms": 1_730_000_030_000_i64
+        }));
+    }
+
+    let ev = next_event(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let InboundEvent::ReactionChanged(rc) = ev else { unreachable!() };
+    assert_eq!(rc.op, ReactionOp::Add);
+    assert_eq!(rc.actor_origin, ActorOrigin::SelfViaPlugin { idempotency_key: None });
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn history_and_get_messages_hydrate_reactions_and_degrade_on_rpc_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::full();
+    state.messages.insert(
+        "7200000000000000701".to_string(),
+        json!({
+            "id": "7200000000000000701",
+            "chat": SPACE_ID,
+            "sender": { "id": PEER, "name": "Bob", "kind": "user" },
+            "created_ms": 1_730_000_001_000_i64,
+            "content": { "type": "text", "text": "history msg 1" },
+        }),
+    );
+    state.messages.insert(
+        "7200000000000000702".to_string(),
+        json!({
+            "id": "7200000000000000702",
+            "chat": SPACE_ID,
+            "sender": { "id": PEER, "name": "Bob", "kind": "user" },
+            "created_ms": 1_730_000_002_000_i64,
+            "content": { "type": "text", "text": "history msg 2" },
+        }),
+    );
+    state.reactions.insert(
+        "7200000000000000701".to_string(),
+        vec![json!({
+            "emoji": "OK",
+            "count": 1,
+            "users": [ME],
+            "mine": true,
+            "actors": [{ "user": { "id": ME, "name": "Ada", "kind": "user" }, "at_ms": 1_730_000_001_500_i64, "mine": true }]
+        })],
+    );
+    // Legacy payload without `actors` or `mine`: still sets `reactors` and detects self via user id.
+    state.reactions.insert(
+        "7200000000000000702".to_string(),
+        vec![json!({ "emoji": "THUMBSUP", "count": 2, "users": [PEER, ME] })],
+    );
+
+    let gw = MockGateway::start(state).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let _hello = driver.hello().await.unwrap();
+
+    let page = driver
+        .list_history(HistoryReq {
+            space_id: RemoteSpaceId::from(SPACE_ID),
+            from_ms: TimestampMs::new(1_730_000_000_000),
+            to_ms: TimestampMs::new(1_730_000_010_000),
+            limit: 10,
+            order: HistoryOrder::Asc,
+            page_token: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.messages.len(), 2);
+    assert_eq!(page.messages[0].reactions.len(), 1);
+    assert_eq!(page.messages[0].reactions[0].emoji, EmojiRef::unicode("👌"));
+    assert!(page.messages[0].reactions[0].includes_self);
+    assert_eq!(page.messages[0].reactions[0].reactors, vec![PrincipalId::from(ME)]);
+
+    assert_eq!(page.messages[1].reactions.len(), 1);
+    assert_eq!(page.messages[1].reactions[0].emoji, EmojiRef::unicode("👍"));
+    assert_eq!(page.messages[1].reactions[0].count, 2);
+    assert!(page.messages[1].reactions[0].includes_self);
+
+    // Fault on reactions.list must still let `get_messages` succeed with empty reactions.
+    gw.state.lock().await.reactions_list_faults.push_back(GatewayFault {
+        code: "upstream".to_string(),
+        retry_after_ms: None,
+        lark_code: None,
+        field: None,
+    });
+    let got = driver
+        .get_messages(GetMessagesReq { locators: vec![MessageLocator::from_source(SPACE_ID, "7200000000000000701")] })
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 1);
+    assert!(got[0].as_ref().unwrap().reactions.is_empty());
 
     let _ = stop_tx.send(true);
 }
