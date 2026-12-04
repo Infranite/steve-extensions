@@ -102,23 +102,28 @@ pub struct GatewayState {
     pub org_dept_strict_refetch: bool,
     org_dept_fixture_hits: HashMap<(String, Option<String>), usize>,
     pub messages: HashMap<String, Value>,
+    pub reactions: HashMap<String, Vec<Value>>,
+    pub reactions_list_faults: VecDeque<GatewayFault>,
+    pub messages_get_faults: VecDeque<GatewayFault>,
     pub media: HashMap<String, StoredMedia>,
     pub media_get_requests: Vec<String>,
     pub upload_faults: VecDeque<UploadFault>,
     pub custom_rpc: HashMap<String, Value>,
     pub rpc_calls: Vec<(String, Value)>,
+    pub rpc_started: Vec<(String, Value)>,
+    pub rpc_started_notify: Arc<tokio::sync::Notify>,
+    pub rpc_delays: HashMap<String, Duration>,
     pub send_faults: VecDeque<GatewayFault>,
     pub people_batch_faults: VecDeque<GatewayFault>,
     pub chats_get_faults: VecDeque<GatewayFault>,
-    pub messages_get_faults: VecDeque<GatewayFault>,
     pub chats_get_delay: Option<Duration>,
     pub chats_resolve_delay: Option<Duration>,
+    pub messages_get_delay: Option<Duration>,
+    pub reactions_list_delay: Option<Duration>,
     /// When true, reject non-decimal `chat` parameters on gateway RPCs (`openlark-gateway::lark_id`).
     pub strict_decimal_chat_ids: bool,
     pub revoked_self: bool,
     pub subscribers: Vec<mpsc::UnboundedSender<Value>>,
-    pub rpc_started: Vec<(String, Value)>,
-    pub rpc_delays: HashMap<String, Duration>,
     next_msg: u64,
     next_seq: u64,
     next_media: u64,
@@ -292,22 +297,27 @@ impl GatewayState {
             org_dept_strict_refetch: false,
             org_dept_fixture_hits: HashMap::new(),
             messages: HashMap::new(),
+            reactions: HashMap::new(),
+            reactions_list_faults: VecDeque::new(),
+            messages_get_faults: VecDeque::new(),
             media: HashMap::new(),
             media_get_requests: Vec::new(),
             upload_faults: VecDeque::new(),
             custom_rpc: HashMap::new(),
             rpc_calls: Vec::new(),
+            rpc_started: Vec::new(),
+            rpc_started_notify: Arc::new(tokio::sync::Notify::new()),
+            rpc_delays: HashMap::new(),
             send_faults: VecDeque::new(),
             people_batch_faults: VecDeque::new(),
             chats_get_faults: VecDeque::new(),
-            messages_get_faults: VecDeque::new(),
             chats_get_delay: None,
             chats_resolve_delay: None,
+            messages_get_delay: None,
+            reactions_list_delay: None,
             strict_decimal_chat_ids: false,
             revoked_self: false,
             subscribers: Vec::new(),
-            rpc_started: Vec::new(),
-            rpc_delays: HashMap::new(),
             next_msg: 1,
             next_seq: 1,
             next_media: 1,
@@ -350,6 +360,19 @@ impl GatewayState {
             "jsonrpc": "2.0",
             "method": "changes.batch",
             "params": { "items": [item] }
+        });
+        self.subscribers.retain(|tx| tx.send(frame.clone()).is_ok());
+    }
+
+    pub fn broadcast_changes_batch(&mut self, mut items: Vec<Value>) {
+        for item in &mut items {
+            let seq = self.alloc_seq();
+            item["seq"] = json!(seq);
+        }
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": "changes.batch",
+            "params": { "items": items }
         });
         self.subscribers.retain(|tx| tx.send(frame.clone()).is_ok());
     }
@@ -443,6 +466,9 @@ impl MockGateway {
             timing: Timing {
                 health_tick: Duration::from_secs(60),
                 call_timeout: Duration::from_secs(5),
+                reaction_hydrate_timeout: steve_plugin_openlark::config::DEFAULT_REACTION_HYDRATE_TIMEOUT,
+                fallback_reaction_cooldown: steve_plugin_openlark::config::DEFAULT_FALLBACK_REACTION_COOLDOWN,
+                fallback_reaction_window: steve_plugin_openlark::config::DEFAULT_FALLBACK_REACTION_WINDOW,
                 reconnect_min: Duration::from_millis(5),
                 reconnect_max: Duration::from_millis(20),
                 hello_wait: Duration::from_secs(5),
@@ -550,6 +576,7 @@ async fn serve_ws(socket: WebSocket, app: AppState) {
         }
     });
 
+    let mut rpc_tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = drop_rx.recv() => break,
@@ -558,26 +585,30 @@ async fn serve_ws(socket: WebSocket, app: AppState) {
                 let WsMsg::Text(txt) = msg else { continue };
                 let Ok(req) = serde_json::from_str::<Value>(&txt) else { continue };
                 let id = req.get("id").cloned().unwrap_or(Value::Null);
-                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("").to_string();
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-
-                let reply = handle_rpc(&app.state, method, params, &out_tx).await;
-                let ok = reply.is_ok();
-                let frame = match reply {
-                    Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                    Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err }),
-                };
-                if out_tx.send(frame).is_err() {
-                    break;
-                }
-                if ok && method == "hello" {
-                    app.hello_gen.send_modify(|n| *n += 1);
-                } else if ok && method == "changes.subscribe" {
-                    app.subscribe_gen.send_modify(|n| *n += 1);
-                }
+                let app_task = app.clone();
+                let out_tx_task = out_tx.clone();
+                rpc_tasks.spawn(async move {
+                    let reply = handle_rpc(&app_task.state, &method, params, &out_tx_task).await;
+                    let ok = reply.is_ok();
+                    let frame = match reply {
+                        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                        Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err }),
+                    };
+                    if out_tx_task.send(frame).is_err() {
+                        return;
+                    }
+                    if ok && method == "hello" {
+                        app_task.hello_gen.send_modify(|n| *n += 1);
+                    } else if ok && method == "changes.subscribe" {
+                        app_task.subscribe_gen.send_modify(|n| *n += 1);
+                    }
+                });
             }
         }
     }
+    rpc_tasks.abort_all();
     writer.abort();
     app.active_connections.fetch_sub(1, Ordering::SeqCst);
 }
@@ -795,6 +826,12 @@ pub struct StrictReactionParams {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct StrictReactionsList {
+    pub messages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StrictPeopleBatch {
     pub users: Vec<String>,
 }
@@ -972,15 +1009,20 @@ async fn handle_rpc(
     params: Value,
     out_tx: &mpsc::UnboundedSender<Value>,
 ) -> Result<Value, Value> {
-    let pre_delay = {
+    let (pre_delay, started_notify) = {
         let mut st = state.lock().await;
         st.rpc_started.push((method.to_string(), params.clone()));
-        match method {
+        let notify = st.rpc_started_notify.clone();
+        let delay = match method {
             "chats.get" => st.chats_get_delay.or_else(|| st.rpc_delays.get(method).copied()),
             "chats.resolve" => st.chats_resolve_delay.or_else(|| st.rpc_delays.get(method).copied()),
+            "messages.get" => st.messages_get_delay.or_else(|| st.rpc_delays.get(method).copied()),
+            "reactions.list" => st.reactions_list_delay.or_else(|| st.rpc_delays.get(method).copied()),
             _ => st.rpc_delays.get(method).copied(),
-        }
+        };
+        (delay, notify)
     };
+    started_notify.notify_waiters();
     if let Some(delay) = pre_delay {
         tokio::time::sleep(delay).await;
     }
@@ -1569,6 +1611,28 @@ async fn handle_rpc(
                 return Err(gw_rpc_err("invalid", None, None, Some("emoji")));
             }
             Ok(json!({ "reaction": p.emoji, "count": 0 }))
+        }
+        "reactions.list" => {
+            if !st.has_scope("messages.read") {
+                return Err(gw_rpc_err("scope", None, None, None));
+            }
+            if let Some(fault) = st.reactions_list_faults.pop_front() {
+                return Err(fault_to_rpc_err(&fault));
+            }
+            let p: StrictReactionsList = parse_strict(params)?;
+            if p.messages.is_empty() || p.messages.len() > 100 {
+                return Err(gw_rpc_err("invalid", None, None, Some("messages")));
+            }
+            let mut items = Vec::new();
+            for id in p.messages {
+                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(gw_rpc_err("invalid", None, None, Some("messages")));
+                }
+                if let Some(reactions) = st.reactions.get(&id).filter(|list| !list.is_empty()) {
+                    items.push(json!({ "message": id, "reactions": reactions }));
+                }
+            }
+            Ok(json!({ "items": items }))
         }
         "cred.revoke_self" => {
             st.revoked_self = true;
