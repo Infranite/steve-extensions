@@ -110,6 +110,7 @@ pub struct GatewayState {
     pub send_faults: VecDeque<GatewayFault>,
     pub people_batch_faults: VecDeque<GatewayFault>,
     pub chats_get_faults: VecDeque<GatewayFault>,
+    pub messages_get_faults: VecDeque<GatewayFault>,
     pub chats_get_delay: Option<Duration>,
     pub chats_resolve_delay: Option<Duration>,
     /// When true, reject non-decimal `chat` parameters on gateway RPCs (`openlark-gateway::lark_id`).
@@ -297,6 +298,7 @@ impl GatewayState {
             send_faults: VecDeque::new(),
             people_batch_faults: VecDeque::new(),
             chats_get_faults: VecDeque::new(),
+            messages_get_faults: VecDeque::new(),
             chats_get_delay: None,
             chats_resolve_delay: None,
             strict_decimal_chat_ids: false,
@@ -1308,6 +1310,9 @@ async fn handle_rpc(
             }))
         }
         "messages.get" => {
+            if let Some(fault) = st.messages_get_faults.pop_front() {
+                return Err(fault_to_rpc_err(&fault));
+            }
             let p: StrictMessagesGet = parse_strict(params)?;
             st.messages.get(&p.message).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None, None))
         }
