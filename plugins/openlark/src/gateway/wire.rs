@@ -188,6 +188,8 @@ pub struct GwAttachment {
     #[serde(default)]
     pub key: Option<String>,
     #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub mime: Option<String>,
