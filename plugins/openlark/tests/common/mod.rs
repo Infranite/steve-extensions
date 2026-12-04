@@ -104,16 +104,20 @@ pub struct GatewayState {
     pub messages: HashMap<String, Value>,
     pub reactions: HashMap<String, Vec<Value>>,
     pub reactions_list_faults: VecDeque<GatewayFault>,
+    pub messages_get_faults: VecDeque<GatewayFault>,
     pub media: HashMap<String, StoredMedia>,
     pub media_get_requests: Vec<String>,
     pub upload_faults: VecDeque<UploadFault>,
     pub custom_rpc: HashMap<String, Value>,
     pub rpc_calls: Vec<(String, Value)>,
+    pub rpc_started: Vec<String>,
+    pub rpc_started_notify: Arc<tokio::sync::Notify>,
     pub send_faults: VecDeque<GatewayFault>,
     pub people_batch_faults: VecDeque<GatewayFault>,
     pub chats_get_faults: VecDeque<GatewayFault>,
     pub chats_get_delay: Option<Duration>,
     pub chats_resolve_delay: Option<Duration>,
+    pub messages_get_delay: Option<Duration>,
     pub reactions_list_delay: Option<Duration>,
     /// When true, reject non-decimal `chat` parameters on gateway RPCs (`openlark-gateway::lark_id`).
     pub strict_decimal_chat_ids: bool,
@@ -294,16 +298,20 @@ impl GatewayState {
             messages: HashMap::new(),
             reactions: HashMap::new(),
             reactions_list_faults: VecDeque::new(),
+            messages_get_faults: VecDeque::new(),
             media: HashMap::new(),
             media_get_requests: Vec::new(),
             upload_faults: VecDeque::new(),
             custom_rpc: HashMap::new(),
             rpc_calls: Vec::new(),
+            rpc_started: Vec::new(),
+            rpc_started_notify: Arc::new(tokio::sync::Notify::new()),
             send_faults: VecDeque::new(),
             people_batch_faults: VecDeque::new(),
             chats_get_faults: VecDeque::new(),
             chats_get_delay: None,
             chats_resolve_delay: None,
+            messages_get_delay: None,
             reactions_list_delay: None,
             strict_decimal_chat_ids: false,
             revoked_self: false,
@@ -458,6 +466,7 @@ impl MockGateway {
                 call_timeout: Duration::from_secs(5),
                 reaction_hydrate_timeout: steve_plugin_openlark::config::DEFAULT_REACTION_HYDRATE_TIMEOUT,
                 fallback_reaction_cooldown: steve_plugin_openlark::config::DEFAULT_FALLBACK_REACTION_COOLDOWN,
+                fallback_reaction_window: steve_plugin_openlark::config::DEFAULT_FALLBACK_REACTION_WINDOW,
                 reconnect_min: Duration::from_millis(5),
                 reconnect_max: Duration::from_millis(20),
                 hello_wait: Duration::from_secs(5),
@@ -563,6 +572,7 @@ async fn serve_ws(socket: WebSocket, app: AppState) {
         }
     });
 
+    let mut rpc_tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = drop_rx.recv() => break,
@@ -571,26 +581,30 @@ async fn serve_ws(socket: WebSocket, app: AppState) {
                 let WsMsg::Text(txt) = msg else { continue };
                 let Ok(req) = serde_json::from_str::<Value>(&txt) else { continue };
                 let id = req.get("id").cloned().unwrap_or(Value::Null);
-                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("").to_string();
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-
-                let reply = handle_rpc(&app.state, method, params, &out_tx).await;
-                let ok = reply.is_ok();
-                let frame = match reply {
-                    Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                    Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err }),
-                };
-                if out_tx.send(frame).is_err() {
-                    break;
-                }
-                if ok && method == "hello" {
-                    app.hello_gen.send_modify(|n| *n += 1);
-                } else if ok && method == "changes.subscribe" {
-                    app.subscribe_gen.send_modify(|n| *n += 1);
-                }
+                let app_task = app.clone();
+                let out_tx_task = out_tx.clone();
+                rpc_tasks.spawn(async move {
+                    let reply = handle_rpc(&app_task.state, &method, params, &out_tx_task).await;
+                    let ok = reply.is_ok();
+                    let frame = match reply {
+                        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                        Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err }),
+                    };
+                    if out_tx_task.send(frame).is_err() {
+                        return;
+                    }
+                    if ok && method == "hello" {
+                        app_task.hello_gen.send_modify(|n| *n += 1);
+                    } else if ok && method == "changes.subscribe" {
+                        app_task.subscribe_gen.send_modify(|n| *n += 1);
+                    }
+                });
             }
         }
     }
+    rpc_tasks.abort_all();
     writer.abort();
     app.active_connections.fetch_sub(1, Ordering::SeqCst);
 }
@@ -991,15 +1005,20 @@ async fn handle_rpc(
     params: Value,
     out_tx: &mpsc::UnboundedSender<Value>,
 ) -> Result<Value, Value> {
-    let pre_delay = {
-        let st = state.lock().await;
-        match method {
+    let (pre_delay, started_notify) = {
+        let mut st = state.lock().await;
+        st.rpc_started.push(method.to_string());
+        let notify = st.rpc_started_notify.clone();
+        let delay = match method {
             "chats.get" => st.chats_get_delay,
             "chats.resolve" => st.chats_resolve_delay,
+            "messages.get" => st.messages_get_delay,
             "reactions.list" => st.reactions_list_delay,
             _ => None,
-        }
+        };
+        (delay, notify)
     };
+    started_notify.notify_waiters();
     if let Some(delay) = pre_delay {
         tokio::time::sleep(delay).await;
     }
@@ -1336,6 +1355,9 @@ async fn handle_rpc(
             }))
         }
         "messages.get" => {
+            if let Some(fault) = st.messages_get_faults.pop_front() {
+                return Err(fault_to_rpc_err(&fault));
+            }
             let p: StrictMessagesGet = parse_strict(params)?;
             st.messages.get(&p.message).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None, None))
         }
