@@ -3803,7 +3803,7 @@ mod tests {
     fn card_v2_degrades_cleanly_without_gateway_aliases_field() {
         // Mirrors gateway 612843b `PostAttachment` (no `aliases` field on the wire).
         let raw_content = serde_json::json!({
-            "kind": "card",
+            "type": "card",
             "attachments": [
                 {
                     "type": "image",
@@ -3827,6 +3827,7 @@ mod tests {
             }
         });
         let parsed: Content = serde_json::from_value(raw_content).expect("deserialize legacy gateway content");
+        assert_eq!(parsed.kind, "card");
         assert!(parsed.attachments.iter().all(|a| a.aliases.is_empty()));
 
         let mc = map_card_content(&parsed, &[], "u_self", None, None);
