@@ -123,6 +123,13 @@ pub enum ConfigError {
     Data { path: PathBuf, source: std::io::Error },
 }
 
+/// Bounded sub-timeout for best-effort reaction hydration (`reactions.list` / `messages.get`),
+/// kept well below the Hub's 15 s history budget so a slow gateway degrades without failing the page.
+pub const DEFAULT_REACTION_HYDRATE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Cooldown after a failed or timed-out fallback `reactions.list` query before retrying.
+pub const DEFAULT_FALLBACK_REACTION_COOLDOWN: Duration = Duration::from_secs(10);
+
 /// Timeouts and intervals for gateway communication. Tests shorten these for fast execution.
 #[derive(Debug, Clone)]
 pub struct Timing {
@@ -130,6 +137,10 @@ pub struct Timing {
     pub health_tick: Duration,
     /// The longest wait for one gateway RPC answer.
     pub call_timeout: Duration,
+    /// Bounded sub-timeout for best-effort history/fallback reaction hydration.
+    pub reaction_hydrate_timeout: Duration,
+    /// Cooldown applied after a fallback `reactions.list` failure or timeout.
+    pub fallback_reaction_cooldown: Duration,
     /// Reconnect backoff towards the gateway, first and longest wait.
     pub reconnect_min: Duration,
     pub reconnect_max: Duration,
@@ -146,6 +157,8 @@ impl Default for Timing {
         Self {
             health_tick: Duration::from_secs(15),
             call_timeout: Duration::from_secs(30),
+            reaction_hydrate_timeout: DEFAULT_REACTION_HYDRATE_TIMEOUT,
+            fallback_reaction_cooldown: DEFAULT_FALLBACK_REACTION_COOLDOWN,
             reconnect_min: Duration::from_secs(1),
             reconnect_max: Duration::from_secs(30),
             hello_wait: Duration::from_secs(5),

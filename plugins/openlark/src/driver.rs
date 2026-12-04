@@ -51,7 +51,7 @@ use crate::gateway::client::GwError;
 use crate::gateway::link::{Identity, Link, LinkState, LinkStatus, Session};
 use crate::gateway::wire::{
     Change, Chat, ChatListPage, ChatMembersPage, GwOrgDepartment, GwOrgReportLine, GwOrgReports, GwOrgRoot,
-    GwPeopleSearchPage, GwPersonCard, GwReactionCount, GwReactionsPage, HistoryPage as GwHistoryPage,
+    GwPeopleSearchPage, GwPersonCard, GwReactionChange, GwReactionCount, GwReactionsPage, HistoryPage as GwHistoryPage,
     Mention as GwMention, Message as GwMessage, People, Subscribed, User as GwUser,
 };
 use crate::idem::{IdemCheck, IdemStore, StoredReceipt};
@@ -114,6 +114,22 @@ const PLUGIN_REACTION_ECHO_TTL: Duration = Duration::from_secs(60);
 
 /// Maximum tracked recent plugin reaction operations kept for fallback echo attribution.
 const RECENT_PLUGIN_REACTIONS_MAX: usize = 512;
+
+/// Maximum queued gateway change entries coalesced per feeder turn.
+const GATEWAY_CHANGES_COALESCE_MAX: usize = 512;
+
+/// Maximum unique decimal message IDs queried in one fallback `reactions.list` batch.
+const FALLBACK_REACTION_BATCH_CAP: usize = GATEWAY_REACTIONS_LIST_MAX;
+
+/// Maximum chatless reaction changes resolved via `messages.get` in one feeder batch.
+const FALLBACK_REACTION_CHAT_RESOLVE_CAP: usize = 8;
+
+/// Sliding rate-limit window for unstructured fallback `reactions.list` queries.
+const FALLBACK_REACTION_WINDOW: Duration = Duration::from_secs(10);
+
+/// Maximum fallback `reactions.list` RPCs allowed within `FALLBACK_REACTION_WINDOW` (>= 3 to support
+/// rapid back-to-back toggle updates while capping reaction storms).
+const FALLBACK_REACTION_MAX_RPCS_PER_WINDOW: usize = 6;
 
 /// `openlark-protocol::org::limits::PEOPLE_SEARCH_MAX`.
 const GATEWAY_PEOPLE_SEARCH_MAX: u32 = 50;
@@ -241,6 +257,25 @@ struct RecentPluginReaction {
     recorded_at: Instant,
 }
 
+#[derive(Default)]
+struct FallbackReactionLimiter {
+    cooldown_until: Option<Instant>,
+    recent_rpcs: VecDeque<Instant>,
+}
+
+struct DeferredStructuredReaction {
+    msg_id: String,
+    rx: GwReactionChange,
+    ch_mine: bool,
+    occurred_at: TimestampMs,
+}
+
+struct PendingFallbackReaction {
+    msg_id: String,
+    chat: Option<String>,
+    occurred_at: TimestampMs,
+}
+
 fn is_decimal_id(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
@@ -312,6 +347,7 @@ pub struct OpenLarkDriver {
     space_cache: Arc<Mutex<HashMap<String, SpaceCacheEntry>>>,
     reaction_snapshots: Arc<Mutex<ReactionSnapshotCache>>,
     recent_plugin_reactions: Arc<Mutex<VecDeque<RecentPluginReaction>>>,
+    fallback_reaction_limiter: Arc<Mutex<FallbackReactionLimiter>>,
     inflight_chats: InflightMap<SpaceMetadata>,
     inflight_resolves: InflightMap<String>,
     started_at_ms: TimestampMs,
@@ -359,6 +395,7 @@ impl OpenLarkDriver {
             space_cache: Arc::new(Mutex::new(HashMap::new())),
             reaction_snapshots: Arc::new(Mutex::new(ReactionSnapshotCache::default())),
             recent_plugin_reactions: Arc::new(Mutex::new(VecDeque::new())),
+            fallback_reaction_limiter: Arc::new(Mutex::new(FallbackReactionLimiter::default())),
             inflight_chats: std::sync::Mutex::new(HashMap::new()),
             inflight_resolves: std::sync::Mutex::new(HashMap::new()),
             started_at_ms: TimestampMs::now_utc(),
@@ -792,7 +829,11 @@ impl OpenLarkDriver {
                 biased;
                 _ = stop.changed() => break,
                 maybe_batch = changes_rx.recv() => {
-                    let Some(batch) = maybe_batch else { break };
+                    let Some(mut batch) = maybe_batch else { break };
+                    while batch.len() < GATEWAY_CHANGES_COALESCE_MAX {
+                        let Ok(more) = changes_rx.try_recv() else { break };
+                        batch.extend(more);
+                    }
                     self.ingest_gateway_changes(batch).await;
                 }
                 changed = link_watch.changed() => {
@@ -803,8 +844,12 @@ impl OpenLarkDriver {
                 }
                 maybe_barrier = barrier_rx.recv() => {
                     let Some(tx) = maybe_barrier else { break };
+                    let mut coalesced = Vec::new();
                     while let Ok(batch) = changes_rx.try_recv() {
-                        self.ingest_gateway_changes(batch).await;
+                        coalesced.extend(batch);
+                    }
+                    if !coalesced.is_empty() {
+                        self.ingest_gateway_changes(coalesced).await;
                     }
                     let _ = tx.send(());
                 }
@@ -893,102 +938,77 @@ impl OpenLarkDriver {
         }
     }
 
+    fn reaction_hydrate_timeout(&self) -> Duration {
+        self.settings.timing.reaction_hydrate_timeout.min(self.settings.timing.call_timeout)
+    }
+
     async fn ingest_gateway_changes(&self, batch: Vec<Change>) {
-        let self_id = self.link.state().identity.map(|i| i.user.id).unwrap_or_default();
-        for ch in batch {
-            {
-                let mut hub = self.stream_hub.lock().await;
-                if ch.seq > hub.last_gw_seq {
-                    hub.last_gw_seq = ch.seq;
-                }
+        if batch.is_empty() {
+            return;
+        }
+        let max_seq = batch.iter().map(|ch| ch.seq).max().unwrap_or(0);
+        if max_seq > 0 {
+            let mut hub = self.stream_hub.lock().await;
+            if max_seq > hub.last_gw_seq {
+                hub.last_gw_seq = max_seq;
             }
+        }
+        let self_id = self.link.state().identity.map(|i| i.user.id).unwrap_or_default();
+        let mut batch_chats: HashMap<String, String> = HashMap::new();
+        let mut deferred_structured: Vec<DeferredStructuredReaction> = Vec::new();
+        let mut pending_fallback: Vec<PendingFallbackReaction> = Vec::new();
+
+        // Pass 1: process live messages, gaps, and structured reactions with known chats first so
+        // fallback reaction RPCs (`messages.get` / `reactions.list`) never delay live traffic.
+        for ch in batch {
             let occurred_at = ch.at_ms.map(TimestampMs::new).unwrap_or_else(TimestampMs::now_utc);
             match ch.kind.as_str() {
                 "message" => {
+                    let msg_id = ch
+                        .message_id
+                        .as_deref()
+                        .or_else(|| ch.message.as_ref().and_then(|m| m.get("id")).and_then(Value::as_str))
+                        .filter(|s| is_valid_opaque_id(s))
+                        .map(str::to_string);
+                    let chat_id = ch
+                        .chat
+                        .as_ref()
+                        .map(|c| c.id())
+                        .or_else(|| ch.message.as_ref().and_then(|m| m.get("chat")).and_then(Value::as_str))
+                        .filter(|s| is_valid_opaque_id(s))
+                        .map(str::to_string);
+                    if let (Some(mid), Some(cid)) = (msg_id, chat_id) {
+                        batch_chats.insert(mid, cid);
+                    }
                     self.ingest_message_change(ch, &self_id, occurred_at).await;
                 }
                 "reaction" => {
                     let Some(msg_id) = ch.message_id.as_deref().filter(|s| is_valid_opaque_id(s)) else {
                         continue;
                     };
-                    let internal_chat =
-                        match ch.chat.as_ref().map(|c| c.id().to_string()).filter(|s| is_valid_opaque_id(s)) {
-                            Some(chat_id) => chat_id,
-                            None => {
-                                match self.link.call::<GwMessage>("messages.get", json!({ "message": msg_id })).await {
-                                    Ok(m) if is_valid_opaque_id(&m.chat) => {
-                                        tracing::debug!(
-                                            message_id = %msg_id,
-                                            chat = %m.chat,
-                                            "recovered missing reaction chat via messages.get"
-                                        );
-                                        m.chat
-                                    }
-                                    Ok(_) => {
-                                        tracing::debug!(
-                                            message_id = %msg_id,
-                                            "dropping reaction change: messages.get returned invalid chat id"
-                                        );
-                                        continue;
-                                    }
-                                    Err(e) => {
-                                        tracing::debug!(
-                                            message_id = %msg_id,
-                                            error = %e,
-                                            "dropping reaction change: missing chat and messages.get failed"
-                                        );
-                                        continue;
-                                    }
-                                }
-                            }
-                        };
+                    let internal_chat = ch
+                        .chat
+                        .as_ref()
+                        .map(|c| c.id().to_string())
+                        .filter(|s| is_valid_opaque_id(s))
+                        .or_else(|| batch_chats.get(msg_id).cloned());
                     if let Some(rx) = ch.reaction {
-                        let emoji_raw = rx.emoji.trim();
-                        if emoji_raw.is_empty() {
-                            continue;
-                        }
-                        let op = match rx.action.trim().to_ascii_lowercase().as_str() {
-                            "remove" | "delete" => ReactionOp::Remove,
-                            _ => ReactionOp::Add,
-                        };
-                        let is_add = matches!(op, ReactionOp::Add);
-                        let is_mine = rx.mine || ch.mine || (!self_id.is_empty() && rx.user.id.trim() == self_id);
-                        if let Some(name) = map::display(&rx.user)
-                            && !rx.user.id.trim().is_empty()
-                        {
-                            self.name_book.lock().await.record(
-                                rx.user.id.trim(),
-                                &name,
-                                NameResolutionSource::MessageInline,
-                            );
-                        }
-                        self.reaction_snapshots
-                            .lock()
-                            .await
-                            .apply_delta(msg_id, emoji_raw, op, &rx.user, rx.at_ms, is_mine);
-                        let actor = map::principal_ref(&rx.user, None);
-                        let plugin_echo =
-                            !rx.auto && is_mine && self.consume_recent_plugin_reaction(msg_id, emoji_raw, is_add).await;
-                        let actor_origin = if rx.auto || plugin_echo {
-                            ActorOrigin::SelfViaPlugin { idempotency_key: None }
-                        } else if is_mine {
-                            ActorOrigin::SelfManual
+                        if let Some(chat_id) = internal_chat {
+                            self.ingest_structured_reaction(&chat_id, msg_id, rx, ch.mine, &self_id, occurred_at).await;
                         } else {
-                            ActorOrigin::Peer
-                        };
-                        let rx_occurred_at = rx.at_ms.map(TimestampMs::new).unwrap_or(occurred_at);
-                        let space_id = self.resolve_external_space_id(&internal_chat).await;
-                        let event = InboundEvent::ReactionChanged(ReactionChangedEvent {
-                            target: MessageLocator::from_source(space_id, msg_id),
-                            actor,
-                            actor_origin,
-                            emoji: emoji::lark_key_to_emoji_ref(emoji_raw),
-                            op,
-                            reaction_id: None,
-                        });
-                        self.push_inbound_event(event, rx_occurred_at).await;
+                            deferred_structured.push(DeferredStructuredReaction {
+                                msg_id: msg_id.to_string(),
+                                rx,
+                                ch_mine: ch.mine,
+                                occurred_at,
+                            });
+                        }
                     } else {
-                        self.ingest_fallback_reaction(&internal_chat, msg_id, &self_id, occurred_at).await;
+                        pending_fallback.push(PendingFallbackReaction {
+                            msg_id: msg_id.to_string(),
+                            chat: internal_chat,
+                            occurred_at,
+                        });
                     }
                 }
                 "gap" => {
@@ -1022,6 +1042,152 @@ impl OpenLarkDriver {
                 _ => {}
             }
         }
+
+        // Pass 2: resolve chatless reaction targets and flush deduplicated/batched fallback queries.
+        if deferred_structured.is_empty() && pending_fallback.is_empty() {
+            return;
+        }
+        let mut resolved_chats: HashMap<String, Option<String>> = HashMap::new();
+        let mut chat_resolve_used = 0usize;
+        for item in deferred_structured {
+            if let Some(chat_id) = self
+                .resolve_reaction_chat_bounded(&item.msg_id, &batch_chats, &mut resolved_chats, &mut chat_resolve_used)
+                .await
+            {
+                self.ingest_structured_reaction(
+                    &chat_id,
+                    &item.msg_id,
+                    item.rx,
+                    item.ch_mine,
+                    &self_id,
+                    item.occurred_at,
+                )
+                .await;
+            }
+        }
+        if !pending_fallback.is_empty() {
+            self.flush_fallback_reactions(
+                pending_fallback,
+                &batch_chats,
+                &mut resolved_chats,
+                &mut chat_resolve_used,
+                &self_id,
+            )
+            .await;
+        }
+    }
+
+    async fn resolve_reaction_chat_bounded(
+        &self,
+        msg_id: &str,
+        batch_chats: &HashMap<String, String>,
+        resolved_chats: &mut HashMap<String, Option<String>>,
+        used_rpcs: &mut usize,
+    ) -> Option<String> {
+        if let Some(chat) = batch_chats.get(msg_id) {
+            return Some(chat.clone());
+        }
+        if let Some(cached) = resolved_chats.get(msg_id) {
+            return cached.clone();
+        }
+        if *used_rpcs >= FALLBACK_REACTION_CHAT_RESOLVE_CAP {
+            tracing::debug!(
+                message_id = %msg_id,
+                cap = FALLBACK_REACTION_CHAT_RESOLVE_CAP,
+                "dropping reaction change: batch messages.get cap reached"
+            );
+            resolved_chats.insert(msg_id.to_string(), None);
+            return None;
+        }
+        *used_rpcs += 1;
+        let timeout = self.reaction_hydrate_timeout();
+        let res =
+            tokio::time::timeout(timeout, self.link.call::<GwMessage>("messages.get", json!({ "message": msg_id })))
+                .await;
+        let chat = match res {
+            Ok(Ok(m)) if is_valid_opaque_id(&m.chat) => {
+                tracing::debug!(
+                    message_id = %msg_id,
+                    chat = %m.chat,
+                    "recovered missing reaction chat via messages.get"
+                );
+                Some(m.chat)
+            }
+            Ok(Ok(_)) => {
+                tracing::debug!(
+                    message_id = %msg_id,
+                    "dropping reaction change: messages.get returned invalid chat id"
+                );
+                None
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(
+                    message_id = %msg_id,
+                    error = %e,
+                    "dropping reaction change: missing chat and messages.get failed"
+                );
+                None
+            }
+            Err(_) => {
+                tracing::debug!(
+                    message_id = %msg_id,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "dropping reaction change: messages.get timed out"
+                );
+                None
+            }
+        };
+        resolved_chats.insert(msg_id.to_string(), chat.clone());
+        chat
+    }
+
+    async fn ingest_structured_reaction(
+        &self,
+        internal_chat: &str,
+        msg_id: &str,
+        rx: GwReactionChange,
+        ch_mine: bool,
+        self_id: &str,
+        occurred_at: TimestampMs,
+    ) {
+        let emoji_raw = rx.emoji.trim();
+        if emoji_raw.is_empty() {
+            return;
+        }
+        let op = match rx.action.trim().to_ascii_lowercase().as_str() {
+            "remove" | "delete" => ReactionOp::Remove,
+            _ => ReactionOp::Add,
+        };
+        let is_add = matches!(op, ReactionOp::Add);
+        let is_mine = rx.mine || ch_mine || (!self_id.is_empty() && rx.user.id.trim() == self_id);
+        if let Some(name) = map::display(&rx.user)
+            && !rx.user.id.trim().is_empty()
+        {
+            self.name_book.lock().await.record(rx.user.id.trim(), &name, NameResolutionSource::MessageInline);
+        }
+        self.reaction_snapshots.lock().await.apply_delta(msg_id, emoji_raw, op, &rx.user, rx.at_ms, is_mine);
+        let actor = map::principal_ref(&rx.user, None);
+        // Consume any matching outbound echo token whenever `is_mine`, even if `rx.auto` is true,
+        // so a stale token never misclassifies a later manual click within `PLUGIN_REACTION_ECHO_TTL`.
+        let plugin_echo = is_mine && self.consume_recent_plugin_reaction(msg_id, emoji_raw, is_add).await;
+        let actor_origin = if rx.auto || plugin_echo {
+            ActorOrigin::SelfViaPlugin { idempotency_key: None }
+        } else if is_mine {
+            ActorOrigin::SelfManual
+        } else {
+            ActorOrigin::Peer
+        };
+        let rx_occurred_at = rx.at_ms.map(TimestampMs::new).unwrap_or(occurred_at);
+        let space_id = self.resolve_external_space_id(internal_chat).await;
+        let event = InboundEvent::ReactionChanged(ReactionChangedEvent {
+            target: MessageLocator::from_source(space_id, msg_id),
+            actor,
+            actor_origin,
+            emoji: emoji::lark_key_to_emoji_ref(emoji_raw),
+            op,
+            reaction_id: None,
+        });
+        self.push_inbound_event(event, rx_occurred_at).await;
     }
 
     async fn ingest_message_change(&self, ch: Change, self_id: &str, occurred_at: TimestampMs) {
@@ -1151,10 +1317,9 @@ impl OpenLarkDriver {
         let now = Instant::now();
         let mut recent = self.recent_plugin_reactions.lock().await;
         recent.retain(|entry| now.duration_since(entry.recorded_at) <= PLUGIN_REACTION_ECHO_TTL);
-        if let Some(pos) = recent
-            .iter()
-            .position(|entry| entry.msg_id == msg_id && entry.lark_emoji == lark_emoji && entry.is_add == is_add)
-        {
+        if let Some(pos) = recent.iter().position(|entry| {
+            entry.msg_id == msg_id && entry.lark_emoji.eq_ignore_ascii_case(lark_emoji) && entry.is_add == is_add
+        }) {
             recent.remove(pos);
             true
         } else {
@@ -1348,10 +1513,31 @@ impl OpenLarkDriver {
         }
         let self_id = st.identity.as_ref().map(|i| i.user.id.as_str()).unwrap_or_default();
         let self_user = Self::self_gw_user(&st);
+        let budget = self.reaction_hydrate_timeout();
+        let deadline = tokio::time::Instant::now() + budget;
         let mut out: HashMap<String, Vec<GwReactionCount>> = HashMap::new();
         for chunk in unique_ids.chunks(GATEWAY_REACTIONS_LIST_MAX) {
-            match self.link.call::<GwReactionsPage>("reactions.list", json!({ "messages": chunk })).await {
-                Ok(page) => {
+            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                tracing::debug!(
+                    timeout_ms = budget.as_millis() as u64,
+                    "best-effort reactions.list budget exhausted during history/get hydration"
+                );
+                break;
+            };
+            if remaining.is_zero() {
+                tracing::debug!(
+                    timeout_ms = budget.as_millis() as u64,
+                    "best-effort reactions.list budget exhausted during history/get hydration"
+                );
+                break;
+            }
+            match tokio::time::timeout(
+                remaining,
+                self.link.call::<GwReactionsPage>("reactions.list", json!({ "messages": chunk })),
+            )
+            .await
+            {
+                Ok(Ok(page)) => {
                     let returned = page.items.len();
                     let mut by_msg: HashMap<String, Vec<GwReactionCount>> = HashMap::new();
                     for item in page.items {
@@ -1369,12 +1555,20 @@ impl OpenLarkDriver {
                     tracing::debug!(queried = chunk.len(), returned, "hydrated message reactions via reactions.list");
                     out.extend(by_msg);
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     tracing::debug!(
                         error = %e,
                         queried = chunk.len(),
                         "best-effort reactions.list failed during history/get hydration"
                     );
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        timeout_ms = budget.as_millis() as u64,
+                        queried = chunk.len(),
+                        "best-effort reactions.list timed out during history/get hydration"
+                    );
+                    break;
                 }
             }
         }
@@ -1399,37 +1593,183 @@ impl OpenLarkDriver {
         }
     }
 
-    async fn ingest_fallback_reaction(
+    async fn flush_fallback_reactions(
         &self,
-        internal_chat: &str,
-        msg_id: &str,
+        pending: Vec<PendingFallbackReaction>,
+        batch_chats: &HashMap<String, String>,
+        resolved_chats: &mut HashMap<String, Option<String>>,
+        chat_resolve_used: &mut usize,
         self_id: &str,
-        occurred_at: TimestampMs,
     ) {
-        if !is_decimal_id(msg_id) {
-            tracing::debug!(
-                message_id = %msg_id,
-                "skipping fallback reactions.list for non-decimal message id"
-            );
+        let st = self.link.state();
+        if !st.has_feature("im.v1") || !st.has_scope("messages.read") {
+            tracing::debug!("skipping fallback reactions.list: missing im.v1 feature or messages.read scope");
             return;
         }
-        let st = self.link.state();
-        let self_user = Self::self_gw_user(&st);
-        let page = match self.link.call::<GwReactionsPage>("reactions.list", json!({ "messages": [msg_id] })).await {
-            Ok(p) => p,
-            Err(e) => {
+
+        let mut deduped: Vec<PendingFallbackReaction> = Vec::new();
+        let mut index_by_msg: HashMap<String, usize> = HashMap::new();
+        for mut item in pending {
+            if !is_decimal_id(&item.msg_id) {
                 tracing::debug!(
-                    message_id = %msg_id,
+                    message_id = %item.msg_id,
+                    "skipping fallback reactions.list for non-decimal message id"
+                );
+                continue;
+            }
+            if item.chat.is_none() {
+                item.chat = batch_chats.get(&item.msg_id).cloned();
+            }
+            if let Some(&idx) = index_by_msg.get(&item.msg_id) {
+                let slot = &mut deduped[idx];
+                if slot.chat.is_none() {
+                    slot.chat = item.chat;
+                }
+                if item.occurred_at > slot.occurred_at {
+                    slot.occurred_at = item.occurred_at;
+                }
+            } else {
+                let idx = deduped.len();
+                index_by_msg.insert(item.msg_id.clone(), idx);
+                deduped.push(item);
+            }
+        }
+        if deduped.is_empty() {
+            return;
+        }
+        if deduped.len() > FALLBACK_REACTION_BATCH_CAP {
+            tracing::debug!(
+                total = deduped.len(),
+                cap = FALLBACK_REACTION_BATCH_CAP,
+                "capping fallback reactions.list batch"
+            );
+            deduped.truncate(FALLBACK_REACTION_BATCH_CAP);
+        }
+
+        {
+            let now = Instant::now();
+            let mut limiter = self.fallback_reaction_limiter.lock().await;
+            if let Some(until) = limiter.cooldown_until
+                && now < until
+            {
+                tracing::debug!(
+                    remaining_ms = until.duration_since(now).as_millis() as u64,
+                    pending = deduped.len(),
+                    "skipping fallback reactions.list during cooldown"
+                );
+                return;
+            }
+            while let Some(front) = limiter.recent_rpcs.front() {
+                if now.duration_since(*front) > FALLBACK_REACTION_WINDOW {
+                    limiter.recent_rpcs.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if limiter.recent_rpcs.len() >= FALLBACK_REACTION_MAX_RPCS_PER_WINDOW {
+                tracing::debug!(
+                    window_secs = FALLBACK_REACTION_WINDOW.as_secs(),
+                    cap = FALLBACK_REACTION_MAX_RPCS_PER_WINDOW,
+                    pending = deduped.len(),
+                    "skipping fallback reactions.list: per-window RPC cap reached"
+                );
+                return;
+            }
+        }
+
+        let mut resolved: Vec<(String, String, TimestampMs)> = Vec::with_capacity(deduped.len());
+        for item in deduped {
+            let chat = match item.chat {
+                Some(c) => Some(c),
+                None => {
+                    self.resolve_reaction_chat_bounded(&item.msg_id, batch_chats, resolved_chats, chat_resolve_used)
+                        .await
+                }
+            };
+            if let Some(chat_id) = chat {
+                resolved.push((item.msg_id, chat_id, item.occurred_at));
+            }
+        }
+        if resolved.is_empty() {
+            return;
+        }
+
+        {
+            let now = Instant::now();
+            let mut limiter = self.fallback_reaction_limiter.lock().await;
+            while let Some(front) = limiter.recent_rpcs.front() {
+                if now.duration_since(*front) > FALLBACK_REACTION_WINDOW {
+                    limiter.recent_rpcs.pop_front();
+                } else {
+                    break;
+                }
+            }
+            limiter.recent_rpcs.push_back(now);
+        }
+
+        let msg_ids: Vec<&str> = resolved.iter().map(|(id, _, _)| id.as_str()).collect();
+        let timeout = self.reaction_hydrate_timeout();
+        let page = match tokio::time::timeout(
+            timeout,
+            self.link.call::<GwReactionsPage>("reactions.list", json!({ "messages": msg_ids })),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                let mut limiter = self.fallback_reaction_limiter.lock().await;
+                limiter.cooldown_until = Some(Instant::now() + self.settings.timing.fallback_reaction_cooldown);
+                tracing::debug!(
+                    queried = msg_ids.len(),
                     error = %e,
-                    "fallback reactions.list failed on unstructured reaction change"
+                    cooldown_ms = self.settings.timing.fallback_reaction_cooldown.as_millis() as u64,
+                    "fallback reactions.list failed on unstructured reaction batch; entering cooldown"
+                );
+                return;
+            }
+            Err(_) => {
+                let mut limiter = self.fallback_reaction_limiter.lock().await;
+                limiter.cooldown_until = Some(Instant::now() + self.settings.timing.fallback_reaction_cooldown);
+                tracing::debug!(
+                    queried = msg_ids.len(),
+                    timeout_ms = timeout.as_millis() as u64,
+                    cooldown_ms = self.settings.timing.fallback_reaction_cooldown.as_millis() as u64,
+                    "fallback reactions.list timed out on unstructured reaction batch; entering cooldown"
                 );
                 return;
             }
         };
-        let counts: Vec<GwReactionCount> =
-            page.items.into_iter().filter(|it| it.message == msg_id).flat_map(|it| it.reactions).collect();
-        self.record_reaction_actor_names(&counts).await;
-        let next_snap = Self::build_reaction_snapshot(&counts, self_user.as_ref(), self_id);
+
+        let mut by_msg: HashMap<String, Vec<GwReactionCount>> = HashMap::new();
+        for item in page.items {
+            self.record_reaction_actor_names(&item.reactions).await;
+            by_msg.entry(item.message).or_default().extend(item.reactions);
+        }
+        let self_user = Self::self_gw_user(&st);
+        for (msg_id, internal_chat, occurred_at) in resolved {
+            let counts = by_msg.remove(&msg_id).unwrap_or_default();
+            self.apply_fallback_reaction_snapshot(
+                &internal_chat,
+                &msg_id,
+                &counts,
+                self_user.as_ref(),
+                self_id,
+                occurred_at,
+            )
+            .await;
+        }
+    }
+
+    async fn apply_fallback_reaction_snapshot(
+        &self,
+        internal_chat: &str,
+        msg_id: &str,
+        counts: &[GwReactionCount],
+        self_user: Option<&GwUser>,
+        self_id: &str,
+        occurred_at: TimestampMs,
+    ) {
+        let next_snap = Self::build_reaction_snapshot(counts, self_user, self_id);
         let (was_cached, prev_snap) = {
             let cache = self.reaction_snapshots.lock().await;
             match cache.get(msg_id) {
@@ -1447,7 +1787,7 @@ impl OpenLarkDriver {
                 if prev_users.is_some_and(|m| m.contains_key(uid)) {
                     continue;
                 }
-                let actor = self.principal_ref_for_cached_reactor(uid, next_entry, self_user.as_ref()).await;
+                let actor = self.principal_ref_for_cached_reactor(uid, next_entry, self_user).await;
                 let actor_origin =
                     if next_entry.is_mine && self.consume_recent_plugin_reaction(msg_id, emoji_raw, true).await {
                         ActorOrigin::SelfViaPlugin { idempotency_key: None }
@@ -1481,7 +1821,7 @@ impl OpenLarkDriver {
                     if next_users.is_some_and(|m| m.contains_key(uid)) {
                         continue;
                     }
-                    let actor = self.principal_ref_for_cached_reactor(uid, prev_entry, self_user.as_ref()).await;
+                    let actor = self.principal_ref_for_cached_reactor(uid, prev_entry, self_user).await;
                     let actor_origin =
                         if prev_entry.is_mine && self.consume_recent_plugin_reaction(msg_id, emoji_raw, false).await {
                             ActorOrigin::SelfViaPlugin { idempotency_key: None }

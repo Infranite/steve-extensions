@@ -114,6 +114,7 @@ pub struct GatewayState {
     pub chats_get_faults: VecDeque<GatewayFault>,
     pub chats_get_delay: Option<Duration>,
     pub chats_resolve_delay: Option<Duration>,
+    pub reactions_list_delay: Option<Duration>,
     /// When true, reject non-decimal `chat` parameters on gateway RPCs (`openlark-gateway::lark_id`).
     pub strict_decimal_chat_ids: bool,
     pub revoked_self: bool,
@@ -303,6 +304,7 @@ impl GatewayState {
             chats_get_faults: VecDeque::new(),
             chats_get_delay: None,
             chats_resolve_delay: None,
+            reactions_list_delay: None,
             strict_decimal_chat_ids: false,
             revoked_self: false,
             subscribers: Vec::new(),
@@ -348,6 +350,19 @@ impl GatewayState {
             "jsonrpc": "2.0",
             "method": "changes.batch",
             "params": { "items": [item] }
+        });
+        self.subscribers.retain(|tx| tx.send(frame.clone()).is_ok());
+    }
+
+    pub fn broadcast_changes_batch(&mut self, mut items: Vec<Value>) {
+        for item in &mut items {
+            let seq = self.alloc_seq();
+            item["seq"] = json!(seq);
+        }
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": "changes.batch",
+            "params": { "items": items }
         });
         self.subscribers.retain(|tx| tx.send(frame.clone()).is_ok());
     }
@@ -441,6 +456,8 @@ impl MockGateway {
             timing: Timing {
                 health_tick: Duration::from_secs(60),
                 call_timeout: Duration::from_secs(5),
+                reaction_hydrate_timeout: steve_plugin_openlark::config::DEFAULT_REACTION_HYDRATE_TIMEOUT,
+                fallback_reaction_cooldown: steve_plugin_openlark::config::DEFAULT_FALLBACK_REACTION_COOLDOWN,
                 reconnect_min: Duration::from_millis(5),
                 reconnect_max: Duration::from_millis(20),
                 hello_wait: Duration::from_secs(5),
@@ -979,6 +996,7 @@ async fn handle_rpc(
         match method {
             "chats.get" => st.chats_get_delay,
             "chats.resolve" => st.chats_resolve_delay,
+            "reactions.list" => st.reactions_list_delay,
             _ => None,
         }
     };
