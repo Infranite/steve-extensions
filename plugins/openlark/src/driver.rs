@@ -35,10 +35,11 @@ use steve_channel_api::{
     PrincipalRef, ProactiveNotifyReq, ProfileCallReq, ProfileCallRes, ProfileDecl, ProfileLookupReq, ProfileLookupRes,
     PromptApprovalReq, PromptHumanInputReq, RawJson, ReactionChangedEvent, ReactionId, ReactionOp, ReactionReceipt,
     ReactionReq, ReactionSpec, RemoteSpaceId, ReplyQuoteSpec, RetryDirective, RevokeStatus, RichTextSpec, SearchReq,
-    SendMessageReq, SettleApprovalReq, SettleHumanInputReq, SpaceListPage, SpaceListReq, SpaceMetadata, StreamGapEvent,
-    StreamGapReason, SubscribeFrom, SubscribeReq, SubscribeRes, SubscriptionId, SyncCursor, TenantInfo, TenantKind,
-    TextStyleFlags, ThreadHistoryReq, ThreadId, ThreadModel, ThreadSpec, ThreadTarget, TimestampMs, TurnEventReq,
-    TurnHandle, TurnReceipt, TypingReq, UpstreamState, WritePolicy, is_valid_idempotency_key, is_valid_opaque_id,
+    SendMessageReq, SettleApprovalReq, SettleHumanInputReq, SpaceChangeKind, SpaceKind, SpaceListPage, SpaceListReq,
+    SpaceMetadata, SpaceUpdatedEvent, StreamGapEvent, StreamGapReason, SubscribeFrom, SubscribeReq, SubscribeRes,
+    SubscriptionId, SyncCursor, TenantInfo, TenantKind, TextStyleFlags, ThreadHistoryReq, ThreadId, ThreadModel,
+    ThreadSpec, ThreadTarget, TimestampMs, TurnEventReq, TurnHandle, TurnReceipt, TypingReq, UpstreamState,
+    WritePolicy, is_valid_idempotency_key, is_valid_opaque_id,
 };
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 
@@ -50,7 +51,7 @@ use crate::emoji;
 use crate::gateway::client::GwError;
 use crate::gateway::link::{Identity, Link, LinkState, LinkStatus, Session};
 use crate::gateway::wire::{
-    Change, Chat, ChatListPage, ChatMembersPage, GwOrgDepartment, GwOrgReportLine, GwOrgReports, GwOrgRoot,
+    Change, Chat, ChatListPage, ChatMembersPage, ChatRef, GwOrgDepartment, GwOrgReportLine, GwOrgReports, GwOrgRoot,
     GwPeopleSearchPage, GwPersonCard, GwReactionChange, GwReactionCount, GwReactionsPage, HistoryPage as GwHistoryPage,
     Mention as GwMention, Message as GwMessage, People, Subscribed, User as GwUser,
 };
@@ -191,9 +192,15 @@ struct SubAckState {
     notify: Arc<Notify>,
 }
 
+/// Monotonic sequence tagging every `space_cache` insertion so staged bare `"chat"` `upsert`
+/// refreshes never flush prematurely against a stale entry on an already-warm chat.
+static SPACE_CACHE_VERSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
 struct SpaceCacheEntry {
     meta: SpaceMetadata,
     expires_at: Instant,
+    version: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1663,6 +1670,9 @@ impl OpenLarkDriver {
                     }
                     self.ingest_message_change(ch, &self_id, occurred_at, batch_entered_ms, pending_chats).await;
                 }
+                "chat" => {
+                    self.ingest_chat_change(ch, occurred_at, batch_entered_ms, pending_chats).await;
+                }
                 "reaction" => {
                     let Some(msg_id) = ch.message_id.as_deref().filter(|s| is_valid_opaque_id(s)) else {
                         continue;
@@ -1826,13 +1836,12 @@ impl OpenLarkDriver {
         if let Some(pending) = pending_chats {
             let deadline = Instant::now() + self.settings.timing.realtime_enrich_budget;
             let space_started = Instant::now();
-            let resolution =
-                self.resolve_realtime_space_id(internal_chat, deadline, pending.has_chat(internal_chat)).await;
+            let resolution = self.resolve_realtime_space_id_for_queue(internal_chat, deadline, pending).await;
             let space_lookup_ms = space_started.elapsed().as_millis() as u64;
             match resolution {
                 RealtimeSpaceResolution::Ready(space_id) => {
                     if let Some(queued) = pending.take_chat(internal_chat) {
-                        self.flush_pending_chat(internal_chat, &space_id, queued).await;
+                        let _ = self.flush_pending_chat(internal_chat, &space_id, queued).await;
                     }
                     self.emit_reaction_changed(
                         space_id,
@@ -1911,13 +1920,12 @@ impl OpenLarkDriver {
             let actor_origin = if ch.mine { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
             let reason = if op == "recall" { DeleteReason::RecalledBySender } else { DeleteReason::Unknown };
             let space_started = Instant::now();
-            let resolution =
-                self.resolve_realtime_space_id(&internal_chat, deadline, pending_chats.has_chat(&internal_chat)).await;
+            let resolution = self.resolve_realtime_space_id_for_queue(&internal_chat, deadline, pending_chats).await;
             let space_lookup_ms = space_started.elapsed().as_millis() as u64;
             match resolution {
                 RealtimeSpaceResolution::Ready(space_id) => {
                     if let Some(queued) = pending_chats.take_chat(&internal_chat) {
-                        self.flush_pending_chat(&internal_chat, &space_id, queued).await;
+                        let _ = self.flush_pending_chat(&internal_chat, &space_id, queued).await;
                     }
                     self.emit_message_delete(
                         space_id,
@@ -1958,13 +1966,12 @@ impl OpenLarkDriver {
         }
         if map::is_system_message(&msg) {
             let space_started = Instant::now();
-            let resolution =
-                self.resolve_realtime_space_id(&msg.chat, deadline, pending_chats.has_chat(&msg.chat)).await;
+            let resolution = self.resolve_realtime_space_id_for_queue(&msg.chat, deadline, pending_chats).await;
             let space_lookup_ms = space_started.elapsed().as_millis() as u64;
             match resolution {
                 RealtimeSpaceResolution::Ready(ext_id) => {
                     if let Some(queued) = pending_chats.take_chat(&msg.chat) {
-                        self.flush_pending_chat(&msg.chat, &ext_id, queued).await;
+                        let _ = self.flush_pending_chat(&msg.chat, &ext_id, queued).await;
                     }
                     self.emit_system_notice(&msg, self_id, ext_id, feeder_entered_ms, space_lookup_ms).await;
                 }
@@ -2002,13 +2009,12 @@ impl OpenLarkDriver {
             let platform_id = msg.om.as_deref().filter(|s| is_valid_opaque_id(s)).map(PlatformMessageId::from);
             let content_map_ms = map_started.elapsed().as_millis() as u64;
             let space_started = Instant::now();
-            let resolution =
-                self.resolve_realtime_space_id(&msg.chat, deadline, pending_chats.has_chat(&msg.chat)).await;
+            let resolution = self.resolve_realtime_space_id_for_queue(&msg.chat, deadline, pending_chats).await;
             let space_lookup_ms = space_started.elapsed().as_millis() as u64;
             match resolution {
                 RealtimeSpaceResolution::Ready(ext_id) => {
                     if let Some(queued) = pending_chats.take_chat(&msg.chat) {
-                        self.flush_pending_chat(&msg.chat, &ext_id, queued).await;
+                        let _ = self.flush_pending_chat(&msg.chat, &ext_id, queued).await;
                     }
                     self.emit_message_edit(
                         PendingMessageEdit {
@@ -2079,7 +2085,7 @@ impl OpenLarkDriver {
         let actor_origin =
             map::resolve_actor_origin(if is_self { self_id } else { &msg.sender.id }, self_id, plugin_idem, false);
         let space_started = Instant::now();
-        let resolution = self.resolve_realtime_space_id(&msg.chat, deadline, pending_chats.has_chat(&msg.chat)).await;
+        let resolution = self.resolve_realtime_space_id_for_queue(&msg.chat, deadline, pending_chats).await;
         let space_lookup_ms = space_started.elapsed().as_millis() as u64;
         let upsert = PendingMessageUpsert {
             msg: Box::new(msg),
@@ -2091,7 +2097,7 @@ impl OpenLarkDriver {
         match resolution {
             RealtimeSpaceResolution::Ready(ext_id) => {
                 if let Some(queued) = pending_chats.take_chat(&upsert.msg.chat) {
-                    self.flush_pending_chat(&upsert.msg.chat, &ext_id, queued).await;
+                    let _ = self.flush_pending_chat(&upsert.msg.chat, &ext_id, queued).await;
                 }
                 self.emit_message_upsert(upsert, ext_id, deadline, feeder_entered_ms, space_lookup_ms).await;
             }
@@ -2263,11 +2269,12 @@ impl OpenLarkDriver {
         &self,
         pending_chats: &mut PendingChatQueue,
         chat_id: &str,
-        event: PendingChatEvent,
+        mut event: PendingChatEvent,
         feeder_entered_ms: i64,
     ) {
         let now = Instant::now();
         let fetch_inflight = self.is_chat_fetch_inflight(chat_id);
+        event.kind.set_awaiting_fetch(fetch_inflight);
         let first_for_chat = !pending_chats.has_chat(chat_id);
         let retry_cooldown = stage_retry_cooldown(fetch_inflight, self.chat_map.fetch_timeout_remaining(chat_id, now));
         let evictions = pending_chats.stage(chat_id, event, now, fetch_inflight, retry_cooldown);
@@ -2325,8 +2332,16 @@ impl OpenLarkDriver {
         }
     }
 
-    async fn flush_pending_chat(&self, _chat_id: &str, ext_space_id: &str, events: VecDeque<PendingChatEvent>) {
+    async fn flush_pending_chat(
+        &self,
+        chat_id: &str,
+        ext_space_id: &str,
+        events: VecDeque<PendingChatEvent>,
+    ) -> Option<Option<SpaceMetadata>> {
         let flush_deadline = Instant::now() + self.settings.timing.realtime_enrich_budget;
+        // Snapshot any newly refreshed `space_cache` entry before earlier `SpaceLeft` events clear it.
+        let refreshed_entry = self.space_cache.lock().await.get(chat_id).cloned();
+        let mut last_space_meta: Option<Option<SpaceMetadata>> = None;
         for ev in events {
             let space_lookup_ms = ev.space_lookup_ms.saturating_add(ev.staged_at.elapsed().as_millis() as u64);
             match ev.kind {
@@ -2380,17 +2395,119 @@ impl OpenLarkDriver {
                     )
                     .await;
                 }
+                PendingChatEventKind::SpaceLeft { .. } => {
+                    let canonical = self.is_canonical_delete_space_id(chat_id, ext_space_id, Instant::now()).await;
+                    self.space_cache.lock().await.remove(chat_id);
+                    last_space_meta = Some(None);
+                    if canonical {
+                        self.emit_space_left(
+                            chat_id,
+                            ext_space_id.to_string(),
+                            ev.occurred_at,
+                            ev.feeder_entered_ms,
+                            space_lookup_ms,
+                        )
+                        .await;
+                    } else {
+                        tracing::debug!(
+                            internal_id = %chat_id,
+                            "suppressed non-canonical staged SpaceUpdated::Left"
+                        );
+                    }
+                }
+                PendingChatEventKind::SpaceUpdateAvatar { chat } => {
+                    if !is_canonical_chat_space_id(&chat, ext_space_id) {
+                        tracing::debug!(
+                            internal_id = %chat_id,
+                            "suppressed non-canonical staged SpaceUpdated::AvatarChanged"
+                        );
+                        continue;
+                    }
+                    let prev = match &last_space_meta {
+                        Some(m) => m.clone(),
+                        None => self.canonical_cached_space_meta(chat_id).await,
+                    };
+                    let candidate = map::space_metadata_with_id(&chat, ext_space_id);
+                    if candidate.avatar_asset_id.is_some()
+                        && prev.as_ref().is_none_or(|p| p.avatar_asset_id != candidate.avatar_asset_id)
+                    {
+                        let next_meta = self.cache_space_meta(chat_id, &chat, ext_space_id, Instant::now()).await;
+                        self.emit_space_avatar_changed(
+                            chat_id,
+                            next_meta.clone(),
+                            ev.occurred_at,
+                            ev.feeder_entered_ms,
+                            space_lookup_ms,
+                        )
+                        .await;
+                        last_space_meta = Some(Some(next_meta));
+                    }
+                }
+                PendingChatEventKind::SpaceUpsertInline { chat, prev_meta, .. } => {
+                    if !is_canonical_chat_space_id(&chat, ext_space_id) {
+                        tracing::debug!(
+                            internal_id = %chat_id,
+                            "suppressed non-canonical staged inline SpaceUpdated"
+                        );
+                        continue;
+                    }
+                    let effective_prev = match &last_space_meta {
+                        Some(m) => m.as_ref(),
+                        None => prev_meta.as_ref(),
+                    };
+                    let next_meta = self.cache_space_meta(chat_id, &chat, ext_space_id, Instant::now()).await;
+                    self.emit_space_upsert_if_changed(
+                        chat_id,
+                        effective_prev,
+                        next_meta.clone(),
+                        ev.occurred_at,
+                        ev.feeder_entered_ms,
+                        space_lookup_ms,
+                    )
+                    .await;
+                    last_space_meta = Some(Some(next_meta));
+                }
+                PendingChatEventKind::SpaceUpsertRefresh { prev_meta, .. } => {
+                    if let Some(entry) = refreshed_entry.as_ref() {
+                        if !is_canonical_space_meta(&entry.meta) {
+                            tracing::debug!(
+                                internal_id = %chat_id,
+                                "suppressed non-canonical staged refresh SpaceUpdated"
+                            );
+                            continue;
+                        }
+                        if last_space_meta == Some(None) {
+                            self.space_cache.lock().await.insert(chat_id.to_string(), entry.clone());
+                        }
+                        let effective_prev = match &last_space_meta {
+                            Some(m) => m.as_ref(),
+                            None => prev_meta.as_ref(),
+                        };
+                        self.emit_space_upsert_if_changed(
+                            chat_id,
+                            effective_prev,
+                            entry.meta.clone(),
+                            ev.occurred_at,
+                            ev.feeder_entered_ms,
+                            space_lookup_ms,
+                        )
+                        .await;
+                        last_space_meta = Some(Some(entry.meta.clone()));
+                    }
+                }
             }
         }
+        last_space_meta
     }
 
     async fn flush_and_maintain_pending_chats(&self, pending_chats: &mut PendingChatQueue) {
         let now = Instant::now();
         for chat_id in pending_chats.chat_ids() {
-            if let Some(ext) = self.lookup_cached_external_space_id(&chat_id, now).await
+            if self.is_pending_space_refresh_ready(pending_chats, &chat_id).await
+                && let Some(ext) = self.lookup_cached_external_space_id(&chat_id, now).await
                 && let Some(events) = pending_chats.take_chat(&chat_id)
             {
-                self.flush_pending_chat(&chat_id, &ext, events).await;
+                let _ = self.flush_pending_chat(&chat_id, &ext, events).await;
             }
         }
         let evictions = pending_chats.expire(now);
@@ -2398,23 +2515,50 @@ impl OpenLarkDriver {
         self.handle_pending_evictions(evictions, entered_ms).await;
 
         let retry_now = Instant::now();
+        let mut ready_after_drop: Vec<String> = Vec::new();
         for chat_id in pending_chats.chat_ids() {
             let inflight = self.is_chat_fetch_inflight(&chat_id);
-            let Some(bucket) = pending_chats.buckets.get_mut(&chat_id) else {
-                continue;
-            };
-            if inflight {
-                bucket.fetch_was_inflight = true;
-            } else if bucket.fetch_was_inflight {
-                bucket.fetch_was_inflight = false;
-                let timeout_remaining = self.chat_map.fetch_timeout_remaining(&chat_id, retry_now);
-                bucket.next_retry_at = retry_now + post_inflight_retry_cooldown(timeout_remaining);
-            } else if retry_now >= bucket.next_retry_at {
-                if self.maybe_spawn_bg_chat_fetch(&chat_id, retry_now) {
+            let mut non_timeout_finished = false;
+            {
+                let Some(bucket) = pending_chats.buckets.get_mut(&chat_id) else {
+                    continue;
+                };
+                if inflight {
                     bucket.fetch_was_inflight = true;
-                } else {
-                    bucket.next_retry_at = retry_now + PENDING_CHAT_RETRY_TICK;
+                } else if bucket.fetch_was_inflight {
+                    bucket.fetch_was_inflight = false;
+                    let timeout_remaining = self.chat_map.fetch_timeout_remaining(&chat_id, retry_now);
+                    bucket.next_retry_at = retry_now + post_inflight_retry_cooldown(timeout_remaining);
+                    non_timeout_finished = timeout_remaining.is_none();
+                } else if retry_now >= bucket.next_retry_at {
+                    if self.maybe_spawn_bg_chat_fetch(&chat_id, retry_now) {
+                        bucket.fetch_was_inflight = true;
+                        pending_chats.mark_chat_events_awaiting_fetch(&chat_id);
+                    } else {
+                        bucket.next_retry_at = retry_now + PENDING_CHAT_RETRY_TICK;
+                    }
                 }
+            }
+            if non_timeout_finished {
+                let current_ver = self.space_cache_version(&chat_id).await;
+                let has_cached_ext = self.lookup_cached_external_space_id(&chat_id, retry_now).await.is_some();
+                let dropped = pending_chats.drop_failed_chat_events(&chat_id, current_ver, has_cached_ext, retry_now);
+                if dropped > 0 {
+                    tracing::debug!(
+                        chat_id = %chat_id,
+                        dropped,
+                        "dropped staged chat change events after non-timeout chats.get failure"
+                    );
+                }
+                ready_after_drop.push(chat_id);
+            }
+        }
+        for chat_id in ready_after_drop {
+            if self.is_pending_space_refresh_ready(pending_chats, &chat_id).await
+                && let Some(ext) = self.lookup_cached_external_space_id(&chat_id, retry_now).await
+                && let Some(events) = pending_chats.take_chat(&chat_id)
+            {
+                let _ = self.flush_pending_chat(&chat_id, &ext, events).await;
             }
         }
         maybe_warn_stuck_pending_chats(pending_chats, retry_now);
@@ -3163,6 +3307,485 @@ impl OpenLarkDriver {
         }
     }
 
+    async fn is_known_direct_space(&self, internal_id: &str, now: Instant) -> bool {
+        self.chat_map.is_direct_chat_cached(internal_id, now)
+            || self
+                .space_cache
+                .lock()
+                .await
+                .get(internal_id)
+                .is_some_and(|entry| now < entry.expires_at && entry.meta.kind == SpaceKind::Direct)
+    }
+
+    async fn is_canonical_delete_space_id(&self, internal_id: &str, ext_id: &str, now: Instant) -> bool {
+        map::is_open_chat_id(ext_id) || self.is_known_direct_space(internal_id, now).await
+    }
+
+    async fn space_cache_version(&self, internal_id: &str) -> u64 {
+        self.space_cache.lock().await.get(internal_id).map_or(0, |entry| entry.version)
+    }
+
+    async fn canonical_cached_space_meta(&self, internal_id: &str) -> Option<SpaceMetadata> {
+        self.space_cache
+            .lock()
+            .await
+            .get(internal_id)
+            .map(|entry| &entry.meta)
+            .filter(|meta| is_canonical_space_meta(meta))
+            .cloned()
+    }
+
+    async fn is_pending_space_refresh_ready(&self, pending_chats: &PendingChatQueue, internal_id: &str) -> bool {
+        let Some(observed) = pending_chats.pending_space_refresh_version(internal_id) else {
+            return true;
+        };
+        self.space_cache_version(internal_id).await > observed
+    }
+
+    async fn resolve_realtime_space_id_for_queue(
+        &self,
+        internal_id: &str,
+        deadline: Instant,
+        pending_chats: &PendingChatQueue,
+    ) -> RealtimeSpaceResolution {
+        if !self.is_pending_space_refresh_ready(pending_chats, internal_id).await {
+            return RealtimeSpaceResolution::Pending;
+        }
+        self.resolve_realtime_space_id(internal_id, deadline, pending_chats.has_chat(internal_id)).await
+    }
+
+    async fn emit_space_left(
+        &self,
+        internal_id: &str,
+        ext_id: String,
+        occurred_at: TimestampMs,
+        feeder_entered_ms: i64,
+        space_lookup_ms: u64,
+    ) {
+        tracing::debug!(internal_id = %internal_id, space_id = %ext_id, op = "delete", "emitted SpaceUpdated::Left");
+        self.push_inbound_event_timed(
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(ext_id),
+                change: SpaceChangeKind::Left,
+                metadata: None,
+            }),
+            occurred_at,
+            feeder_entered_ms,
+            FeederStageTimings { space_lookup_ms, ..Default::default() },
+        )
+        .await;
+    }
+
+    async fn emit_space_avatar_changed(
+        &self,
+        internal_id: &str,
+        next_meta: SpaceMetadata,
+        occurred_at: TimestampMs,
+        feeder_entered_ms: i64,
+        space_lookup_ms: u64,
+    ) {
+        tracing::debug!(
+            internal_id = %internal_id,
+            space_id = %next_meta.space_id,
+            op = "update",
+            "emitted SpaceUpdated::AvatarChanged from hydrated chat update"
+        );
+        self.push_inbound_event_timed(
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: next_meta.space_id.clone(),
+                change: SpaceChangeKind::AvatarChanged,
+                metadata: Some(next_meta),
+            }),
+            occurred_at,
+            feeder_entered_ms,
+            FeederStageTimings { space_lookup_ms, ..Default::default() },
+        )
+        .await;
+    }
+
+    async fn emit_space_upsert_if_changed(
+        &self,
+        internal_id: &str,
+        prev_meta: Option<&SpaceMetadata>,
+        next_meta: SpaceMetadata,
+        occurred_at: TimestampMs,
+        feeder_entered_ms: i64,
+        space_lookup_ms: u64,
+    ) {
+        if !is_canonical_space_meta(&next_meta) {
+            tracing::debug!(internal_id = %internal_id, op = "upsert", "suppressed non-canonical SpaceUpdated");
+            return;
+        }
+        if prev_meta == Some(&next_meta) {
+            return;
+        }
+        let change = classify_space_change(prev_meta, &next_meta);
+        tracing::debug!(
+            internal_id = %internal_id,
+            space_id = %next_meta.space_id,
+            op = "upsert",
+            ?change,
+            "emitted SpaceUpdated from chat upsert"
+        );
+        self.push_inbound_event_timed(
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: next_meta.space_id.clone(),
+                change,
+                metadata: Some(next_meta),
+            }),
+            occurred_at,
+            feeder_entered_ms,
+            FeederStageTimings { space_lookup_ms, ..Default::default() },
+        )
+        .await;
+    }
+
+    async fn ingest_chat_change(
+        &self,
+        ch: Change,
+        occurred_at: TimestampMs,
+        batch_entered_ms: i64,
+        pending_chats: &mut PendingChatQueue,
+    ) {
+        let Some(internal_id) = ch
+            .chat
+            .as_ref()
+            .map(|c| c.id().to_string())
+            .or(ch.object_id)
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_valid_opaque_id(s))
+        else {
+            return;
+        };
+        let op = ch.op.as_deref().unwrap_or("upsert").trim();
+        let now = Instant::now();
+        let deadline = now + self.settings.timing.realtime_enrich_budget;
+
+        match op {
+            "delete" => {
+                if let Some(ChatRef::Chat(ref chat)) = ch.chat
+                    && (map::is_direct_chat(chat) || map::shared_open_chat_id(chat).is_some())
+                {
+                    let (_, changed) = self.chat_map.record_chat(chat, now);
+                    if changed {
+                        self.chat_map.persist().await;
+                    }
+                }
+                let space_started = Instant::now();
+                let resolution = self.resolve_realtime_space_id_for_queue(&internal_id, deadline, pending_chats).await;
+                let space_lookup_ms = space_started.elapsed().as_millis() as u64;
+                match resolution {
+                    RealtimeSpaceResolution::Ready(ext_id) => {
+                        if let Some(queued) = pending_chats.take_chat(&internal_id) {
+                            let _ = self.flush_pending_chat(&internal_id, &ext_id, queued).await;
+                        }
+                        let canonical = self.is_canonical_delete_space_id(&internal_id, &ext_id, Instant::now()).await;
+                        self.space_cache.lock().await.remove(&internal_id);
+                        if canonical {
+                            self.emit_space_left(&internal_id, ext_id, occurred_at, batch_entered_ms, space_lookup_ms)
+                                .await;
+                        } else {
+                            tracing::debug!(
+                                internal_id = %internal_id,
+                                op,
+                                "suppressed non-canonical SpaceUpdated::Left"
+                            );
+                        }
+                    }
+                    RealtimeSpaceResolution::Pending => {
+                        self.stage_pending_chat_event(
+                            pending_chats,
+                            &internal_id,
+                            PendingChatEvent {
+                                kind: PendingChatEventKind::SpaceLeft { awaiting_fetch: false },
+                                occurred_at,
+                                feeder_entered_ms: batch_entered_ms,
+                                staged_at: Instant::now(),
+                                space_lookup_ms,
+                            },
+                            batch_entered_ms,
+                        )
+                        .await;
+                    }
+                }
+            }
+            "update" => {
+                // Gateway emits `"chat"` `op: "update"` on noisy feed-card updates. Never call
+                // `chats.get` here; only forward presentation-only `AvatarChanged` when an inline
+                // hydrated `Chat` resolves to a canonical space and brings a new `avatar_asset_id`.
+                let Some(ChatRef::Chat(chat)) = ch.chat else { return };
+                let has_canonical = map::is_direct_chat(&chat)
+                    || map::shared_open_chat_id(&chat).is_some()
+                    || map::is_open_chat_id(&internal_id)
+                    || self.chat_map.lookup_verified_oc(&internal_id).is_some();
+                if !has_canonical {
+                    tracing::debug!(internal_id = %internal_id, op, "ignored non-canonical chat update");
+                    return;
+                }
+                let (ext_id, changed) = self.chat_map.record_chat(&chat, now);
+                if changed {
+                    self.chat_map.persist().await;
+                }
+                if !is_canonical_chat_space_id(&chat, &ext_id) {
+                    tracing::debug!(internal_id = %internal_id, op, "ignored non-canonical chat update");
+                    return;
+                }
+                if !self.is_pending_space_refresh_ready(pending_chats, &internal_id).await {
+                    if map::space_metadata_with_id(&chat, &ext_id).avatar_asset_id.is_some() {
+                        self.stage_pending_chat_event(
+                            pending_chats,
+                            &internal_id,
+                            PendingChatEvent {
+                                kind: PendingChatEventKind::SpaceUpdateAvatar { chat },
+                                occurred_at,
+                                feeder_entered_ms: batch_entered_ms,
+                                staged_at: Instant::now(),
+                                space_lookup_ms: 0,
+                            },
+                            batch_entered_ms,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                let prev_meta = self.canonical_cached_space_meta(&internal_id).await;
+                let last_emitted = if let Some(queued) = pending_chats.take_chat(&internal_id) {
+                    self.flush_pending_chat(&internal_id, &ext_id, queued).await
+                } else {
+                    None
+                };
+                let effective_prev = match last_emitted {
+                    Some(m) => m,
+                    None => prev_meta,
+                };
+                let candidate_meta = map::space_metadata_with_id(&chat, &ext_id);
+                if candidate_meta.avatar_asset_id.is_some()
+                    && effective_prev.as_ref().is_none_or(|p| p.avatar_asset_id != candidate_meta.avatar_asset_id)
+                {
+                    let next_meta = self.cache_space_meta(&internal_id, &chat, &ext_id, now).await;
+                    self.emit_space_avatar_changed(&internal_id, next_meta, occurred_at, batch_entered_ms, 0).await;
+                }
+            }
+            "upsert" => match ch.chat {
+                Some(ChatRef::Chat(chat)) => {
+                    let has_canonical = map::is_direct_chat(&chat)
+                        || map::shared_open_chat_id(&chat).is_some()
+                        || map::is_open_chat_id(&internal_id)
+                        || self.chat_map.lookup_verified_oc(&internal_id).is_some();
+                    if has_canonical {
+                        let prev_meta = self.canonical_cached_space_meta(&internal_id).await;
+                        let (ext_id, changed) = self.chat_map.record_chat(&chat, now);
+                        if changed {
+                            self.chat_map.persist().await;
+                        }
+                        if !is_canonical_chat_space_id(&chat, &ext_id) {
+                            tracing::debug!(internal_id = %internal_id, op, "suppressed non-canonical inline upsert");
+                            return;
+                        }
+                        let had_refresh = pending_chats.pending_space_refresh_version(&internal_id).is_some();
+                        let pre_cached = if had_refresh {
+                            Some(self.cache_space_meta(&internal_id, &chat, &ext_id, now).await)
+                        } else {
+                            None
+                        };
+                        let last_emitted = if let Some(queued) = pending_chats.take_chat(&internal_id) {
+                            self.flush_pending_chat(&internal_id, &ext_id, queued).await
+                        } else {
+                            None
+                        };
+                        let next_meta = match (pre_cached, &last_emitted) {
+                            (Some(m), other) if *other != Some(None) => m,
+                            _ => self.cache_space_meta(&internal_id, &chat, &ext_id, now).await,
+                        };
+                        let effective_prev = match &last_emitted {
+                            Some(m) => m.as_ref(),
+                            None => prev_meta.as_ref(),
+                        };
+                        self.emit_space_upsert_if_changed(
+                            &internal_id,
+                            effective_prev,
+                            next_meta,
+                            occurred_at,
+                            batch_entered_ms,
+                            0,
+                        )
+                        .await;
+                    } else {
+                        let prev_meta = self.canonical_cached_space_meta(&internal_id).await;
+                        let space_started = Instant::now();
+                        let resolution =
+                            self.resolve_realtime_space_id_for_queue(&internal_id, deadline, pending_chats).await;
+                        let space_lookup_ms = space_started.elapsed().as_millis() as u64;
+                        match resolution {
+                            RealtimeSpaceResolution::Ready(ext_id) => {
+                                let last_emitted = if let Some(queued) = pending_chats.take_chat(&internal_id) {
+                                    self.flush_pending_chat(&internal_id, &ext_id, queued).await
+                                } else {
+                                    None
+                                };
+                                if !is_canonical_chat_space_id(&chat, &ext_id) {
+                                    tracing::debug!(
+                                        internal_id = %internal_id,
+                                        op,
+                                        "suppressed non-canonical SpaceUpdated from inline upsert"
+                                    );
+                                    return;
+                                }
+                                let next_meta =
+                                    self.cache_space_meta(&internal_id, &chat, &ext_id, Instant::now()).await;
+                                let effective_prev = match &last_emitted {
+                                    Some(m) => m.as_ref(),
+                                    None => prev_meta.as_ref(),
+                                };
+                                self.emit_space_upsert_if_changed(
+                                    &internal_id,
+                                    effective_prev,
+                                    next_meta,
+                                    occurred_at,
+                                    batch_entered_ms,
+                                    space_lookup_ms,
+                                )
+                                .await;
+                            }
+                            RealtimeSpaceResolution::Pending => {
+                                self.stage_pending_chat_event(
+                                    pending_chats,
+                                    &internal_id,
+                                    PendingChatEvent {
+                                        kind: PendingChatEventKind::SpaceUpsertInline {
+                                            chat,
+                                            prev_meta,
+                                            awaiting_fetch: false,
+                                        },
+                                        occurred_at,
+                                        feeder_entered_ms: batch_entered_ms,
+                                        staged_at: Instant::now(),
+                                        space_lookup_ms,
+                                    },
+                                    batch_entered_ms,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+                None | Some(ChatRef::Id(_)) => {
+                    if pending_chats.has_chat(&internal_id)
+                        && self.is_pending_space_refresh_ready(pending_chats, &internal_id).await
+                        && let Some(ext) = self.lookup_cached_external_space_id(&internal_id, now).await
+                        && let Some(queued) = pending_chats.take_chat(&internal_id)
+                    {
+                        let _ = self.flush_pending_chat(&internal_id, &ext, queued).await;
+                    }
+                    let (prev_meta, observed_version) = match self.space_cache.lock().await.get(&internal_id) {
+                        Some(entry) => {
+                            (is_canonical_space_meta(&entry.meta).then(|| entry.meta.clone()), entry.version)
+                        }
+                        None => (None, 0),
+                    };
+                    let st = self.link.state();
+                    if !st.has_feature("im.v1") || !st.has_scope("chats.read") {
+                        return;
+                    }
+                    if pending_chats.has_chat(&internal_id) || self.chat_map.is_fetch_timed_out(&internal_id, now) {
+                        self.stage_pending_chat_event(
+                            pending_chats,
+                            &internal_id,
+                            PendingChatEvent {
+                                kind: PendingChatEventKind::SpaceUpsertRefresh {
+                                    prev_meta,
+                                    observed_version,
+                                    awaiting_fetch: false,
+                                },
+                                occurred_at,
+                                feeder_entered_ms: batch_entered_ms,
+                                staged_at: Instant::now(),
+                                space_lookup_ms: 0,
+                            },
+                            batch_entered_ms,
+                        )
+                        .await;
+                        return;
+                    }
+                    let space_started = Instant::now();
+                    let Some(mut rx) = self.start_or_join_bg_chat_fetch(&internal_id) else {
+                        self.stage_pending_chat_event(
+                            pending_chats,
+                            &internal_id,
+                            PendingChatEvent {
+                                kind: PendingChatEventKind::SpaceUpsertRefresh {
+                                    prev_meta,
+                                    observed_version,
+                                    awaiting_fetch: false,
+                                },
+                                occurred_at,
+                                feeder_entered_ms: batch_entered_ms,
+                                staged_at: Instant::now(),
+                                space_lookup_ms: 0,
+                            },
+                            batch_entered_ms,
+                        )
+                        .await;
+                        return;
+                    };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let wait_res = if remaining.is_zero() {
+                        None
+                    } else {
+                        match tokio::time::timeout(remaining, rx.wait_for(Option::is_some)).await {
+                            Ok(Ok(done)) => Some(done.as_ref().expect("wait_for guarantees Some").clone()),
+                            Ok(Err(_)) | Err(_) => None,
+                        }
+                    };
+                    let space_lookup_ms = space_started.elapsed().as_millis() as u64;
+                    match wait_res {
+                        Some(Ok(next_meta)) => {
+                            self.emit_space_upsert_if_changed(
+                                &internal_id,
+                                prev_meta.as_ref(),
+                                next_meta,
+                                occurred_at,
+                                batch_entered_ms,
+                                space_lookup_ms,
+                            )
+                            .await;
+                        }
+                        Some(Err(err)) if err.code != ChannelErrorCode::NetworkTimeout => {
+                            tracing::debug!(
+                                internal_id = %internal_id,
+                                error = %err,
+                                "background chats.get failed during chat upsert change; keeping prior space_cache"
+                            );
+                        }
+                        Some(Err(_)) | None => {
+                            tracing::debug!(
+                                internal_id = %internal_id,
+                                "realtime chats.get exceeded enrichment budget on chat upsert; staging refresh"
+                            );
+                            self.stage_pending_chat_event(
+                                pending_chats,
+                                &internal_id,
+                                PendingChatEvent {
+                                    kind: PendingChatEventKind::SpaceUpsertRefresh {
+                                        prev_meta,
+                                        observed_version,
+                                        awaiting_fetch: false,
+                                    },
+                                    occurred_at,
+                                    feeder_entered_ms: batch_entered_ms,
+                                    staged_at: Instant::now(),
+                                    space_lookup_ms,
+                                },
+                                batch_entered_ms,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
     async fn build_message_created_event(
         &self,
         msg: &GwMessage,
@@ -5134,6 +5757,9 @@ fn subscribe_change_kinds(st: &LinkState) -> Vec<&'static str> {
         return Vec::new();
     }
     let mut kinds = vec!["message"];
+    if st.has_feature("im.v1") && st.has_scope("chats.read") {
+        kinds.push("chat");
+    }
     if st.has_feature("reactions_events.v1") || st.has_feature("im.v1") {
         kinds.push("reaction");
     }
@@ -5746,6 +6372,28 @@ enum PendingChatEventKind {
     MessageEdit(Box<PendingMessageEdit>),
     MessageUpsert(Box<PendingMessageUpsert>),
     Reaction { msg_id: String, actor: PrincipalRef, actor_origin: ActorOrigin, emoji: EmojiRef, op: ReactionOp },
+    SpaceLeft { awaiting_fetch: bool },
+    SpaceUpdateAvatar { chat: Box<Chat> },
+    SpaceUpsertInline { chat: Box<Chat>, prev_meta: Option<SpaceMetadata>, awaiting_fetch: bool },
+    SpaceUpsertRefresh { prev_meta: Option<SpaceMetadata>, observed_version: u64, awaiting_fetch: bool },
+}
+
+impl PendingChatEventKind {
+    fn set_awaiting_fetch(&mut self, inflight: bool) {
+        match self {
+            Self::SpaceLeft { awaiting_fetch }
+            | Self::SpaceUpsertInline { awaiting_fetch, .. }
+            | Self::SpaceUpsertRefresh { awaiting_fetch, .. } => {
+                *awaiting_fetch = inflight;
+            }
+            Self::MessageDelete { .. }
+            | Self::SystemNotice { .. }
+            | Self::MessageEdit(_)
+            | Self::MessageUpsert(_)
+            | Self::Reaction { .. }
+            | Self::SpaceUpdateAvatar { .. } => {}
+        }
+    }
 }
 
 struct PendingChatEvent {
@@ -5959,6 +6607,56 @@ impl PendingChatQueue {
         Some(bucket.events)
     }
 
+    fn pending_space_refresh_version(&self, chat_id: &str) -> Option<u64> {
+        let bucket = self.buckets.get(chat_id)?;
+        bucket
+            .events
+            .iter()
+            .filter_map(|ev| match ev.kind {
+                PendingChatEventKind::SpaceUpsertRefresh { observed_version, .. } => Some(observed_version),
+                _ => None,
+            })
+            .max()
+    }
+
+    fn mark_chat_events_awaiting_fetch(&mut self, chat_id: &str) {
+        let Some(bucket) = self.buckets.get_mut(chat_id) else {
+            return;
+        };
+        for ev in &mut bucket.events {
+            ev.kind.set_awaiting_fetch(true);
+        }
+    }
+
+    fn drop_failed_chat_events(
+        &mut self,
+        chat_id: &str,
+        current_version: u64,
+        has_cached_ext: bool,
+        now: Instant,
+    ) -> usize {
+        let Some(bucket) = self.buckets.get_mut(chat_id) else {
+            return 0;
+        };
+        let before = bucket.events.len();
+        bucket.events.retain(|ev| match &ev.kind {
+            PendingChatEventKind::SpaceUpsertRefresh { observed_version, awaiting_fetch: true, .. } => {
+                current_version > *observed_version
+            }
+            PendingChatEventKind::SpaceUpsertInline { awaiting_fetch: true, .. }
+            | PendingChatEventKind::SpaceLeft { awaiting_fetch: true } => has_cached_ext,
+            _ => true,
+        });
+        let dropped = before.saturating_sub(bucket.events.len());
+        self.total_events = self.total_events.saturating_sub(dropped);
+        if bucket.events.is_empty() {
+            self.buckets.remove(chat_id);
+        } else if dropped > 0 {
+            bucket.first_staged_at = bucket.events.front().map_or(now, |ev| ev.staged_at);
+        }
+        dropped
+    }
+
     fn stage(
         &mut self,
         chat_id: &str,
@@ -6151,6 +6849,41 @@ impl Drop for BgNameLookupGuard {
     }
 }
 
+fn is_canonical_chat_space_id(chat: &Chat, ext_id: &str) -> bool {
+    map::is_direct_chat(chat) || map::is_open_chat_id(ext_id)
+}
+
+fn is_canonical_space_meta(meta: &SpaceMetadata) -> bool {
+    meta.kind == SpaceKind::Direct || map::is_open_chat_id(meta.space_id.as_str())
+}
+
+fn classify_space_change(prev: Option<&SpaceMetadata>, next: &SpaceMetadata) -> SpaceChangeKind {
+    match prev {
+        Some(prev) => {
+            let name_changed = prev.name != next.name;
+            let avatar_changed = prev.avatar_asset_id != next.avatar_asset_id;
+            let boundary_changed = prev.external_boundary != next.external_boundary;
+            let other_changed = prev.kind != next.kind
+                || prev.topic != next.topic
+                || prev.member_count != next.member_count
+                || prev.bot_member_count != next.bot_member_count
+                || prev.human_member_count != next.human_member_count;
+            if other_changed {
+                SpaceChangeKind::MetadataChanged
+            } else if avatar_changed && !name_changed && !boundary_changed {
+                SpaceChangeKind::AvatarChanged
+            } else if name_changed && !avatar_changed && !boundary_changed {
+                SpaceChangeKind::Renamed
+            } else if boundary_changed && !name_changed && !avatar_changed {
+                SpaceChangeKind::ExternalBoundaryChanged
+            } else {
+                SpaceChangeKind::MetadataChanged
+            }
+        }
+        None => SpaceChangeKind::MetadataChanged,
+    }
+}
+
 async fn cache_space_meta_into(
     space_cache: &Mutex<HashMap<String, SpaceCacheEntry>>,
     chat_map: &ChatMapStore,
@@ -6174,7 +6907,8 @@ async fn cache_space_meta_into(
             cache.remove(&earliest_key);
         }
     }
-    cache.insert(internal_id.to_string(), SpaceCacheEntry { meta: meta.clone(), expires_at: now + ttl });
+    let version = SPACE_CACHE_VERSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    cache.insert(internal_id.to_string(), SpaceCacheEntry { meta: meta.clone(), expires_at: now + ttl, version });
     meta
 }
 
@@ -6376,6 +7110,81 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["m3", "m4"]);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn pending_chat_queue_drops_failed_chat_events_and_preserves_total_count() {
+        let t0 = Instant::now();
+        let mut q = PendingChatQueue::with_limits(PendingChatLimits {
+            max_chats: 4,
+            max_events_per_chat: 8,
+            max_total_events: 16,
+            max_hold: Duration::from_secs(60),
+            gap_refresh_interval: PENDING_CHAT_GAP_REFRESH_INTERVAL,
+        });
+        let mk_refresh = |ver: u64, awaiting_fetch: bool, at_ms: i64| PendingChatEvent {
+            kind: PendingChatEventKind::SpaceUpsertRefresh { prev_meta: None, observed_version: ver, awaiting_fetch },
+            occurred_at: TimestampMs::new(at_ms),
+            feeder_entered_ms: at_ms,
+            staged_at: t0,
+            space_lookup_ms: 0,
+        };
+        let mk_left = |awaiting_fetch: bool, at_ms: i64| PendingChatEvent {
+            kind: PendingChatEventKind::SpaceLeft { awaiting_fetch },
+            occurred_at: TimestampMs::new(at_ms),
+            feeder_entered_ms: at_ms,
+            staged_at: t0,
+            space_lookup_ms: 0,
+        };
+        let mk_inline = |chat: &str, awaiting_fetch: bool, at_ms: i64| PendingChatEvent {
+            kind: PendingChatEventKind::SpaceUpsertInline {
+                chat: Box::new(Chat {
+                    id: chat.to_string(),
+                    oc: None,
+                    kind: "group".to_string(),
+                    name: Some("No OC".to_string()),
+                    external: Some(false),
+                    member_count: None,
+                    bot_count: None,
+                    owner_id: None,
+                    avatar_url: None,
+                    avatar_key: None,
+                    avatar_ref: None,
+                }),
+                prev_meta: None,
+                awaiting_fetch,
+            },
+            occurred_at: TimestampMs::new(at_ms),
+            feeder_entered_ms: at_ms,
+            staged_at: t0,
+            space_lookup_ms: 0,
+        };
+
+        // c1: stale failed refresh + message remain safe when awaiting_fetch == false first,
+        // then awaiting_fetch == true drops only the stale refresh and keeps m1.
+        q.stage("c1", mk_refresh(4, false, 100), t0, false, Duration::from_secs(5));
+        q.stage("c1", test_pending_event("c1", "m1", 200, t0), t0, false, Duration::from_secs(5));
+        assert_eq!(q.pending_space_refresh_version("c1"), Some(4));
+        assert_eq!(q.drop_failed_chat_events("c1", 4, true, t0), 0);
+        q.mark_chat_events_awaiting_fetch("c1");
+        assert_eq!(q.drop_failed_chat_events("c1", 4, true, t0), 1);
+        assert_eq!(q.pending_space_refresh_version("c1"), None);
+        assert_eq!(q.total_events, 1);
+
+        // c2: newer cache version preserves refresh; cold c3/c4 drop on !has_cached_ext, keep when true.
+        q.stage("c2", mk_refresh(5, true, 300), t0, true, Duration::from_secs(5));
+        assert_eq!(q.pending_space_refresh_version("c2"), Some(5));
+        assert_eq!(q.drop_failed_chat_events("c2", 6, true, t0), 0);
+
+        q.stage("c3", mk_left(true, 400), t0, true, Duration::from_secs(5));
+        q.stage("c3", mk_inline("c3", true, 500), t0, true, Duration::from_secs(5));
+        assert_eq!(q.drop_failed_chat_events("c3", 0, false, t0), 2);
+        assert!(!q.has_chat("c3"));
+
+        q.stage("c4", mk_left(true, 600), t0, true, Duration::from_secs(5));
+        assert_eq!(q.drop_failed_chat_events("c4", 0, true, t0), 0);
+        assert!(q.has_chat("c4"));
+        assert_eq!(q.total_events, 3);
     }
 
     #[test]

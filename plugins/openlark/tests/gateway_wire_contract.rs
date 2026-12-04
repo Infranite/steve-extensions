@@ -94,7 +94,10 @@ async fn changes_subscribe_sends_only_valid_openlark_protocol_change_kinds() {
         serde_json::from_value(sub_params).expect("changes.subscribe must pass deny_unknown_fields");
     assert!(parsed.from_head);
     assert_eq!(parsed.after, None);
-    assert_eq!(parsed.kinds, vec![StrictChangeKind::Message, StrictChangeKind::Reaction, StrictChangeKind::Gap]);
+    assert_eq!(
+        parsed.kinds,
+        vec![StrictChangeKind::Message, StrictChangeKind::Chat, StrictChangeKind::Reaction, StrictChangeKind::Gap]
+    );
 
     let _ = stop_tx.send(true);
 }
@@ -3171,4 +3174,127 @@ async fn reaction_worker_aborts_inflight_messages_get_promptly_on_stop() {
         elapsed < Duration::from_millis(500),
         "reaction worker must exit promptly on stop instead of waiting for 5s messages.get (took {elapsed:?})"
     );
+}
+
+#[tokio::test]
+async fn chat_changes_emit_space_updated_and_ignore_noisy_unavatar_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::full();
+    state.chats.insert(
+        "7200999".to_string(),
+        json!({
+            "id": "7200999",
+            "oc": "oc_chat_events_1",
+            "kind": "group",
+            "name": "Group One",
+            "external": false,
+            "member_count": 5,
+            "bot_count": 1,
+        }),
+    );
+
+    let gw = MockGateway::start(state).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let _hello = driver.hello().await.unwrap();
+    gw.wait_for_subscribe_gen(0).await;
+
+    let (_, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+
+    // Prime space cache so diff detects AvatarChanged cleanly.
+    let meta = driver.get_space(&RemoteSpaceId::from("oc_chat_events_1")).await.unwrap();
+    assert!(meta.avatar_asset_id.is_none());
+
+    // 1. `op: "upsert"` with new avatar emits `AvatarChanged` (resolving to `oc_`).
+    gw.state.lock().await.broadcast_change(json!({
+        "kind": "chat",
+        "op": "upsert",
+        "at_ms": 1_730_000_050_000_i64,
+        "chat": {
+            "id": "7200999",
+            "oc": "oc_chat_events_1",
+            "kind": "group",
+            "name": "Group One",
+            "external": false,
+            "member_count": 5,
+            "bot_count": 1,
+            "avatar_ref": "a.c.7200999.v1_new_ava"
+        }
+    }));
+    let ev1 = next_event(&mut rx, |e| matches!(e, InboundEvent::SpaceUpdated(_))).await;
+    let InboundEvent::SpaceUpdated(s1) = ev1 else { unreachable!() };
+    assert_eq!(s1.space_id.as_str(), "oc_chat_events_1");
+    assert_eq!(s1.change, steve_channel_api::SpaceChangeKind::AvatarChanged);
+    assert_eq!(
+        s1.metadata.as_ref().and_then(|m| m.avatar_asset_id.as_ref()).map(|a| a.as_str()),
+        Some("a.c.7200999.v1_new_ava")
+    );
+
+    // 2. Identical `op: "upsert"` AND bare `op: "update"` feed-card bump emit nothing and call NO `chats.get`.
+    let calls_before = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "chats.get").count();
+    {
+        let mut st = gw.state.lock().await;
+        st.broadcast_change(json!({
+            "kind": "chat",
+            "op": "upsert",
+            "at_ms": 1_730_000_051_000_i64,
+            "chat": {
+                "id": "7200999",
+                "oc": "oc_chat_events_1",
+                "kind": "group",
+                "name": "Group One",
+                "external": false,
+                "member_count": 5,
+                "bot_count": 1,
+                "avatar_ref": "a.c.7200999.v1_new_ava"
+            }
+        }));
+        st.broadcast_change(json!({
+            "kind": "chat",
+            "op": "update",
+            "at_ms": 1_730_000_052_000_i64,
+            "chat": "7200999"
+        }));
+    }
+
+    // 3. Hydrated `op: "update"` carrying a changed `avatar_ref` DOES emit `AvatarChanged` without `chats.get`.
+    gw.state.lock().await.broadcast_change(json!({
+        "kind": "chat",
+        "op": "update",
+        "at_ms": 1_730_000_053_000_i64,
+        "chat": {
+            "id": "7200999",
+            "oc": "oc_chat_events_1",
+            "kind": "group",
+            "name": "Group One",
+            "external": false,
+            "member_count": 5,
+            "bot_count": 1,
+            "avatar_ref": "a.c.7200999.v2_feed_ava"
+        }
+    }));
+    let ev2 = next_event(&mut rx, |e| matches!(e, InboundEvent::SpaceUpdated(_))).await;
+    let InboundEvent::SpaceUpdated(s2) = ev2 else { unreachable!() };
+    assert_eq!(s2.change, steve_channel_api::SpaceChangeKind::AvatarChanged);
+    assert_eq!(
+        s2.metadata.as_ref().and_then(|m| m.avatar_asset_id.as_ref()).map(|a| a.as_str()),
+        Some("a.c.7200999.v2_feed_ava")
+    );
+    let calls_after = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "chats.get").count();
+    assert_eq!(calls_after, calls_before, "noisy chat updates must never issue extra chats.get RPCs");
+
+    // 4. `op: "delete"` emits `SpaceChangeKind::Left`.
+    gw.state.lock().await.broadcast_change(json!({
+        "kind": "chat",
+        "op": "delete",
+        "at_ms": 1_730_000_054_000_i64,
+        "chat": "7200999"
+    }));
+    let ev3 = next_event(&mut rx, |e| matches!(e, InboundEvent::SpaceUpdated(_))).await;
+    let InboundEvent::SpaceUpdated(s3) = ev3 else { unreachable!() };
+    assert_eq!(s3.space_id.as_str(), "oc_chat_events_1");
+    assert_eq!(s3.change, steve_channel_api::SpaceChangeKind::Left);
+    assert!(s3.metadata.is_none());
+
+    let _ = stop_tx.send(true);
 }
