@@ -2328,5 +2328,19 @@ mod tests {
         assert!(rendered_plain.contains("[LGTM]"));
         assert!(rendered_plain.contains("[OK]"));
         assert!(matches!(&mixed[1], ContentBlock::CodeBlock { code, .. } if code == "[FullMoonFace]"));
+
+        // Card-v2 nested-bracket links compose cleanly with fidelity-0217 inline emoji tokens.
+        let nested_link =
+            parse_inlines_with_mentions("[[Tag] [FullMoonFace]](https://example.invalid/x)", &[], "u_self");
+        assert_eq!(
+            nested_link,
+            vec![InlineNode::link(
+                "https://example.invalid/x",
+                vec![
+                    InlineNode::text("[Tag] "),
+                    InlineNode::Emoji { emoji: steve_channel_api::EmojiRef::unicode("🌝") },
+                ],
+            )]
+        );
     }
 }

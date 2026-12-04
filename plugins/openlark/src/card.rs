@@ -41,6 +41,8 @@ const MAX_FIELD_VALUE_CHARS: usize = 240;
 const MAX_CONTAINER_LABEL_CHARS: usize = 60;
 const MIN_EPOCH_MS: i64 = 0;
 const MAX_EPOCH_MS: i64 = 4_102_444_800_000;
+const MAX_FENCE_INDENT: usize = 3;
+const MIN_FENCE_LEN: usize = 3;
 const DEFAULT_LOCALE_ORDER: [&str; 3] = ["zh_cn", "en_us", "ja_jp"];
 const LARK_CALLBACK_PATH_FRAGMENT: &str = "/card/api/";
 
@@ -470,10 +472,29 @@ fn extract_raw_text(val: &Value, mentions: &[Mention], depth: usize) -> String {
     }
 }
 
+fn non_empty_object(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| !o.is_empty())
+}
+
+fn select_body_value(obj: &Map<String, Value>) -> Option<&Value> {
+    obj.get("newBody").filter(|v| non_empty_object(v)).or_else(|| obj.get("body").filter(|v| non_empty_object(v)))
+}
+
+fn element_children(p: &Value) -> &[Value] {
+    if let Some(i18n) = p.get("i18nElements").or_else(|| p.get("i18n_elements")).and_then(Value::as_object)
+        && let Some(arr) = pick_i18n_entry(i18n).and_then(Value::as_array)
+        && !arr.is_empty()
+    {
+        return arr.as_slice();
+    }
+    p.get("elements").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+}
+
 fn find_body_card_header(root: &Map<String, Value>) -> Option<&Value> {
-    let body = root.get("newBody").or_else(|| root.get("body"))?;
-    let elems = props_of(body).get("elements").and_then(Value::as_array)?;
-    elems.iter().find(|el| el.get("tag").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("card_header")))
+    let body = select_body_value(root)?;
+    element_children(props_of(body))
+        .iter()
+        .find(|el| el.get("tag").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("card_header")))
 }
 
 fn find_raw_header_object(root: &Map<String, Value>) -> Option<&Value> {
@@ -831,6 +852,87 @@ fn normalize_card_markdown(input: &str, mentions: &[Mention]) -> String {
     normalize_card_markdown_depth(input, mentions, 0)
 }
 
+fn find_inline_code_span_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'`') {
+        return None;
+    }
+    let mut pos = start;
+    while bytes.get(pos) == Some(&b'`') {
+        pos += 1;
+    }
+    let open_len = pos - start;
+    let line_end = s[pos..].find('\n').map_or(s.len(), |rel| pos + rel);
+    while pos < line_end {
+        if bytes[pos] == b'`' {
+            let run_start = pos;
+            while pos < line_end && bytes[pos] == b'`' {
+                pos += 1;
+            }
+            if pos - run_start == open_len {
+                return Some(pos);
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    None
+}
+
+fn find_fenced_code_block_span(s: &str, start: usize) -> Option<(usize, bool)> {
+    let bytes = s.as_bytes();
+    if start > 0 && bytes[start - 1] != b'\n' {
+        return None;
+    }
+    let mut pos = start;
+    let mut spaces = 0usize;
+    while spaces < MAX_FENCE_INDENT && bytes.get(pos) == Some(&b' ') {
+        pos += 1;
+        spaces += 1;
+    }
+    let fence_byte = *bytes.get(pos)?;
+    if fence_byte != b'`' && fence_byte != b'~' {
+        return None;
+    }
+    let fence_start = pos;
+    while bytes.get(pos) == Some(&fence_byte) {
+        pos += 1;
+    }
+    let open_len = pos - fence_start;
+    if open_len < MIN_FENCE_LEN {
+        return None;
+    }
+    let open_line_end = s[pos..].find('\n').map_or(s.len(), |rel| pos + rel);
+    if fence_byte == b'`' && bytes[pos..open_line_end].contains(&b'`') {
+        return None;
+    }
+    if open_line_end >= s.len() {
+        return Some((s.len(), false));
+    }
+    let mut line_start = open_line_end + 1;
+    while line_start <= s.len() {
+        let line_end = s[line_start..].find('\n').map_or(s.len(), |rel| line_start + rel);
+        let mut p = line_start;
+        let mut indent = 0usize;
+        while indent < MAX_FENCE_INDENT && p < line_end && bytes[p] == b' ' {
+            p += 1;
+            indent += 1;
+        }
+        let close_start = p;
+        while p < line_end && bytes[p] == fence_byte {
+            p += 1;
+        }
+        if p - close_start >= open_len && bytes[p..line_end].iter().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
+            return Some((line_end, true));
+        }
+        if line_end == s.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    Some((s.len(), false))
+}
+
 fn normalize_card_markdown_depth(input: &str, mentions: &[Mention], depth: usize) -> String {
     if depth >= MAX_TEXT_DEPTH {
         return input.to_string();
@@ -839,26 +941,18 @@ fn normalize_card_markdown_depth(input: &str, mentions: &[Mention], depth: usize
     let mut i = 0usize;
 
     while i < input.len() {
-        // Preserve fenced code blocks and inline code spans verbatim.
-        if input[i..].starts_with("```")
-            && let Some(close_rel) = input[i + 3..].find("```")
-        {
-            let end = i + 3 + close_rel + 3;
+        // Preserve fenced code blocks (` ``` ` / `~~~`) and variable-length inline code spans verbatim.
+        if let Some((end, _closed)) = find_fenced_code_block_span(input, i) {
             out.push_str(&input[i..end]);
             i = end;
             continue;
         }
         if input.as_bytes()[i] == b'`'
-            && !input[i..].starts_with("```")
-            && let Some(line_end_rel) = input[i + 1..].find('\n').or(Some(input.len() - (i + 1)))
+            && let Some(end) = find_inline_code_span_end(input, i)
         {
-            let same_line = &input[i + 1..i + 1 + line_end_rel];
-            if let Some(close_rel) = same_line.find('`') {
-                let end = i + 1 + close_rel + 1;
-                out.push_str(&input[i..end]);
-                i = end;
-                continue;
-            }
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
         }
 
         if input.as_bytes()[i] != b'<' {
@@ -1353,12 +1447,15 @@ impl<'a> CardBuilder<'a> {
         let mut seg_start = 0usize;
         let mut i = 0usize;
         while i < trimmed.len() {
-            if trimmed[i..].starts_with("```") {
-                if let Some(close_rel) = trimmed[i + 3..].find("```") {
-                    i = i + 3 + close_rel + 3;
-                    continue;
-                }
-                break;
+            if let Some((end, _closed)) = find_fenced_code_block_span(trimmed, i) {
+                i = end;
+                continue;
+            }
+            if trimmed.as_bytes()[i] == b'`'
+                && let Some(end) = find_inline_code_span_end(trimmed, i)
+            {
+                i = end;
+                continue;
             }
             if trimmed.as_bytes()[i] == b'!'
                 && trimmed.as_bytes().get(i + 1) == Some(&b'[')
@@ -1396,8 +1493,7 @@ impl<'a> CardBuilder<'a> {
     }
 
     fn walk_root(&mut self, root: &Value) {
-        let body_val = root.get("newBody").or_else(|| root.get("body"));
-        if let Some(b) = body_val {
+        if let Some(b) = root.as_object().and_then(select_body_value) {
             self.walk_element(b, 0);
             return;
         }
@@ -1418,13 +1514,7 @@ impl<'a> CardBuilder<'a> {
     }
 
     fn node_elements<'v>(&self, p: &'v Value) -> &'v [Value] {
-        if let Some(i18n) = p.get("i18nElements").or_else(|| p.get("i18n_elements")).and_then(Value::as_object)
-            && let Some(arr) = pick_i18n_entry(i18n).and_then(Value::as_array)
-            && !arr.is_empty()
-        {
-            return arr.as_slice();
-        }
-        p.get("elements").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+        element_children(p)
     }
 
     fn walk_flattened_elements(&mut self, rows: &[Value], depth: usize) {
@@ -1488,9 +1578,7 @@ impl<'a> CardBuilder<'a> {
 
         match tag.as_str() {
             "" => {
-                if let Some(nb) = obj.get("newBody") {
-                    self.walk_element(nb, depth + 1);
-                } else if let Some(b) = obj.get("body") {
+                if let Some(b) = select_body_value(obj) {
                     self.walk_element(b, depth + 1);
                 } else if !elems.is_empty() {
                     self.walk_elements(elems, depth + 1);
@@ -2589,18 +2677,79 @@ fn is_plain_text_node(v: &Value) -> bool {
     v.get("tag").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("plain_text"))
 }
 
+fn is_quoted_link_title(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    let Some(quote) = chars.next().filter(|&c| c == '"' || c == '\'') else {
+        return false;
+    };
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if chars.next().is_none() {
+                return false;
+            }
+            continue;
+        }
+        if ch == quote {
+            return chars.next().is_none();
+        }
+    }
+    false
+}
+
 fn parse_inline_asset_image(slice: &str) -> Option<(usize, &str, &str)> {
+    let bytes = slice.as_bytes();
     if !slice.starts_with("![") {
         return None;
     }
-    let close_bracket = slice[2..].find(']')? + 2;
-    if slice[2..close_bracket].contains(['\n', '\r']) || slice.as_bytes().get(close_bracket + 1) != Some(&b'(') {
+    let mut depth = 1usize;
+    let mut pos = 2usize;
+    let mut close_bracket = None;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => {
+                pos += 1;
+                if let Some(ch) = slice[pos..].chars().next() {
+                    pos += ch.len_utf8();
+                }
+                continue;
+            }
+            b'\n' | b'\r' => return None,
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_bracket = Some(pos);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    let close_bracket = close_bracket?;
+    if bytes.get(close_bracket + 1) != Some(&b'(') {
         return None;
     }
-    let key_start = close_bracket + 2;
-    let close_paren = slice[key_start..].find(')')? + key_start;
-    let key = slice[key_start..close_paren].trim();
-    if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c == '(' || c == ')') {
+    let dest_start = close_bracket + 2;
+    let close_paren = slice[dest_start..].find(')')? + dest_start;
+    let inside = &slice[dest_start..close_paren];
+    if inside.contains(['\n', '\r']) {
+        return None;
+    }
+    let trimmed_dest = inside.trim();
+    let (key, rest) = if let Some(after_lt) = trimmed_dest.strip_prefix('<') {
+        let gt = after_lt.find('>')?;
+        (&after_lt[..gt], after_lt[gt + 1..].trim())
+    } else {
+        match trimmed_dest.find(char::is_whitespace) {
+            Some(ws_idx) => (&trimmed_dest[..ws_idx], trimmed_dest[ws_idx..].trim()),
+            None => (trimmed_dest, ""),
+        }
+    };
+    if !rest.is_empty() && !is_quoted_link_title(rest) {
+        return None;
+    }
+    if key.is_empty() || key.chars().any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>')) {
         return None;
     }
     Some((close_paren + 1, slice[2..close_bracket].trim(), key))
@@ -3648,5 +3797,170 @@ mod tests {
         let ContentBlock::Card { card } = &mc.blocks[0] else { panic!() };
         assert!(card.fields.is_empty(), "prose column_set and post-list column_set must stay in body");
         assert!(card.body.iter().any(|b| matches!(b, ContentBlock::List { .. })));
+    }
+
+    #[test]
+    fn card_v2_degrades_cleanly_without_gateway_aliases_field() {
+        // Mirrors gateway 612843b `PostAttachment` (no `aliases` field on the wire).
+        let raw_content = serde_json::json!({
+            "kind": "card",
+            "attachments": [
+                {
+                    "type": "image",
+                    "ref": "med_primary_no_aliases",
+                    "key": "img_v3_primary_only"
+                },
+                {
+                    "type": "image",
+                    "ref": "med_slot_no_aliases",
+                    "key": "img_v3_secondary_only"
+                }
+            ],
+            "raw": {
+                "schema": "2.0",
+                "body": {
+                    "elements": [
+                        { "tag": "img", "img_key": "img_v3_primary_only", "alt": { "content": "Primary" } },
+                        { "tag": "img", "property": { "imageID": 42 }, "alt": { "content": "UnaliasedSlot" } }
+                    ]
+                }
+            }
+        });
+        let parsed: Content = serde_json::from_value(raw_content).expect("deserialize legacy gateway content");
+        assert!(parsed.attachments.iter().all(|a| a.aliases.is_empty()));
+
+        let mc = map_card_content(&parsed, &[], "u_self", None, None);
+        assert_eq!(mc.validate(), Ok(()));
+        let ContentBlock::Card { card } = &mc.blocks[0] else { panic!("expected Card") };
+
+        let asset_ids: Vec<&str> = card
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Attachment { attachment } => Some(attachment.asset_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asset_ids, vec!["med_primary_no_aliases", "med_slot_no_aliases"]);
+    }
+
+    #[test]
+    fn card_v2_e1_empty_new_body_falls_back_to_body_and_i18n_header() {
+        let doc = Content {
+            kind: "card".to_string(),
+            raw: Some(serde_json::json!({
+                "newBody": {},
+                "body": {
+                    "i18nElements": {
+                        "en_us": [
+                            {
+                                "tag": "card_header",
+                                "property": { "title": { "content": "Fallback Header" }, "template": "blue" }
+                            },
+                            {
+                                "tag": "markdown",
+                                "content": "Visible body copy"
+                            }
+                        ]
+                    }
+                }
+            })),
+            ..Default::default()
+        };
+        let mc = map_card_content(&doc, &[], "u_self", None, None);
+        assert_eq!(mc.validate(), Ok(()));
+        let ContentBlock::Card { card } = &mc.blocks[0] else { panic!("expected Card") };
+        assert_eq!(card.header.as_ref().map(|h| h.title.as_str()), Some("Fallback Header"));
+        assert!(mc.plain_fallback.contains("Visible body copy"));
+    }
+
+    #[test]
+    fn card_v2_e4_e5_code_spans_tilde_fences_and_nested_image_alt() {
+        assert_eq!(normalize_card_markdown("``a `<b>kept</b>` c``", &[]), "``a `<b>kept</b>` c``");
+        assert_eq!(
+            normalize_card_markdown("~~~html\n<a href=\"raw\">tilde_kept</a>\n~~~\n<b>bold</b>", &[]),
+            "~~~html\n<a href=\"raw\">tilde_kept</a>\n~~~\n**bold**"
+        );
+
+        let doc = Content {
+            kind: "card".to_string(),
+            attachments: vec![
+                GwAttachment {
+                    kind: "image".to_string(),
+                    media: "med_e4_nested".to_string(),
+                    key: Some("img_e4_nested".to_string()),
+                    ..Default::default()
+                },
+                GwAttachment {
+                    kind: "image".to_string(),
+                    media: "med_e4_angle".to_string(),
+                    key: Some("img_e4_angle".to_string()),
+                    ..Default::default()
+                },
+                GwAttachment {
+                    kind: "image".to_string(),
+                    media: "med_e4_titled".to_string(),
+                    key: Some("img_e4_titled".to_string()),
+                    ..Default::default()
+                },
+            ],
+            raw: Some(serde_json::json!({
+                "schema": "2.0",
+                "body": {
+                    "elements": [
+                        {
+                            "tag": "markdown",
+                            "content": concat!(
+                                "Literal inline: `![ignored](img_e4_nested)` and `<b>kept</b>`\n",
+                                "~~~html\n",
+                                "![fenced](img_e4_angle)\n",
+                                "~~~\n",
+                                "![[P1] metric](img_e4_nested)\n",
+                                "![angle](<img_e4_angle>)\n",
+                                "![titled](img_e4_titled \"chart title\")"
+                            )
+                        }
+                    ]
+                }
+            })),
+            ..Default::default()
+        };
+        let mc = map_card_content(&doc, &[], "u_self", None, None);
+        assert_eq!(mc.validate(), Ok(()));
+        let ContentBlock::Card { card } = &mc.blocks[0] else { panic!("expected Card") };
+
+        assert!(
+            matches!(&card.body[0], ContentBlock::Paragraph { inlines } if inlines.iter().any(|n| matches!(n, InlineNode::Styled { flags, children } if flags.code && children == &[InlineNode::text("![ignored](img_e4_nested)")]))),
+            "inline code image syntax must stay literal code: {:?}",
+            card.body
+        );
+        assert!(
+            matches!(&card.body[0], ContentBlock::Paragraph { inlines } if inlines.iter().any(|n| matches!(n, InlineNode::Styled { flags, children } if flags.code && children == &[InlineNode::text("<b>kept</b>")]))),
+            "inline code raw tag must remain literal: {:?}",
+            card.body
+        );
+        assert!(
+            mc.plain_fallback.contains("![fenced](img_e4_angle)"),
+            "tilde fence must protect image syntax from attachment extraction: {:?}",
+            mc.plain_fallback
+        );
+        let atts: Vec<(&str, Option<&str>)> = card
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Attachment { attachment } => {
+                    Some((attachment.asset_id.as_str(), attachment.caption.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            atts,
+            vec![
+                ("med_e4_nested", Some("[P1] metric")),
+                ("med_e4_angle", Some("angle")),
+                ("med_e4_titled", Some("titled")),
+            ]
+        );
     }
 }
