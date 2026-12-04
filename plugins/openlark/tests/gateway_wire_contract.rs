@@ -336,6 +336,72 @@ async fn system_messages_v1_resolved_and_unknown_fallback_round_trip() {
     );
     assert_eq!(n2.content.provenance.platform_type.as_deref(), Some("feishu_system_999"));
 
+    // Verify legacy `type: "other", lark_type: "system"` routes cleanly to `SystemNotice` with
+    // structured `UnsupportedCategory::System` and is excluded from `list_history` / `get_messages`.
+    {
+        let mut st = gw.state.lock().await;
+        st.messages.insert(
+            "7200000000000000203".to_string(),
+            json!({
+                "id": "7200000000000000203",
+                "chat": SPACE_ID,
+                "sender": { "id": "0", "name": "系统消息" },
+                "created_ms": 1_730_000_045_000_i64,
+                "content": {
+                    "type": "other",
+                    "lark_type": "system",
+                    "summary": "[system message]"
+                }
+            }),
+        );
+        st.broadcast_change(json!({
+            "kind": "message",
+            "op": "upsert",
+            "chat": SPACE_ID,
+            "at_ms": 1_730_000_045_000_i64,
+            "message": {
+                "id": "7200000000000000203",
+                "chat": SPACE_ID,
+                "sender": { "id": "0", "name": "系统消息" },
+                "created_ms": 1_730_000_045_000_i64,
+                "content": {
+                    "type": "other",
+                    "lark_type": "system",
+                    "summary": "[system message]"
+                }
+            }
+        }));
+    }
+
+    let ev3 = next_event(&mut rx, |e| matches!(e, InboundEvent::SystemNotice(_))).await;
+    let InboundEvent::SystemNotice(n3) = ev3 else { unreachable!() };
+    assert_eq!(n3.notice_kind, SystemNoticeKind::Other);
+    assert!(n3.actor.is_none());
+    assert!(matches!(
+        n3.content.blocks.as_slice(),
+        [steve_channel_api::ContentBlock::Unsupported { unsupported }]
+            if unsupported.category == steve_channel_api::UnsupportedCategory::System
+                && unsupported.platform_type == "feishu_system"
+                && unsupported.title.is_none()
+    ));
+    let hist_with_legacy = driver
+        .list_history(steve_channel_api::HistoryReq {
+            space_id: SPACE_ID.into(),
+            from_ms: TimestampMs::new(1_730_000_044_000),
+            to_ms: TimestampMs::new(1_730_000_046_000),
+            limit: 10,
+            order: steve_channel_api::HistoryOrder::Asc,
+            page_token: None,
+        })
+        .await
+        .unwrap();
+    assert!(hist_with_legacy.messages.is_empty(), "{hist_with_legacy:?}");
+    let get_with_legacy = driver
+        .get_messages(GetMessagesReq { locators: vec![MessageLocator::from_source(SPACE_ID, "7200000000000000203")] })
+        .await
+        .unwrap();
+    assert_eq!(get_with_legacy, vec![None]);
+
     let _ = stop_tx.send(true);
 }
 

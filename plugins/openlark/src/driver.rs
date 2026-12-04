@@ -1590,6 +1590,10 @@ impl ChannelDriver for OpenLarkDriver {
             };
             match self.link.call::<GwMessage>("messages.get", json!({ "message": msg_id })).await {
                 Ok(m) => {
+                    if map::is_system_message(&m) {
+                        out.push(None);
+                        continue;
+                    }
                     let plugin_idem = if m.sender.id == self_id {
                         let (preview, _) = map::message_content(&m, &self_id);
                         self.idem.lock().await.lookup_plugin_echo(
@@ -1813,6 +1817,9 @@ impl ChannelDriver for OpenLarkDriver {
             };
             // Prefer hydrating full message via `messages.get` when available; fall back to search hit.
             if let Ok(full) = self.link.call::<GwMessage>("messages.get", json!({ "message": &hit.message })).await {
+                if map::is_system_message(&full) {
+                    continue;
+                }
                 let origin = if full.sender.id == self_id { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
                 messages.push(self.build_message_created_event(&full, &self_id, origin, true).await);
             } else {

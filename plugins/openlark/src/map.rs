@@ -474,9 +474,11 @@ pub fn space_member(member: &ChatMember) -> SpaceMember {
 }
 
 /// True when a gateway message is a Feishu system notice (MUST emit `InboundEvent::SystemNotice`,
-/// never `InboundEvent::MessageCreated`).
+/// never `InboundEvent::MessageCreated`). Covers both `Content::System` (`type == "system"`)
+/// and legacy pre-`system_messages.v1` `Content::Other` (`lark_type == "system"`).
 pub fn is_system_message(msg: &Message) -> bool {
     msg.content.kind.eq_ignore_ascii_case("system")
+        || msg.content.lark_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("system"))
         || msg.sender.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("system"))
 }
 
@@ -491,10 +493,12 @@ pub fn classify_system_notice(system_type: Option<i32>) -> SystemNoticeKind {
     }
 }
 
-/// Builds a [`SystemNoticeEvent`] from a Feishu system message (`system_messages.v1`) using the
-/// caller-resolved canonical `space_id`.
+/// Builds a [`SystemNoticeEvent`] from a Feishu system message (`system_messages.v1` or legacy
+/// `lark_type == "system"`) using the caller-resolved canonical `space_id`. When no real expanded
+/// text or summary exists, emits a structured [`UnsupportedCategory::System`] block (title `None`)
+/// so Steve Hub & Web render a viewer-locale label instead of an English placeholder.
 pub fn system_notice_from_message(msg: &Message, self_id: &str, space_id: RemoteSpaceId) -> SystemNoticeEvent {
-    let fallback_text = if msg.content.unknown {
+    let resolved_text = if msg.content.unknown || msg.content.kind.eq_ignore_ascii_case("other") {
         msg.content
             .summary
             .as_deref()
@@ -502,10 +506,6 @@ pub fn system_notice_from_message(msg: &Message, self_id: &str, space_id: Remote
             .map(str::trim)
             .filter(|s| !s.is_empty() && !is_forbidden_placeholder(s))
             .map(str::to_string)
-            .unwrap_or_else(|| match msg.content.system_type {
-                Some(code) => format!("Feishu system notice (type {code})"),
-                None => "Space system activity".to_string(),
-            })
     } else {
         msg.content
             .text
@@ -514,26 +514,46 @@ pub fn system_notice_from_message(msg: &Message, self_id: &str, space_id: Remote
             .or(msg.content.markdown.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty() && !is_forbidden_placeholder(s))
-            .unwrap_or("Space system activity")
-            .to_string()
+            .map(str::to_string)
     };
-    let inlines = parse_inlines_with_mentions(&fallback_text, &msg.mentions, self_id);
-    let fidelity = if msg.content.unknown { ContentFidelity::SummaryOnly } else { ContentFidelity::Full };
     let platform_type = msg
         .content
         .system_type
         .map(|code| format!("feishu_system_{code}"))
-        .or_else(|| Some("feishu_system".to_string()));
-    let content = MessageContent::from_blocks(
-        vec![ContentBlock::Paragraph { inlines }],
-        ContentProvenance { fidelity, native_url: msg.content.native_url.clone(), platform_type },
-    );
-    let notice_kind = classify_system_notice(msg.content.system_type);
-    let actor = if !msg.sender.id.trim().is_empty() && !msg.sender.kind.as_deref().is_some_and(|k| k == "system") {
-        Some(principal_ref(&msg.sender, None))
-    } else {
-        None
+        .unwrap_or_else(|| "feishu_system".to_string());
+    let content = match resolved_text {
+        Some(text) => {
+            let inlines = parse_inlines_with_mentions(&text, &msg.mentions, self_id);
+            let fidelity = if msg.content.unknown { ContentFidelity::SummaryOnly } else { ContentFidelity::Full };
+            MessageContent::from_blocks(
+                vec![ContentBlock::Paragraph { inlines }],
+                ContentProvenance {
+                    fidelity,
+                    native_url: msg.content.native_url.clone(),
+                    platform_type: Some(platform_type),
+                },
+            )
+        }
+        None => {
+            let fallback_summary = match msg.content.system_type {
+                Some(code) => format!("Feishu system notice (type {code})"),
+                None => "Space system activity".to_string(),
+            };
+            MessageContent::unsupported(UnsupportedBlock {
+                platform_type,
+                category: UnsupportedCategory::System,
+                title: None,
+                summary: Some(fallback_summary),
+                native_url: msg.content.native_url.clone(),
+            })
+        }
     };
+    let notice_kind = classify_system_notice(msg.content.system_type);
+    let sender_id = msg.sender.id.trim();
+    let is_system_sender = sender_id.is_empty()
+        || sender_id == "0"
+        || msg.sender.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("system"));
+    let actor = if is_system_sender { None } else { Some(principal_ref(&msg.sender, None)) };
     SystemNoticeEvent {
         space_id,
         thread_id: msg.thread.as_deref().filter(|s| !s.is_empty()).map(ThreadId::from),
@@ -2205,5 +2225,63 @@ mod tests {
             Some("https://s1-imfile.feishucdn.com/static-resource/v1/v3_ada_dir~")
         );
         assert_eq!(rec.principal.avatar_asset_id.as_ref().map(AssetId::as_str), Some("a.u.u_ada.djJfYWRh"));
+    }
+
+    #[test]
+    fn legacy_lark_type_system_and_unexpanded_system_emit_structured_unsupported_system_notice() {
+        // Legacy pre-`system_messages.v1` gateway emits `type: "other", lark_type: "system", summary: "[system message]"`.
+        let legacy = Message {
+            id: "m_sys_legacy".into(),
+            chat: "c1".into(),
+            sender: User { id: "0".into(), name: Some("系统消息".into()), ..Default::default() },
+            created_ms: 1_700_000_000_000,
+            content: Content {
+                kind: "other".into(),
+                lark_type: Some("system".into()),
+                summary: Some("[system message]".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(is_system_message(&legacy));
+        let notice = system_notice_from_message(&legacy, "u_self", RemoteSpaceId::from("oc_c1"));
+        assert_eq!(notice.notice_kind, SystemNoticeKind::Other);
+        assert!(notice.actor.is_none());
+        assert_eq!(notice.content.provenance.fidelity, ContentFidelity::SummaryOnly);
+        assert_eq!(notice.content.provenance.platform_type.as_deref(), Some("feishu_system"));
+        assert!(notice.content.validate().is_ok());
+        assert!(matches!(
+            notice.content.blocks.as_slice(),
+            [ContentBlock::Unsupported { unsupported }]
+                if unsupported.category == UnsupportedCategory::System
+                    && unsupported.platform_type == "feishu_system"
+                    && unsupported.title.is_none()
+        ));
+
+        // Unexpanded `Content::System` with `unknown: true` and `summary: None` emits structured `Unsupported`.
+        let unexpanded = Message {
+            id: "m_sys_unk".into(),
+            chat: "c1".into(),
+            sender: User { id: "0".into(), kind: Some("system".into()), ..Default::default() },
+            created_ms: 1_700_000_001_000,
+            content: Content {
+                kind: "system".into(),
+                unknown: true,
+                system_type: Some(42),
+                reason: Some("missing_template".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(is_system_message(&unexpanded));
+        let unk_notice = system_notice_from_message(&unexpanded, "u_self", RemoteSpaceId::from("oc_c1"));
+        assert!(unk_notice.content.validate().is_ok());
+        assert!(matches!(
+            unk_notice.content.blocks.as_slice(),
+            [ContentBlock::Unsupported { unsupported }]
+                if unsupported.category == UnsupportedCategory::System
+                    && unsupported.platform_type == "feishu_system_42"
+                    && unsupported.title.is_none()
+        ));
     }
 }
