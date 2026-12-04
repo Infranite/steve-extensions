@@ -9,22 +9,20 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 use steve_channel_api::{
-    ActorOrigin, AssetId, AttachmentRef, CardAction, CardHeader, CardTone, ChannelError, ChannelErrorCode,
-    ChannelLimits, ContentBlock, ContentFidelity, ContentProvenance, DegradationCode, DeleteReason, DepartmentId,
-    DepartmentRef, ErrorScope, ExternalBoundary, IdempotencyKey, IdentityKey, IdentityKeyKind, InlineNode,
-    MAX_DEPT_CHAIN_DEPTH, MAX_REALM_CODE_BYTES, MAX_TENANT_NAME_BYTES, MediaKind, MemberRole, MentionTarget,
-    MessageContent, MessageCreatedEvent, MessageDeletedInfo, MessageLocator, MessageSourceId, NameResolutionSource,
-    OrgMemberProfile, OrgPersonRecord, PlatformMessageId, PrincipalId, PrincipalKind, PrincipalRef, RealmId,
-    RemoteSpaceId, RetryDirective, SemanticCard, SpaceKind, SpaceMember, SpaceMetadata, SystemNoticeEvent,
-    SystemNoticeKind, TenantInfo, TenantKind, TextStyleFlags, ThreadId, TimestampMs, UnsupportedBlock,
-    UnsupportedCategory, is_valid_opaque_id, is_valid_path_segment_id,
+    ActorOrigin, AssetId, AttachmentRef, ChannelError, ChannelErrorCode, ChannelLimits, ContentBlock, ContentFidelity,
+    ContentProvenance, DegradationCode, DeleteReason, DepartmentId, DepartmentRef, ErrorScope, ExternalBoundary,
+    IdempotencyKey, IdentityKey, IdentityKeyKind, InlineNode, MAX_DEPT_CHAIN_DEPTH, MAX_REALM_CODE_BYTES,
+    MAX_TENANT_NAME_BYTES, MediaKind, MemberRole, MentionTarget, MessageContent, MessageCreatedEvent,
+    MessageDeletedInfo, MessageLocator, MessageSourceId, NameResolutionSource, OrgMemberProfile, OrgPersonRecord,
+    PlatformMessageId, PrincipalId, PrincipalKind, PrincipalRef, RealmId, RemoteSpaceId, RetryDirective, SpaceKind,
+    SpaceMember, SpaceMetadata, SystemNoticeEvent, SystemNoticeKind, TenantInfo, TenantKind, TextStyleFlags, ThreadId,
+    TimestampMs, UnsupportedBlock, UnsupportedCategory, is_valid_opaque_id, is_valid_path_segment_id,
 };
 
 use crate::gateway::client::GwError;
 use crate::gateway::link::Identity;
 use crate::gateway::wire::{
-    Chat, ChatMember, Content, GwAttachment, GwCardActionLink, GwDepartment, GwPersonCard, Mention, Message, Person,
-    User,
+    Chat, ChatMember, Content, GwAttachment, GwDepartment, GwPersonCard, Mention, Message, Person, User,
 };
 
 /// Consumer email domains that MUST NOT be treated as verified corporate enterprise domains.
@@ -652,7 +650,7 @@ pub fn message_content(msg: &Message, self_id: &str) -> (MessageContent, bool) {
                 ContentProvenance { fidelity: ContentFidelity::Full, native_url, platform_type },
             )
         }
-        "card" => map_card_content(c, &msg.mentions, self_id, native_url, platform_type),
+        "card" => crate::card::map_card_content(c, &msg.mentions, self_id, native_url, platform_type),
         other => {
             let ptype = c
                 .lark_type
@@ -699,173 +697,6 @@ pub fn message_content(msg: &Message, self_id: &str) -> (MessageContent, bool) {
     (content, mentions_self)
 }
 
-fn map_card_content(
-    c: &Content,
-    mentions: &[Mention],
-    self_id: &str,
-    native_url: Option<String>,
-    platform_type: Option<String>,
-) -> MessageContent {
-    let header = extract_raw_card_header(c.raw.as_ref(), c.title.as_deref()).or_else(|| {
-        c.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|t| CardHeader {
-            title: t.to_string(),
-            subtitle: None,
-            tone: CardTone::Neutral,
-        })
-    });
-    let mut body = Vec::new();
-    if let Some(md) = c.markdown.as_deref().or(c.text.as_deref()).filter(|s| !s.trim().is_empty()) {
-        body.extend(parse_markdown_blocks(md, mentions, self_id));
-    }
-    append_embedded_attachments(&mut body, c);
-    let raw_action_labels = extract_raw_card_action_labels(c.raw.as_ref());
-    let actions: Vec<CardAction> = c
-        .actions
-        .iter()
-        .filter_map(|(action_key, link)| map_card_action_link(action_key, link, &raw_action_labels))
-        .collect();
-
-    if header.is_none() && body.is_empty() && actions.is_empty() {
-        return unsupported_content(
-            platform_type.as_deref().unwrap_or("feishu_card"),
-            UnsupportedCategory::Card,
-            c.title.clone().filter(|s| !is_forbidden_placeholder(s)),
-            c.summary.clone().filter(|s| !is_forbidden_placeholder(s)),
-            native_url,
-        );
-    }
-
-    let fidelity = if c.raw_omitted && body.is_empty() { ContentFidelity::SummaryOnly } else { ContentFidelity::Full };
-    let card = SemanticCard { header, body, fields: Vec::new(), actions, footer: None };
-    MessageContent::from_blocks(
-        vec![ContentBlock::Card { card }],
-        ContentProvenance {
-            fidelity,
-            native_url,
-            platform_type: platform_type.or_else(|| Some("interactive".to_string())),
-        },
-    )
-}
-
-fn parse_card_tone(raw: Option<&str>) -> CardTone {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("danger" | "red" | "carmine") => CardTone::Danger,
-        Some("warn" | "warning" | "orange" | "yellow") => CardTone::Warn,
-        Some("success" | "green" | "turquoise") => CardTone::Success,
-        Some("info" | "blue" | "indigo" | "wathet") => CardTone::Info,
-        _ => CardTone::Neutral,
-    }
-}
-
-fn extract_card_text_field(val: Option<&Value>) -> Option<String> {
-    match val? {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        }
-        Value::Object(obj) => obj
-            .get("content")
-            .or_else(|| obj.get("text"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        _ => None,
-    }
-}
-
-/// Extracts structured Card 1.0/2.0 header metadata (`title`, `subtitle`, `template` tone) from
-/// `Content::Card.raw["header"]` when `openlark-gateway` (`card_raw.v1`) attaches sanitized `raw`.
-fn extract_raw_card_header(raw: Option<&Value>, fallback_title: Option<&str>) -> Option<CardHeader> {
-    let header_obj = raw?.get("header")?.as_object()?;
-    let title = extract_card_text_field(header_obj.get("title"))
-        .or_else(|| fallback_title.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
-    let subtitle = extract_card_text_field(header_obj.get("subtitle"));
-    let tone = parse_card_tone(header_obj.get("template").and_then(Value::as_str));
-    Some(CardHeader { title, subtitle, tone })
-}
-
-/// Scans sanitized Card 1.0 / 2.0 `raw` JSON to recover button labels keyed by action id or URL.
-fn extract_raw_card_action_labels(raw: Option<&Value>) -> HashMap<String, String> {
-    fn walk(val: &Value, depth: usize, out: &mut HashMap<String, String>) {
-        if depth > 12 {
-            return;
-        }
-        match val {
-            Value::Array(items) => {
-                for item in items {
-                    walk(item, depth + 1, out);
-                }
-            }
-            Value::Object(obj) => {
-                if obj.get("tag").and_then(Value::as_str) == Some("button")
-                    && let Some(label) = extract_card_text_field(obj.get("text"))
-                {
-                    for key_field in ["action_id", "element_id", "name"] {
-                        if let Some(id) = obj.get(key_field).and_then(Value::as_str).map(str::trim)
-                            && !id.is_empty()
-                        {
-                            out.entry(id.to_string()).or_insert_with(|| label.clone());
-                        }
-                    }
-                    if let Some(url) = obj.get("url").and_then(Value::as_str).map(str::trim)
-                        && !url.is_empty()
-                    {
-                        out.entry(url.to_string()).or_insert_with(|| label.clone());
-                    }
-                    if let Some(url) =
-                        obj.get("multi_url").and_then(|m| m.get("url")).and_then(Value::as_str).map(str::trim)
-                        && !url.is_empty()
-                    {
-                        out.entry(url.to_string()).or_insert_with(|| label.clone());
-                    }
-                    if let Some(behaviors) = obj.get("behaviors").and_then(Value::as_array) {
-                        for b in behaviors {
-                            if let Some(url) =
-                                b.get("default_url").or_else(|| b.get("url")).and_then(Value::as_str).map(str::trim)
-                                && !url.is_empty()
-                            {
-                                out.entry(url.to_string()).or_insert_with(|| label.clone());
-                            }
-                        }
-                    }
-                }
-                for child in obj.values() {
-                    if matches!(child, Value::Array(_) | Value::Object(_)) {
-                        walk(child, depth + 1, out);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut labels = HashMap::new();
-    if let Some(root) = raw {
-        walk(root, 0, &mut labels);
-    }
-    labels
-}
-
-fn is_browsable_card_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
-    }
-    trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("mailto:")
-}
-
-fn map_card_action_link(
-    action_key: &str,
-    link: &GwCardActionLink,
-    raw_labels: &HashMap<String, String>,
-) -> Option<CardAction> {
-    let url = link.url.as_deref().map(str::trim).filter(|u| is_browsable_card_url(u))?;
-    let label =
-        raw_labels.get(action_key).or_else(|| raw_labels.get(url)).cloned().unwrap_or_else(|| "Open link".to_string());
-    Some(CardAction::Link { label, url: url.to_string() })
-}
-
 fn append_embedded_attachments(blocks: &mut Vec<ContentBlock>, c: &Content) {
     let mut seen = Vec::new();
     for att in &c.attachments {
@@ -901,7 +732,7 @@ fn append_embedded_attachments(blocks: &mut Vec<ContentBlock>, c: &Content) {
     }
 }
 
-fn map_gw_attachment(a: &GwAttachment) -> Option<AttachmentRef> {
+pub(crate) fn map_gw_attachment(a: &GwAttachment) -> Option<AttachmentRef> {
     let media = a.media.trim();
     if !is_safe_media_segment(media) {
         return None;
@@ -950,7 +781,7 @@ fn media_kind_from_str(s: &str) -> MediaKind {
     }
 }
 
-fn is_forbidden_placeholder(s: &str) -> bool {
+pub(crate) fn is_forbidden_placeholder(s: &str) -> bool {
     let t = s.trim();
     t.eq_ignore_ascii_case("[system message]")
         || t.eq_ignore_ascii_case("[unknown]")
@@ -958,7 +789,7 @@ fn is_forbidden_placeholder(s: &str) -> bool {
         || t.eq_ignore_ascii_case("[unsupported]")
 }
 
-fn unsupported_content(
+pub(crate) fn unsupported_content(
     platform_type: &str,
     category: UnsupportedCategory,
     title: Option<String>,
@@ -995,7 +826,7 @@ fn ensure_non_empty_blocks(
 }
 
 /// Parses Markdown-formatted Feishu text/post into `channel.v2` Layer-1 [`ContentBlock`]s.
-fn parse_markdown_blocks(input: &str, mentions: &[Mention], self_id: &str) -> Vec<ContentBlock> {
+pub(crate) fn parse_markdown_blocks(input: &str, mentions: &[Mention], self_id: &str) -> Vec<ContentBlock> {
     let mut blocks = Vec::new();
     let lines: Vec<&str> = input.lines().collect();
     let mut i = 0usize;
@@ -1145,7 +976,7 @@ fn parse_ordered_list_line(trimmed: &str) -> Option<(u32, &str)> {
 
 /// Resolves Feishu `<at user_id="...">Label</at>` tags, `@_user_N` placeholders, `@Name` mentions,
 /// and inline Markdown formatting (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, `[text](url)`).
-fn parse_inlines_with_mentions(text: &str, mentions: &[Mention], self_id: &str) -> Vec<InlineNode> {
+pub(crate) fn parse_inlines_with_mentions(text: &str, mentions: &[Mention], self_id: &str) -> Vec<InlineNode> {
     let mut by_key: HashMap<String, &Mention> = HashMap::new();
     let mut by_user: HashMap<&str, &Mention> = HashMap::new();
     let mut by_name: HashMap<String, &Mention> = HashMap::new();
@@ -1969,7 +1800,7 @@ mod tests {
             ..Default::default()
         };
         let (card_content, _) = message_content(&card_msg, "u_self");
-        assert!(card_content.blocks.iter().any(|b| matches!(b, ContentBlock::Card { card } if card.header.as_ref().is_some_and(|h| h.tone == CardTone::Warn))));
+        assert!(card_content.blocks.iter().any(|b| matches!(b, ContentBlock::Card { card } if card.header.as_ref().is_some_and(|h| h.tone == steve_channel_api::CardTone::Warn))));
         assert!(card_content.plain_fallback.contains("Deploy"));
 
         let unknown_msg = Message {
