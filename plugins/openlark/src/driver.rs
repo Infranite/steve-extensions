@@ -35,10 +35,11 @@ use steve_channel_api::{
     PrincipalRef, ProactiveNotifyReq, ProfileCallReq, ProfileCallRes, ProfileDecl, ProfileLookupReq, ProfileLookupRes,
     PromptApprovalReq, PromptHumanInputReq, RawJson, ReactionChangedEvent, ReactionId, ReactionOp, ReactionReceipt,
     ReactionReq, ReactionSpec, RemoteSpaceId, ReplyQuoteSpec, RetryDirective, RevokeStatus, RichTextSpec, SearchReq,
-    SendMessageReq, SettleApprovalReq, SettleHumanInputReq, SpaceListPage, SpaceListReq, SpaceMetadata, StreamGapEvent,
-    StreamGapReason, SubscribeFrom, SubscribeReq, SubscribeRes, SubscriptionId, SyncCursor, TenantInfo, TenantKind,
-    TextStyleFlags, ThreadHistoryReq, ThreadId, ThreadModel, ThreadSpec, ThreadTarget, TimestampMs, TurnEventReq,
-    TurnHandle, TurnReceipt, TypingReq, UpstreamState, WritePolicy, is_valid_idempotency_key, is_valid_opaque_id,
+    SendMessageReq, SettleApprovalReq, SettleHumanInputReq, SpaceChangeKind, SpaceListPage, SpaceListReq,
+    SpaceMetadata, SpaceUpdatedEvent, StreamGapEvent, StreamGapReason, SubscribeFrom, SubscribeReq, SubscribeRes,
+    SubscriptionId, SyncCursor, TenantInfo, TenantKind, TextStyleFlags, ThreadHistoryReq, ThreadId, ThreadModel,
+    ThreadSpec, ThreadTarget, TimestampMs, TurnEventReq, TurnHandle, TurnReceipt, TypingReq, UpstreamState,
+    WritePolicy, is_valid_idempotency_key, is_valid_opaque_id,
 };
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 
@@ -50,7 +51,7 @@ use crate::emoji;
 use crate::gateway::client::GwError;
 use crate::gateway::link::{Identity, Link, LinkState, LinkStatus, Session};
 use crate::gateway::wire::{
-    Change, Chat, ChatListPage, ChatMembersPage, GwOrgDepartment, GwOrgReportLine, GwOrgReports, GwOrgRoot,
+    Change, Chat, ChatListPage, ChatMembersPage, ChatRef, GwOrgDepartment, GwOrgReportLine, GwOrgReports, GwOrgRoot,
     GwPeopleSearchPage, GwPersonCard, GwReactionChange, GwReactionCount, GwReactionsPage, HistoryPage as GwHistoryPage,
     Mention as GwMention, Message as GwMessage, People, Subscribed, User as GwUser,
 };
@@ -1663,6 +1664,9 @@ impl OpenLarkDriver {
                     }
                     self.ingest_message_change(ch, &self_id, occurred_at, batch_entered_ms, pending_chats).await;
                 }
+                "chat" => {
+                    self.ingest_chat_change(ch, occurred_at).await;
+                }
                 "reaction" => {
                     let Some(msg_id) = ch.message_id.as_deref().filter(|s| is_valid_opaque_id(s)) else {
                         continue;
@@ -3163,6 +3167,139 @@ impl OpenLarkDriver {
         }
     }
 
+    async fn ingest_chat_change(&self, ch: Change, occurred_at: TimestampMs) {
+        let Some(internal_id) = ch
+            .chat
+            .as_ref()
+            .map(|c| c.id().to_string())
+            .or(ch.object_id)
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_valid_opaque_id(s))
+        else {
+            return;
+        };
+        let op = ch.op.as_deref().unwrap_or("upsert").trim();
+        let now = Instant::now();
+
+        match op {
+            "delete" => {
+                let ext_id = self.resolve_external_space_id(&internal_id).await;
+                self.space_cache.lock().await.remove(&internal_id);
+                tracing::debug!(internal_id = %internal_id, space_id = %ext_id, op, "emitted SpaceUpdated::Left");
+                self.push_inbound_event(
+                    InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                        space_id: RemoteSpaceId::from(ext_id),
+                        change: SpaceChangeKind::Left,
+                        metadata: None,
+                    }),
+                    occurred_at,
+                )
+                .await;
+            }
+            "update" => {
+                // Gateway emits `"chat"` `op: "update"` on noisy feed-card updates. Never call
+                // `chats.get` here; only forward presentation-only `AvatarChanged` when an inline
+                // hydrated `Chat` brings a new `avatar_asset_id`.
+                let Some(ChatRef::Chat(chat)) = ch.chat else { return };
+                let (ext_id, changed) = self.chat_map.record_chat(&chat, now);
+                if changed {
+                    self.chat_map.persist().await;
+                }
+                let prev_meta = self.space_cache.lock().await.get(&internal_id).map(|e| e.meta.clone());
+                let candidate_meta = map::space_metadata_with_id(&chat, &ext_id);
+                if candidate_meta.avatar_asset_id.is_some()
+                    && prev_meta.as_ref().is_none_or(|p| p.avatar_asset_id != candidate_meta.avatar_asset_id)
+                {
+                    let next_meta = self.cache_space_meta(&internal_id, &chat, &ext_id, now).await;
+                    tracing::debug!(
+                        internal_id = %internal_id,
+                        space_id = %next_meta.space_id,
+                        op,
+                        "emitted SpaceUpdated::AvatarChanged from hydrated chat update"
+                    );
+                    self.push_inbound_event(
+                        InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                            space_id: next_meta.space_id.clone(),
+                            change: SpaceChangeKind::AvatarChanged,
+                            metadata: Some(next_meta),
+                        }),
+                        occurred_at,
+                    )
+                    .await;
+                }
+            }
+            "upsert" => {
+                let prev_meta = self.space_cache.lock().await.get(&internal_id).map(|e| e.meta.clone());
+                let next_meta = match ch.chat {
+                    Some(ChatRef::Chat(chat)) => {
+                        let (ext_id, changed) = self.chat_map.record_chat(&chat, now);
+                        if changed {
+                            self.chat_map.persist().await;
+                        }
+                        self.cache_space_meta(&internal_id, &chat, &ext_id, now).await
+                    }
+                    _ => {
+                        self.space_cache.lock().await.remove(&internal_id);
+                        match self.fetch_chat_by_internal(&internal_id).await {
+                            Ok(meta) => meta,
+                            Err(e) => {
+                                tracing::debug!(
+                                    internal_id = %internal_id,
+                                    error = %e,
+                                    "chats.get failed during chat upsert change"
+                                );
+                                return;
+                            }
+                        }
+                    }
+                };
+                if prev_meta.as_ref() == Some(&next_meta) {
+                    return;
+                }
+                let change = match prev_meta.as_ref() {
+                    Some(prev) => {
+                        let name_changed = prev.name != next_meta.name;
+                        let avatar_changed = prev.avatar_asset_id != next_meta.avatar_asset_id;
+                        let boundary_changed = prev.external_boundary != next_meta.external_boundary;
+                        let other_changed = prev.kind != next_meta.kind
+                            || prev.topic != next_meta.topic
+                            || prev.member_count != next_meta.member_count
+                            || prev.bot_member_count != next_meta.bot_member_count
+                            || prev.human_member_count != next_meta.human_member_count;
+                        if other_changed {
+                            SpaceChangeKind::MetadataChanged
+                        } else if avatar_changed && !name_changed && !boundary_changed {
+                            SpaceChangeKind::AvatarChanged
+                        } else if name_changed && !avatar_changed && !boundary_changed {
+                            SpaceChangeKind::Renamed
+                        } else if boundary_changed && !name_changed && !avatar_changed {
+                            SpaceChangeKind::ExternalBoundaryChanged
+                        } else {
+                            SpaceChangeKind::MetadataChanged
+                        }
+                    }
+                    None => SpaceChangeKind::MetadataChanged,
+                };
+                tracing::debug!(
+                    internal_id = %internal_id,
+                    space_id = %next_meta.space_id,
+                    op,
+                    ?change,
+                    "emitted SpaceUpdated from chat upsert"
+                );
+                self.push_inbound_event(
+                    InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                        space_id: next_meta.space_id.clone(),
+                        change,
+                        metadata: Some(next_meta),
+                    }),
+                    occurred_at,
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
     async fn build_message_created_event(
         &self,
         msg: &GwMessage,
@@ -5134,6 +5271,9 @@ fn subscribe_change_kinds(st: &LinkState) -> Vec<&'static str> {
         return Vec::new();
     }
     let mut kinds = vec!["message"];
+    if st.has_feature("im.v1") && st.has_scope("chats.read") {
+        kinds.push("chat");
+    }
     if st.has_feature("reactions_events.v1") || st.has_feature("im.v1") {
         kinds.push("reaction");
     }
