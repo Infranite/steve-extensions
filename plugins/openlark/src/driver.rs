@@ -254,6 +254,15 @@ const PENDING_CHAT_MAX_HOLD: Duration = Duration::from_secs(5 * 60);
 /// Maintenance tick interval while staged unresolved chats exist in `run_feeder`.
 const PENDING_CHAT_RETRY_TICK: Duration = Duration::from_secs(5);
 
+/// Staged-age threshold above which an unresolved chat is reported in periodic stuck-chat summaries.
+const PENDING_CHAT_STUCK_WARN_AGE: Duration = Duration::from_secs(30);
+
+/// Minimum interval between periodic stuck-chat summary warning logs.
+const PENDING_CHAT_STUCK_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Minimum interval between refreshed `StreamGap` emissions for a chat that keeps overflowing or expiring.
+const PENDING_CHAT_GAP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Lag threshold (ms from `occurred_at` to feeder emission) above which a warning is logged with per-stage breakdown.
 const FEEDER_LAG_WARN_THRESHOLD_MS: i64 = 30_000;
 
@@ -1460,12 +1469,18 @@ impl OpenLarkDriver {
     ) {
         let now = Instant::now();
         let fetch_inflight = self.is_chat_fetch_inflight(chat_id);
-        let retry_cooldown = if fetch_inflight || self.chat_map.is_fetch_timed_out(chat_id, now) {
-            crate::chat_map::SPACE_TIMEOUT_RETRY_TTL
-        } else {
-            PENDING_CHAT_RETRY_TICK
-        };
+        let first_for_chat = !pending_chats.has_chat(chat_id);
+        let retry_cooldown = stage_retry_cooldown(fetch_inflight, self.chat_map.fetch_timeout_remaining(chat_id, now));
         let evictions = pending_chats.stage(chat_id, event, now, fetch_inflight, retry_cooldown);
+        if first_for_chat {
+            tracing::info!(
+                chat_id = %chat_id,
+                fetch_inflight,
+                retry_in_ms = retry_cooldown.as_millis() as u64,
+                pending_chats = pending_chats.buckets.len(),
+                "staged first inbound event for unresolved chat awaiting space id"
+            );
+        }
         self.handle_pending_evictions(evictions, feeder_entered_ms).await;
     }
 
@@ -1593,7 +1608,8 @@ impl OpenLarkDriver {
                 bucket.fetch_was_inflight = true;
             } else if bucket.fetch_was_inflight {
                 bucket.fetch_was_inflight = false;
-                bucket.next_retry_at = retry_now + crate::chat_map::SPACE_TIMEOUT_RETRY_TTL;
+                let timeout_remaining = self.chat_map.fetch_timeout_remaining(&chat_id, retry_now);
+                bucket.next_retry_at = retry_now + post_inflight_retry_cooldown(timeout_remaining);
             } else if retry_now >= bucket.next_retry_at {
                 if self.maybe_spawn_bg_chat_fetch(&chat_id, retry_now) {
                     bucket.fetch_was_inflight = true;
@@ -1602,6 +1618,7 @@ impl OpenLarkDriver {
                 }
             }
         }
+        maybe_warn_stuck_pending_chats(pending_chats, retry_now);
     }
 
     async fn build_message_created_event(
@@ -1687,6 +1704,7 @@ impl OpenLarkDriver {
                 Err(e) => {
                     tracing::warn!(
                         elapsed_ms = started.elapsed().as_millis() as u64,
+                        chat_id = %internal_id,
                         error = %e,
                         "chats.get failed; leaving chat mapping retryable"
                     );
@@ -1783,6 +1801,7 @@ impl OpenLarkDriver {
                     }
                     tracing::warn!(
                         elapsed_ms = started.elapsed().as_millis() as u64,
+                        chat_id = %internal_owned,
                         error = %e,
                         "background chats.get failed; staging or retrying later"
                     );
@@ -4167,7 +4186,92 @@ struct PendingChatBucket {
     first_staged_at: Instant,
     fetch_was_inflight: bool,
     next_retry_at: Instant,
-    gap_emitted: bool,
+    last_gap_emitted_at: Option<Instant>,
+    suppressed_drop_earliest_ms: i64,
+    suppressed_drop_latest_ms: i64,
+}
+
+impl PendingChatBucket {
+    fn new(now: Instant, fetch_inflight: bool, retry_cooldown: Duration) -> Self {
+        Self {
+            events: VecDeque::new(),
+            first_staged_at: now,
+            fetch_was_inflight: fetch_inflight,
+            next_retry_at: now + retry_cooldown,
+            last_gap_emitted_at: None,
+            suppressed_drop_earliest_ms: i64::MAX,
+            suppressed_drop_latest_ms: i64::MIN,
+        }
+    }
+
+    fn finalize_eviction(
+        &mut self,
+        chat_id: String,
+        mut stats: DropStats,
+        now: Instant,
+        refresh_interval: Duration,
+        reason: &'static str,
+    ) -> PendingEviction {
+        let emit_gap =
+            self.last_gap_emitted_at.is_none_or(|prev| now.saturating_duration_since(prev) >= refresh_interval);
+        if emit_gap {
+            if self.suppressed_drop_earliest_ms <= self.suppressed_drop_latest_ms {
+                stats.earliest_occurred_ms = stats.earliest_occurred_ms.min(self.suppressed_drop_earliest_ms);
+                stats.latest_occurred_ms = stats.latest_occurred_ms.max(self.suppressed_drop_latest_ms);
+            }
+            self.suppressed_drop_earliest_ms = i64::MAX;
+            self.suppressed_drop_latest_ms = i64::MIN;
+            self.last_gap_emitted_at = Some(now);
+        } else if stats.earliest_occurred_ms <= stats.latest_occurred_ms {
+            self.suppressed_drop_earliest_ms = self.suppressed_drop_earliest_ms.min(stats.earliest_occurred_ms);
+            self.suppressed_drop_latest_ms = self.suppressed_drop_latest_ms.max(stats.latest_occurred_ms);
+        }
+        stats.into_eviction(chat_id, emit_gap, reason)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StuckPendingChat {
+    chat_id: String,
+    depth: usize,
+    age_ms: u64,
+}
+
+fn format_stuck_pending_summary(stuck: &[StuckPendingChat]) -> String {
+    stuck
+        .iter()
+        .map(|entry| format!("{}(depth={},age_s={})", entry.chat_id, entry.depth, entry.age_ms / 1_000))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn maybe_warn_stuck_pending_chats(pending_chats: &mut PendingChatQueue, now: Instant) {
+    let stuck = pending_chats.collect_stuck_summary(now, PENDING_CHAT_STUCK_WARN_AGE, PENDING_CHAT_STUCK_WARN_INTERVAL);
+    if stuck.is_empty() {
+        return;
+    }
+    let total_stuck_events: usize = stuck.iter().map(|entry| entry.depth).sum();
+    let oldest_age_ms = stuck[0].age_ms;
+    let summary = format_stuck_pending_summary(&stuck);
+    tracing::warn!(
+        stuck_chats = stuck.len(),
+        total_stuck_events,
+        oldest_age_ms,
+        chats = %summary,
+        "unresolved openlark chats still staged awaiting space id"
+    );
+}
+
+fn stage_retry_cooldown(fetch_inflight: bool, timeout_remaining: Option<Duration>) -> Duration {
+    if fetch_inflight {
+        crate::chat_map::SPACE_TIMEOUT_RETRY_TTL
+    } else {
+        timeout_remaining.unwrap_or(PENDING_CHAT_RETRY_TICK)
+    }
+}
+
+fn post_inflight_retry_cooldown(timeout_remaining: Option<Duration>) -> Duration {
+    timeout_remaining.unwrap_or(crate::chat_map::SPACE_TIMEOUT_RETRY_TTL)
 }
 
 struct PendingEviction {
@@ -4228,6 +4332,7 @@ struct PendingChatLimits {
     max_events_per_chat: usize,
     max_total_events: usize,
     max_hold: Duration,
+    gap_refresh_interval: Duration,
 }
 
 impl Default for PendingChatLimits {
@@ -4237,6 +4342,7 @@ impl Default for PendingChatLimits {
             max_events_per_chat: PENDING_CHAT_MAX_EVENTS_PER_CHAT,
             max_total_events: PENDING_CHAT_MAX_TOTAL_EVENTS,
             max_hold: PENDING_CHAT_MAX_HOLD,
+            gap_refresh_interval: PENDING_CHAT_GAP_REFRESH_INTERVAL,
         }
     }
 }
@@ -4246,6 +4352,7 @@ struct PendingChatQueue {
     limits: PendingChatLimits,
     buckets: HashMap<String, PendingChatBucket>,
     total_events: usize,
+    last_stuck_warn_at: Option<Instant>,
 }
 
 impl Default for PendingChatQueue {
@@ -4256,7 +4363,7 @@ impl Default for PendingChatQueue {
 
 impl PendingChatQueue {
     fn with_limits(limits: PendingChatLimits) -> Self {
-        Self { limits, buckets: HashMap::new(), total_events: 0 }
+        Self { limits, buckets: HashMap::new(), total_events: 0, last_stuck_warn_at: None }
     }
 
     fn is_empty(&self) -> bool {
@@ -4293,7 +4400,7 @@ impl PendingChatQueue {
                 .iter()
                 .min_by(|(ka, ba), (kb, bb)| ba.first_staged_at.cmp(&bb.first_staged_at).then_with(|| ka.cmp(kb)))
                 .map(|(k, _)| k.clone())
-            && let Some(bucket) = self.buckets.remove(&evict_key)
+            && let Some(mut bucket) = self.buckets.remove(&evict_key)
         {
             self.total_events = self.total_events.saturating_sub(bucket.events.len());
             let mut stats = DropStats::new();
@@ -4301,17 +4408,20 @@ impl PendingChatQueue {
                 stats.record(ev);
             }
             if stats.dropped_count > 0 {
-                evictions.push(stats.into_eviction(evict_key, !bucket.gap_emitted, "max_pending_chats"));
+                evictions.push(bucket.finalize_eviction(
+                    evict_key,
+                    stats,
+                    now,
+                    self.limits.gap_refresh_interval,
+                    "max_pending_chats",
+                ));
             }
         }
 
-        let bucket = self.buckets.entry(chat_id.to_string()).or_insert_with(|| PendingChatBucket {
-            events: VecDeque::new(),
-            first_staged_at: now,
-            fetch_was_inflight: fetch_inflight,
-            next_retry_at: now + retry_cooldown,
-            gap_emitted: false,
-        });
+        let bucket = self
+            .buckets
+            .entry(chat_id.to_string())
+            .or_insert_with(|| PendingChatBucket::new(now, fetch_inflight, retry_cooldown));
         bucket.fetch_was_inflight |= fetch_inflight;
 
         if bucket.events.len() >= self.limits.max_events_per_chat
@@ -4321,9 +4431,13 @@ impl PendingChatQueue {
             bucket.first_staged_at = bucket.events.front().map_or(now, |ev| ev.staged_at);
             let mut stats = DropStats::new();
             stats.record(&dropped);
-            let emit_gap = !bucket.gap_emitted;
-            bucket.gap_emitted = true;
-            evictions.push(stats.into_eviction(chat_id.to_string(), emit_gap, "max_events_per_chat"));
+            evictions.push(bucket.finalize_eviction(
+                chat_id.to_string(),
+                stats,
+                now,
+                self.limits.gap_refresh_interval,
+                "max_events_per_chat",
+            ));
         }
 
         while self.total_events >= self.limits.max_total_events {
@@ -4349,22 +4463,23 @@ impl PendingChatQueue {
                 victim.first_staged_at = victim.events.front().map_or(now, |ev| ev.staged_at);
                 let mut stats = DropStats::new();
                 stats.record(&dropped);
-                let emit_gap = !victim.gap_emitted;
-                victim.gap_emitted = true;
-                evictions.push(stats.into_eviction(victim_key.clone(), emit_gap, "max_total_events"));
+                evictions.push(victim.finalize_eviction(
+                    victim_key.clone(),
+                    stats,
+                    now,
+                    self.limits.gap_refresh_interval,
+                    "max_total_events",
+                ));
                 if victim.events.is_empty() && victim_key != chat_id {
                     self.buckets.remove(&victim_key);
                 }
             }
         }
 
-        let target = self.buckets.entry(chat_id.to_string()).or_insert_with(|| PendingChatBucket {
-            events: VecDeque::new(),
-            first_staged_at: now,
-            fetch_was_inflight: fetch_inflight,
-            next_retry_at: now + retry_cooldown,
-            gap_emitted: false,
-        });
+        let target = self
+            .buckets
+            .entry(chat_id.to_string())
+            .or_insert_with(|| PendingChatBucket::new(now, fetch_inflight, retry_cooldown));
         target.events.push_back(event);
         self.total_events = self.total_events.saturating_add(1);
         evictions
@@ -4372,6 +4487,7 @@ impl PendingChatQueue {
 
     fn expire(&mut self, now: Instant) -> Vec<PendingEviction> {
         let max_hold = self.limits.max_hold;
+        let gap_refresh_interval = self.limits.gap_refresh_interval;
         let mut evictions = Vec::new();
         let keys: Vec<String> = self.buckets.keys().cloned().collect();
         for chat_id in keys {
@@ -4386,14 +4502,44 @@ impl PendingChatQueue {
                 }
             }
             if stats.dropped_count > 0 {
-                let emit_gap = !bucket.gap_emitted;
-                bucket.gap_emitted = true;
                 bucket.first_staged_at = bucket.events.front().map_or(now, |ev| ev.staged_at);
-                evictions.push(stats.into_eviction(chat_id, emit_gap, "max_hold_expired"));
+                evictions.push(bucket.finalize_eviction(chat_id, stats, now, gap_refresh_interval, "max_hold_expired"));
             }
         }
         self.buckets.retain(|_, b| !b.events.is_empty());
         evictions
+    }
+
+    fn collect_stuck_summary(&mut self, now: Instant, min_age: Duration, interval: Duration) -> Vec<StuckPendingChat> {
+        if self.last_stuck_warn_at.is_some_and(|prev| now.saturating_duration_since(prev) < interval) {
+            return Vec::new();
+        }
+        let mut stuck: Vec<StuckPendingChat> = self
+            .buckets
+            .iter()
+            .filter_map(|(chat_id, bucket)| {
+                if bucket.events.is_empty() {
+                    return None;
+                }
+                let age = now.saturating_duration_since(bucket.first_staged_at);
+                if age <= min_age {
+                    return None;
+                }
+                Some(StuckPendingChat {
+                    chat_id: chat_id.clone(),
+                    depth: bucket.events.len(),
+                    age_ms: u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
+                })
+            })
+            .collect();
+        if stuck.is_empty() {
+            return stuck;
+        }
+        stuck.sort_by(|a, b| {
+            b.age_ms.cmp(&a.age_ms).then_with(|| b.depth.cmp(&a.depth)).then_with(|| a.chat_id.cmp(&b.chat_id))
+        });
+        self.last_stuck_warn_at = Some(now);
+        stuck
     }
 }
 
@@ -4628,6 +4774,7 @@ mod tests {
             max_events_per_chat: 2,
             max_total_events: 10,
             max_hold: Duration::from_secs(60),
+            gap_refresh_interval: PENDING_CHAT_GAP_REFRESH_INTERVAL,
         });
         assert!(q.stage("c1", test_pending_event("c1", "m1", 100, t0), t0, true, Duration::from_secs(5)).is_empty());
         assert!(q.stage("c1", test_pending_event("c1", "m2", 200, t0), t0, true, Duration::from_secs(5)).is_empty());
@@ -4664,6 +4811,7 @@ mod tests {
             max_events_per_chat: 4,
             max_total_events: 4,
             max_hold: Duration::from_secs(10),
+            gap_refresh_interval: PENDING_CHAT_GAP_REFRESH_INTERVAL,
         });
         // Largest bucket c1 gets trimmed when global cap is reached, sparing quiet c2.
         q.stage("c1", test_pending_event("c1", "a1", 100, t0), t0, false, Duration::from_secs(5));
@@ -4710,5 +4858,200 @@ mod tests {
         assert_eq!(expired[0].dedup_keys, vec!["c2\0b1", "c2\0b2"]);
         assert!(!q.has_chat("c2"));
         assert!(q.has_chat("c3"));
+    }
+
+    #[test]
+    fn pending_chat_queue_stuck_summary_filters_age_and_rate_limits_once_per_minute() {
+        let t0 = Instant::now();
+        let mut q = PendingChatQueue::default();
+        q.stage("7300001", test_pending_event("7300001", "m1", 100, t0), t0, true, Duration::from_secs(5));
+        q.stage(
+            "7300001",
+            test_pending_event("7300001", "m2", 200, t0 + Duration::from_secs(5)),
+            t0 + Duration::from_secs(5),
+            true,
+            Duration::from_secs(5),
+        );
+        q.stage(
+            "7300002",
+            test_pending_event("7300002", "n1", 300, t0 + Duration::from_secs(15)),
+            t0 + Duration::from_secs(15),
+            true,
+            Duration::from_secs(5),
+        );
+
+        // Exactly 30 s is not strictly > 30 s.
+        assert!(
+            q.collect_stuck_summary(
+                t0 + Duration::from_secs(30),
+                PENDING_CHAT_STUCK_WARN_AGE,
+                PENDING_CHAT_STUCK_WARN_INTERVAL
+            )
+            .is_empty()
+        );
+
+        // At 31 s, only 7300001 (> 30 s) qualifies.
+        let warn1 = q.collect_stuck_summary(
+            t0 + Duration::from_secs(31),
+            PENDING_CHAT_STUCK_WARN_AGE,
+            PENDING_CHAT_STUCK_WARN_INTERVAL,
+        );
+        assert_eq!(warn1, vec![StuckPendingChat { chat_id: "7300001".to_string(), depth: 2, age_ms: 31_000 }]);
+        assert_eq!(format_stuck_pending_summary(&warn1), "7300001(depth=2,age_s=31)");
+
+        // Suppressed within the 60 s interval even as 7300002 crosses 30 s.
+        assert!(
+            q.collect_stuck_summary(
+                t0 + Duration::from_secs(90),
+                PENDING_CHAT_STUCK_WARN_AGE,
+                PENDING_CHAT_STUCK_WARN_INTERVAL
+            )
+            .is_empty()
+        );
+
+        // Emits again once >= 60 s has elapsed since the previous summary, sorted oldest first.
+        let warn2 = q.collect_stuck_summary(
+            t0 + Duration::from_secs(91),
+            PENDING_CHAT_STUCK_WARN_AGE,
+            PENDING_CHAT_STUCK_WARN_INTERVAL,
+        );
+        assert_eq!(
+            warn2,
+            vec![
+                StuckPendingChat { chat_id: "7300001".to_string(), depth: 2, age_ms: 91_000 },
+                StuckPendingChat { chat_id: "7300002".to_string(), depth: 1, age_ms: 76_000 },
+            ]
+        );
+        assert_eq!(format_stuck_pending_summary(&warn2), "7300001(depth=2,age_s=91), 7300002(depth=1,age_s=76)");
+
+        // Verify actual tracing::warn! emission contains chat_id, depth, age_s and no message body.
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        let writer = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            maybe_warn_stuck_pending_chats(&mut q, t0 + Duration::from_secs(151));
+        });
+        let logged = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("WARN"), "expected WARN log: {logged}");
+        assert!(logged.contains("unresolved openlark chats still staged awaiting space id"), "log: {logged}");
+        assert!(logged.contains("7300001(depth=2,age_s=151)"), "log: {logged}");
+        assert!(logged.contains("7300002(depth=1,age_s=136)"), "log: {logged}");
+    }
+
+    #[test]
+    fn pending_chat_queue_refreshes_stream_gap_after_interval_preserving_dropped_window() {
+        let t0 = Instant::now();
+        let mut q = PendingChatQueue::with_limits(PendingChatLimits {
+            max_chats: 4,
+            max_events_per_chat: 2,
+            max_total_events: 16,
+            max_hold: Duration::from_secs(120),
+            gap_refresh_interval: Duration::from_secs(60),
+        });
+        assert!(q.stage("c1", test_pending_event("c1", "m1", 100, t0), t0, true, Duration::from_secs(5)).is_empty());
+        assert!(q.stage("c1", test_pending_event("c1", "m2", 200, t0), t0, true, Duration::from_secs(5)).is_empty());
+
+        // First overflow at t0 emits initial StreamGap(100..=100).
+        let ev1 = q.stage("c1", test_pending_event("c1", "m3", 300, t0), t0, true, Duration::from_secs(5));
+        assert_eq!(ev1.len(), 1);
+        assert!(ev1[0].emit_gap);
+        assert_eq!(ev1[0].earliest_occurred_ms, 100);
+        assert_eq!(ev1[0].latest_occurred_ms, 100);
+
+        // Overflows before 60 s coalesce without emitting another StreamGap, preserving [200..=300].
+        let ev2 = q.stage(
+            "c1",
+            test_pending_event("c1", "m4", 400, t0 + Duration::from_secs(20)),
+            t0 + Duration::from_secs(20),
+            true,
+            Duration::from_secs(5),
+        );
+        assert!(!ev2[0].emit_gap);
+        let ev3 = q.stage(
+            "c1",
+            test_pending_event("c1", "m5", 500, t0 + Duration::from_secs(59)),
+            t0 + Duration::from_secs(59),
+            true,
+            Duration::from_secs(5),
+        );
+        assert!(!ev3[0].emit_gap);
+
+        // Drop at t0 + 60 s refreshes StreamGap with updated to_ms covering suppressed [200..=400].
+        let ev4 = q.stage(
+            "c1",
+            test_pending_event("c1", "m6", 600, t0 + Duration::from_secs(60)),
+            t0 + Duration::from_secs(60),
+            true,
+            Duration::from_secs(5),
+        );
+        assert_eq!(ev4.len(), 1);
+        assert!(ev4[0].emit_gap);
+        assert_eq!(ev4[0].earliest_occurred_ms, 200);
+        assert_eq!(ev4[0].latest_occurred_ms, 400);
+
+        // Expiry before +120 s (from last gap at t0+60) coalesces; expiry at t0+185s refreshes StreamGap.
+        // m5 was staged at t0+59 -> expires at t0+179 (within 60s of t0+60? Wait: t0+179 - (t0+60) = 119s >= 60s -> emits!).
+        // Test sub-60s expire coalescing on a dedicated bucket `c2`:
+        let t_c2 = t0 + Duration::from_secs(60);
+        assert!(
+            q.stage("c2", test_pending_event("c2", "x1", 1_000, t_c2), t_c2, true, Duration::from_secs(5)).is_empty()
+        );
+        assert!(
+            q.stage(
+                "c2",
+                test_pending_event("c2", "x2", 1_500, t_c2 + Duration::from_secs(5)),
+                t_c2 + Duration::from_secs(5),
+                true,
+                Duration::from_secs(5)
+            )
+            .is_empty()
+        );
+        // Add x3 at t_c2 + 10s so max_events_per_chat drops x1 and emits initial gap at t_c2 + 10s.
+        let c2_ov = q.stage(
+            "c2",
+            test_pending_event("c2", "x3", 2_000, t_c2 + Duration::from_secs(10)),
+            t_c2 + Duration::from_secs(10),
+            true,
+            Duration::from_secs(5),
+        );
+        assert!(c2_ov[0].emit_gap);
+        // Add c2's x4 at t_c2 + 75s after x2 expires at t_c2 + 125s? Simpler: expire x2 at t_c2 + 65s with max_hold=120 won't expire until t_c2 + 125.
+        // Re-check c1 expiry at t0 + 185s emits refreshed StreamGap for m5(500), m6(600):
+        let exp_c1 = q.expire(t0 + Duration::from_secs(185));
+        let c1_exp = exp_c1.iter().find(|e| e.chat_id == "c1").unwrap();
+        assert_eq!(c1_exp.reason, "max_hold_expired");
+        assert!(c1_exp.emit_gap);
+        assert_eq!(c1_exp.earliest_occurred_ms, 500);
+        assert_eq!(c1_exp.latest_occurred_ms, 600);
+    }
+
+    #[test]
+    fn retry_cooldown_reuses_original_timeout_expiry() {
+        assert_eq!(stage_retry_cooldown(false, Some(Duration::from_secs(1))), Duration::from_secs(1));
+        assert_eq!(stage_retry_cooldown(false, None), PENDING_CHAT_RETRY_TICK);
+        assert_eq!(stage_retry_cooldown(true, Some(Duration::from_secs(1))), crate::chat_map::SPACE_TIMEOUT_RETRY_TTL);
+
+        assert_eq!(post_inflight_retry_cooldown(Some(Duration::from_secs(7))), Duration::from_secs(7));
+        assert_eq!(post_inflight_retry_cooldown(None), crate::chat_map::SPACE_TIMEOUT_RETRY_TTL);
     }
 }

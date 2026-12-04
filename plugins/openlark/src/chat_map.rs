@@ -148,17 +148,21 @@ impl ChatMapStore {
         }
     }
 
-    /// Returns `true` if `internal_id` is in the short-lived `chats.get` timeout cooldown.
-    pub fn is_fetch_timed_out(&self, internal_id: &str, now: Instant) -> bool {
+    /// Remaining `chats.get` timeout cooldown for `internal_id`, if currently active.
+    pub fn fetch_timeout_remaining(&self, internal_id: &str, now: Instant) -> Option<Duration> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(&recorded_at) = st.fetch_timeouts.get(internal_id) else {
-            return false;
-        };
-        if now.saturating_duration_since(recorded_at) < SPACE_TIMEOUT_RETRY_TTL {
-            return true;
+        let &recorded_at = st.fetch_timeouts.get(internal_id)?;
+        let elapsed = now.saturating_duration_since(recorded_at);
+        if elapsed < SPACE_TIMEOUT_RETRY_TTL {
+            return Some(SPACE_TIMEOUT_RETRY_TTL - elapsed);
         }
         st.fetch_timeouts.remove(internal_id);
-        false
+        None
+    }
+
+    /// Returns `true` if `internal_id` is in the short-lived `chats.get` timeout cooldown.
+    pub fn is_fetch_timed_out(&self, internal_id: &str, now: Instant) -> bool {
+        self.fetch_timeout_remaining(internal_id, now).is_some()
     }
 
     /// Records a realtime `chats.get` timeout cooldown (purely in-memory, bounded).
@@ -465,5 +469,26 @@ mod tests {
         store.record_fetch_timeout(TOP_INT, t0);
         assert!(store.is_fetch_timed_out(TOP_INT, t0 + SPACE_TIMEOUT_RETRY_TTL - Duration::from_millis(1)));
         assert!(!store.is_fetch_timed_out(TOP_INT, t0 + SPACE_TIMEOUT_RETRY_TTL));
+    }
+
+    #[test]
+    fn fetch_timeout_remaining_tracks_original_expiry_and_clears_on_expiration() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatMapStore::open(dir.path());
+        let t0 = Instant::now();
+
+        assert_eq!(store.fetch_timeout_remaining(GRP_INT, t0), None);
+        store.record_fetch_timeout(GRP_INT, t0);
+        assert_eq!(store.fetch_timeout_remaining(GRP_INT, t0), Some(SPACE_TIMEOUT_RETRY_TTL));
+        assert_eq!(
+            store.fetch_timeout_remaining(GRP_INT, t0 + Duration::from_secs(20)),
+            Some(SPACE_TIMEOUT_RETRY_TTL - Duration::from_secs(20))
+        );
+        assert_eq!(
+            store.fetch_timeout_remaining(GRP_INT, t0 + SPACE_TIMEOUT_RETRY_TTL - Duration::from_secs(1)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(store.fetch_timeout_remaining(GRP_INT, t0 + SPACE_TIMEOUT_RETRY_TTL), None);
+        assert!(!store.is_fetch_timed_out(GRP_INT, t0 + Duration::from_secs(1)));
     }
 }

@@ -5,6 +5,8 @@
 mod common;
 
 use std::collections::HashMap;
+use std::io::Write;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -17,7 +19,7 @@ use steve_plugin_openlark::driver::OpenLarkDriver;
 use steve_plugin_openlark::store;
 use tokio::sync::watch;
 
-use common::{GatewayState, MockGateway, PEER, SPACE_ID, SPACE_OC_ID};
+use common::{GatewayFault, GatewayState, MockGateway, PEER, SPACE_ID, SPACE_OC_ID};
 
 const GRP_INT: &str = "7312345678901234567";
 const GRP_OC: &str = "oc_a1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -689,6 +691,164 @@ async fn normal_fast_senders_resolve_directory_then_cached_roster() {
 
     let people_calls = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "people.batch").count();
     assert_eq!(people_calls, 1, "second unnamed message must hit CachedRoster without another people.batch");
+
+    let _ = stop_tx.send(true);
+}
+
+#[derive(Clone)]
+struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogWriter {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn captured_log_buffer() -> &'static Arc<Mutex<Vec<u8>>> {
+    static LOG_BUF: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    LOG_BUF.get_or_init(|| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let _ = tracing_subscriber::fmt()
+            .with_writer(SharedLogWriter(Arc::clone(&buf)))
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .try_init();
+        buf
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logs_staging_info_and_warn_chat_ids_without_message_text_or_names() {
+    let log_buf = captured_log_buffer();
+    let log_offset = log_buf.lock().unwrap().len();
+
+    let bg_chat = "7399900000000000001";
+    let direct_chat = "7399900000000000002";
+    let secret_body = "SECRET_MSG_BODY_NEVER_LOG";
+    let secret_sender = "SecretSenderAlice";
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::full();
+    state.chats.insert(
+        bg_chat.to_string(),
+        json!({
+            "id": bg_chat,
+            "oc": "oc_9990000000000001",
+            "kind": "group",
+            "name": "SecretGroupTitle",
+            "external": false,
+        }),
+    );
+    state.chats_get_delay = Some(Duration::from_millis(160));
+    state.chats_get_faults.push_back(GatewayFault { code: "upstream".into(), ..Default::default() });
+
+    let gw = MockGateway::start(state).await;
+    let mut settings = gw.settings(dir.path());
+    settings.timing.realtime_enrich_budget = Duration::from_millis(40);
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(settings, stop_rx);
+    let _ = driver.hello().await.unwrap();
+    gw.wait_for_subscribe_gen(0).await;
+    let (_sub, _rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+
+    // Message 1 exceeds realtime_enrich_budget and stages while background `chats.get` is in flight.
+    {
+        let mut st = gw.state.lock().await;
+        let ts = TimestampMs::now_utc().as_i64();
+        st.broadcast_change(json!({
+            "kind": "message",
+            "op": "upsert",
+            "chat": bg_chat,
+            "mine": false,
+            "at_ms": ts,
+            "message": {
+                "id": "m_obs_1",
+                "chat": bg_chat,
+                "sender": { "id": "u_obs_1", "name": secret_sender, "kind": "user" },
+                "created_ms": ts,
+                "content": { "type": "text", "text": secret_body }
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(85)).await;
+
+    // Second message in the same staged bucket must not emit the first-staged INFO log again.
+    {
+        let mut st = gw.state.lock().await;
+        let ts = TimestampMs::now_utc().as_i64();
+        st.broadcast_change(json!({
+            "kind": "message",
+            "op": "upsert",
+            "chat": bg_chat,
+            "mine": false,
+            "at_ms": ts,
+            "message": {
+                "id": "m_obs_2",
+                "chat": bg_chat,
+                "sender": { "id": "u_obs_1", "name": secret_sender, "kind": "user" },
+                "created_ms": ts,
+                "content": { "type": "text", "text": secret_body }
+            }
+        }));
+    }
+
+    // Wait for background `chats.get` fault to be observed.
+    tokio::time::sleep(Duration::from_millis(140)).await;
+
+    // On-demand `chats.get` failure on a separate unresolved chat must log `chat_id` on WARN.
+    {
+        let mut st = gw.state.lock().await;
+        st.chats_get_delay = None;
+        st.chats_get_faults.push_back(GatewayFault { code: "upstream".into(), ..Default::default() });
+    }
+    let err = driver.get_space(&RemoteSpaceId::from(direct_chat)).await.unwrap_err();
+    assert_ne!(format!("{err:?}"), "");
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let logs = String::from_utf8_lossy(&log_buf.lock().unwrap()[log_offset..]).into_owned();
+
+    let first_stage_lines: Vec<&str> = logs
+        .lines()
+        .filter(|l| {
+            l.contains("staged first inbound event for unresolved chat awaiting space id") && l.contains(bg_chat)
+        })
+        .collect();
+    assert_eq!(first_stage_lines.len(), 1, "expected exactly one INFO first-stage log: {logs}");
+    assert!(first_stage_lines[0].contains("INFO"), "expected INFO level: {logs}");
+
+    assert!(
+        logs.lines().any(|l| {
+            l.contains("WARN")
+                && l.contains("background chats.get failed; staging or retrying later")
+                && l.contains(&format!("chat_id={bg_chat}"))
+        }),
+        "missing chat_id on background chats.get failed WARN: {logs}"
+    );
+    assert!(
+        logs.lines().any(|l| {
+            l.contains("WARN")
+                && l.contains("chats.get failed; leaving chat mapping retryable")
+                && l.contains(&format!("chat_id={direct_chat}"))
+        }),
+        "missing chat_id on chats.get failed WARN: {logs}"
+    );
+    assert!(!logs.contains(secret_body), "message text leaked into logs: {logs}");
+    assert!(!logs.contains(secret_sender), "sender name leaked into logs: {logs}");
+    assert!(!logs.contains("SecretGroupTitle"), "chat name leaked into logs: {logs}");
 
     let _ = stop_tx.send(true);
 }
