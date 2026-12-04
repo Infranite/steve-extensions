@@ -4,7 +4,7 @@
     "en": "Steve extensions",
     "zh-CN": "Steve 官方插件库"
   },
-  "updated_at": 1796332816526,
+  "updated_at": 1796368004975,
   "plugins": [
     {
       "id": "openlark",
@@ -65,8 +65,55 @@
       ],
       "homepage": "https://github.com/Infranite/steve-extensions/tree/main/plugins/openlark",
       "revoke_hint": "openlark-gateway cred revoke <id>",
-      "latest": "0.3.0",
+      "latest": "0.3.1",
       "versions": [
+        {
+          "version": "0.3.1",
+          "released_at": 1796368004975,
+          "protocol": 2,
+          "entry": "bin/steve-plugin-openlark",
+          "changelog": "### Fixes\n\n- **openlark:** restore oc_ open chat id mapping for group spaces (#17)\n\n  Fixes Feishu group and topic-group conversation fragmentation in `openlark` by restoring shared `oc_` space ID mapping across all inbound events and outbound/history/member calls (while keeping 1:1 DMs on numeric gateway IDs), ensuring missing `oc` values remain retryable and omitted group names do not fall back to numeric IDs. Compatible standalone with existing Steve Hub (`channel.v2`) without waiting for Hub `0.24.2`.",
+          "config": [
+            {
+              "key": "gateway_url",
+              "label": {
+                "en": "Gateway address",
+                "zh-CN": "网关地址"
+              },
+              "hint": {
+                "en": "wss://… or https://…; ws:// and http:// only for a gateway on this machine",
+                "zh-CN": "wss://… 或 https://…；ws:// 和 http:// 只用于本机上的网关"
+              },
+              "secret": false,
+              "required": true
+            },
+            {
+              "key": "gateway_token",
+              "label": {
+                "en": "Gateway credential",
+                "zh-CN": "网关凭据"
+              },
+              "hint": {
+                "en": "Create with `openlark-gateway cred create`. Grant IM (`messages.*`, `chats.read`, `reactions.write`), `calendar.read`, and optional read scopes. Steve Hub permissions are separate.",
+                "zh-CN": "用 `openlark-gateway cred create` 创建。授予 IM、calendar.read 及所需只读域权限；Steve Hub 权限单独管理。"
+              },
+              "secret": true,
+              "required": true
+            }
+          ],
+          "artifacts": {
+            "aarch64-apple-darwin": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.3.1/openlark-0.3.1-aarch64-apple-darwin.tar.gz",
+              "sha256": "36da9072d2c3fc058df8d60997a6bd10bd978e8aee351489776d45a2ef2e284c",
+              "size_bytes": 4608252
+            },
+            "x86_64-unknown-linux-gnu": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.3.1/openlark-0.3.1-x86_64-unknown-linux-gnu.tar.gz",
+              "sha256": "700e4ae3979e5f325eebe0f7e8ef8bfe1e840eaf1f2c6521adcc45fd9ac5fff8",
+              "size_bytes": 5110589
+            }
+          }
+        },
         {
           "version": "0.3.0",
           "released_at": 1796332816526,
