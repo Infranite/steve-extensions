@@ -39,76 +39,179 @@ const MAX_URL_BYTES: usize = 2_048;
 const DEFAULT_LOCALE_ORDER: [&str; 3] = ["zh_cn", "en_us", "ja_jp"];
 const LARK_CALLBACK_PATH_FRAGMENT: &str = "/card/api/";
 
+fn is_markdown_divider_line(line: &str) -> bool {
+    let t = line.trim();
+    t.chars().count() >= 3 && t.chars().all(|c| matches!(c, '-' | '*' | '_' | '─' | '—'))
+}
+
 /// Returns `true` when `text` is a Lark legacy-client upgrade downgrade notice rather than real card copy.
 pub(crate) fn is_upgrade_stub(text: &str) -> bool {
-    let trimmed = text.trim().trim_matches(|c| matches!(c, '[' | ']' | '【' | '】'));
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.chars().count() > MAX_UPGRADE_STUB_CHARS {
+    let lines: Vec<&str> =
+        text.lines().map(str::trim).filter(|l| !l.is_empty() && !is_markdown_divider_line(l)).collect();
+    !lines.is_empty() && lines.iter().all(|line| is_single_line_upgrade_stub(line))
+}
+
+fn is_single_line_upgrade_stub(line: &str) -> bool {
+    const ZH_STUB_TARGETS: &[&str] = &[
+        "此消息",
+        "该消息",
+        "该条消息",
+        "这条消息",
+        "该卡片",
+        "此卡片",
+        "该张卡片",
+        "这张卡片",
+        "此内容",
+        "该内容",
+        "查看消息",
+        "查看卡片",
+        "查看内容",
+        "查看完整内容",
+        "查看该消息",
+        "查看此消息",
+        "查看该卡片",
+        "查看此卡片",
+        "查看此内容",
+        "查看该内容",
+    ];
+    let trimmed = line
+        .trim()
+        .trim_matches(|c| matches!(c, '[' | ']' | '【' | '】' | '(' | ')' | '（' | '）'))
+        .trim()
+        .trim_end_matches(['.', '!', '。', '！', '…', ',', '，', ';', '；'])
+        .trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_UPGRADE_STUB_CHARS {
         return false;
     }
-    let has_zh_target = trimmed.contains("此消息")
-        || trimmed.contains("该消息")
-        || trimmed.contains("该条消息")
-        || trimmed.contains("该卡片")
-        || trimmed.contains("此卡片")
-        || trimmed.contains("该张卡片")
-        || trimmed.contains("这条消息")
-        || trimmed.contains("这张卡片")
-        || trimmed.contains("查看消息")
-        || trimmed.contains("查看卡片")
-        || trimmed.contains("查看内容")
-        || trimmed.contains("查看完整内容")
-        || trimmed.contains("此内容")
-        || trimmed.contains("该内容")
-        || trimmed.contains("查看此")
-        || trimmed.contains("查看该");
-    let has_zh_prompt = (trimmed.contains("请升级") || trimmed.contains("请更新"))
-        && (trimmed.contains("客户端")
-            || trimmed.contains("最新版本")
-            || trimmed.contains("最新版")
-            || trimmed.contains("升级版本")
-            || trimmed.contains("升级飞书"))
-        && has_zh_target;
-    let has_zh_latest = (trimmed.contains("升级至最新")
-        || trimmed.contains("升级到最新")
-        || trimmed.contains("更新至最新")
-        || trimmed.contains("更新到最新"))
-        && has_zh_target;
-    if has_zh_prompt || has_zh_latest {
+
+    let ends_zh_target = |s: &str| ZH_STUB_TARGETS.iter().any(|t| s.ends_with(t));
+
+    // Chinese Form 1: imperative upgrade/update prompt mentioning Lark/client/version ending with stub target.
+    let zh_form1_prefix = ["请升级", "请更新", "升级至最新", "升级到最新", "更新至最新", "更新到最新"]
+        .iter()
+        .any(|p| trimmed.starts_with(p));
+    let zh_client_ref = trimmed.contains("客户端")
+        || trimmed.contains("最新版本")
+        || trimmed.contains("最新版")
+        || trimmed.contains("飞书")
+        || trimmed.to_ascii_lowercase().contains("lark");
+    if zh_form1_prefix && zh_client_ref && ends_zh_target(trimmed) {
         return true;
     }
-    if trimmed.contains("当前版本") && (trimmed.contains("不支持") || trimmed.contains("暂不支持")) && has_zh_target
-    {
-        return true;
+
+    // Chinese Form 2: current-version unsupported statement (+ optional imperative upgrade clause).
+    let zh_form2_prefix = ["当前版本", "您的当前版本", "该版本"].iter().any(|p| trimmed.starts_with(p));
+    if zh_form2_prefix && (trimmed.contains("不支持") || trimmed.contains("暂不支持")) {
+        let mut parts = trimmed.split(['，', ',', '。', '；', ';']).map(str::trim).filter(|s| !s.is_empty());
+        if let Some(first) = parts.next()
+            && ends_zh_target(first)
+            && parts.all(|p| {
+                p.starts_with("请升级") || p.starts_with("请更新") || p.starts_with("升级") || p.starts_with("更新")
+            })
+        {
+            return true;
+        }
     }
-    if trimmed.contains("最新バージョン")
+
+    // Japanese Forms 1 & 2.
+    if trimmed.starts_with("最新バージョン")
         && (trimmed.contains("アップグレード") || trimmed.contains("更新"))
-        && (trimmed.contains("このメッセージ")
-            || trimmed.contains("メッセージを表示")
-            || trimmed.contains("このカード")
-            || trimmed.contains("このコンテンツ")
-            || trimmed.contains("内容を表示"))
+        && [
+            "このメッセージを表示してください",
+            "メッセージを表示してください",
+            "このカードを表示してください",
+            "このコンテンツを表示してください",
+            "内容を表示してください",
+            "このメッセージを表示",
+            "このカードを表示",
+            "このコンテンツを表示",
+            "内容を表示",
+        ]
+        .iter()
+        .any(|t| trimmed.ends_with(t))
     {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let has_en_target = lower.contains("this message")
-        || lower.contains("this card")
-        || lower.contains("this content")
-        || lower.contains("the message")
-        || lower.contains("the card")
-        || lower.contains("the content")
-        || lower.contains("view content");
-    let has_en_upgrade = (lower.contains("upgrade") || lower.contains("update"))
-        && (lower.contains("latest version") || lower.contains("your app") || lower.contains("client"))
-        && has_en_target;
-    let has_en_unsupported = (lower.contains("not supported in the current version")
-        || lower.contains("not supported in current version"))
-        && has_en_target;
-    has_en_upgrade
-        || has_en_unsupported
-        || lower.contains("does not support this message")
-        || lower.contains("does not support this card")
-        || lower.contains("does not support this content")
+    if trimmed.starts_with("現在のバージョン")
+        && ["表示できません", "サポートされていません", "対応していません"].iter().any(|e| trimmed.ends_with(e))
+        && ["このメッセージ", "このカード", "このコンテンツ", "内容"].iter().any(|t| trimmed.contains(t))
+    {
+        return true;
+    }
+
+    let lower = trimmed.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+
+    // English Form 1: imperative upgrade prompt.
+    let en_form1_prefix =
+        ["please upgrade ", "please update ", "upgrade to ", "update to ", "upgrade your ", "update your "]
+            .iter()
+            .any(|p| lower.starts_with(p));
+    let en_client_ref = lower.contains("latest version")
+        || lower.contains("your app")
+        || lower.contains("your client")
+        || lower.contains("the client")
+        || lower.contains("lark")
+        || lower.contains("feishu");
+    let en_form1_suffix = [
+        "to view this message",
+        "to view this card",
+        "to view this content",
+        "to view the message",
+        "to view the card",
+        "to view the content",
+        "to view content",
+        "to view full content",
+        "to view the full content",
+        "to see this message",
+        "to see this card",
+        "to see this content",
+    ]
+    .iter()
+    .any(|s| lower.ends_with(s));
+    if en_form1_prefix && en_client_ref && en_form1_suffix {
+        return true;
+    }
+
+    // English Form 2: client/version does not support viewing this message/card/content.
+    let en_form2_prefix =
+        ["the current version ", "current version ", "your current version ", "your app ", "your client "]
+            .iter()
+            .any(|p| lower.starts_with(p));
+    if en_form2_prefix && (lower.contains("does not support") || lower.contains("doesn't support")) {
+        let mut parts = lower.split([',', '.', ';']).map(str::trim).filter(|s| !s.is_empty());
+        if let Some(first) = parts.next()
+            && [
+                "this message",
+                "this card",
+                "this content",
+                "viewing this message",
+                "viewing this card",
+                "viewing this content",
+                "viewing content",
+                "viewing the content",
+                "viewing this interactive card",
+            ]
+            .iter()
+            .any(|t| first.ends_with(t))
+            && parts.all(|p| p.starts_with("please upgrade") || p.starts_with("please update"))
+        {
+            return true;
+        }
+    }
+
+    // English Form 3: this message/card/content is not supported in the current version.
+    if ["this message ", "this card ", "this content "].iter().any(|p| lower.starts_with(p)) {
+        let mut parts = lower.split([',', '.', ';']).map(str::trim).filter(|s| !s.is_empty());
+        if let Some(first) = parts.next()
+            && (first.ends_with("not supported in the current version")
+                || first.ends_with("not supported in current version"))
+            && parts.all(|p| p.starts_with("please upgrade") || p.starts_with("please update"))
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn is_forbidden_or_stub(s: &str) -> bool {
@@ -451,31 +554,96 @@ fn find_ascii_tag_close(s: &str, tag_name: &str) -> Option<(usize, usize)> {
     None
 }
 
-fn find_attr_value(attrs: &str, keys: &[&str]) -> Option<String> {
-    for key in keys {
-        for quote in ['"', '\''] {
-            let pat = format!("{key}={quote}");
-            if let Some(pos) = attrs.find(&pat) {
-                let start = pos + pat.len();
-                if let Some(end) = attrs[start..].find(quote) {
-                    let val = attrs[start..start + end].trim();
-                    if !val.is_empty() {
-                        return Some(val.to_string());
+fn parse_tag_attrs(attrs: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let len = attrs.len();
+    while pos < len {
+        // Skip whitespace and self-closing slashes before the next attribute name.
+        while pos < len {
+            let ch = attrs[pos..].chars().next().expect("pos < len");
+            if ch.is_ascii_whitespace() || ch == '/' {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if pos >= len {
+            break;
+        }
+        let name_start = pos;
+        while pos < len {
+            let ch = attrs[pos..].chars().next().expect("pos < len");
+            if ch.is_ascii_whitespace() || ch == '=' || ch == '/' || ch == '>' {
+                break;
+            }
+            pos += ch.len_utf8();
+        }
+        let name = &attrs[name_start..pos];
+        if name.is_empty() {
+            if let Some(ch) = attrs[pos..].chars().next() {
+                pos += ch.len_utf8();
+            }
+            continue;
+        }
+        while pos < len {
+            let ch = attrs[pos..].chars().next().expect("pos < len");
+            if ch.is_ascii_whitespace() {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let mut val = "";
+        if pos < len && attrs[pos..].starts_with('=') {
+            pos += 1;
+            while pos < len {
+                let ch = attrs[pos..].chars().next().expect("pos < len");
+                if ch.is_ascii_whitespace() {
+                    pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if pos < len {
+                let first = attrs[pos..].chars().next().expect("pos < len");
+                if first == '"' || first == '\'' {
+                    pos += 1;
+                    let val_start = pos;
+                    while pos < len {
+                        let ch = attrs[pos..].chars().next().expect("pos < len");
+                        if ch == first {
+                            break;
+                        }
+                        pos += ch.len_utf8();
                     }
+                    val = attrs[val_start..pos].trim();
+                    if pos < len && attrs[pos..].starts_with(first) {
+                        pos += 1;
+                    }
+                } else {
+                    let val_start = pos;
+                    while pos < len {
+                        let ch = attrs[pos..].chars().next().expect("pos < len");
+                        if ch.is_ascii_whitespace() || ch == '/' || ch == '>' {
+                            break;
+                        }
+                        pos += ch.len_utf8();
+                    }
+                    val = attrs[val_start..pos].trim();
                 }
             }
         }
-        // Also accept unquoted attributes (e.g., `<at id=ou_123></at>`).
-        let pat = format!("{key}=");
-        if let Some(pos) = attrs.find(&pat) {
-            let after = attrs[pos + pat.len()..].trim_start();
-            if !after.starts_with('"') && !after.starts_with('\'') {
-                let end = after.find(|c: char| c.is_whitespace() || c == '/' || c == '>').unwrap_or(after.len());
-                let val = after[..end].trim();
-                if !val.is_empty() {
-                    return Some(val.to_string());
-                }
-            }
+        out.push((name, val));
+    }
+    out
+}
+
+fn find_attr_value(attrs: &str, keys: &[&str]) -> Option<String> {
+    let parsed = parse_tag_attrs(attrs);
+    for key in keys {
+        if let Some((_, val)) = parsed.iter().find(|(name, val)| name.eq_ignore_ascii_case(key) && !val.is_empty()) {
+            return Some((*val).to_string());
         }
     }
     None
@@ -1227,6 +1395,9 @@ impl<'a> CardBuilder<'a> {
     fn handle_column_set(&mut self, p: &Value, depth: usize) {
         let cols = p.get("columns").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
         let mut parsed_cols: Vec<CardBuilder<'a>> = Vec::new();
+        let mut running_assets = self.used_assets.clone();
+        let mut running_action_keys = self.used_action_keys.clone();
+        let mut running_attachments = self.attachment_count;
 
         for col in cols {
             let cp = props_of(col);
@@ -1235,18 +1406,24 @@ impl<'a> CardBuilder<'a> {
                 continue;
             }
             let mut sub = CardBuilder::new(self.content, self.mentions, self.self_id);
-            sub.used_assets = self.used_assets.clone();
+            sub.used_assets = std::mem::take(&mut running_assets);
+            sub.used_action_keys = std::mem::take(&mut running_action_keys);
             sub.action_seq = self.action_seq;
-            sub.attachment_count = self.attachment_count;
+            sub.attachment_count = running_attachments;
             sub.block_budget = self.block_budget;
             sub.walk_elements(sub_elems, depth + 1);
             self.action_seq = sub.action_seq;
+            running_assets = std::mem::take(&mut sub.used_assets);
+            running_action_keys = std::mem::take(&mut sub.used_action_keys);
+            running_attachments = sub.attachment_count;
             if sub.body.is_empty() && sub.fields.is_empty() && sub.actions.is_empty() {
                 self.had_downgrade_stub |= sub.had_downgrade_stub;
                 continue;
             }
             parsed_cols.push(sub);
         }
+        self.used_assets = running_assets;
+        self.used_action_keys = running_action_keys;
 
         if parsed_cols.is_empty() {
             return;
@@ -1258,7 +1435,6 @@ impl<'a> CardBuilder<'a> {
                 for act in col.actions {
                     self.push_action(act);
                 }
-                self.used_action_keys.extend(col.used_action_keys);
             }
             return;
         }
@@ -1278,17 +1454,11 @@ impl<'a> CardBuilder<'a> {
                 for (label, value) in kv_pairs {
                     self.push_field(label, value, true);
                 }
-                for col in parsed_cols {
-                    self.used_action_keys.extend(col.used_action_keys);
-                    self.used_assets.extend(col.used_assets);
-                }
                 return;
             }
         }
 
         for col in parsed_cols {
-            self.used_assets.extend(col.used_assets);
-            self.used_action_keys.extend(col.used_action_keys);
             self.had_downgrade_stub |= col.had_downgrade_stub;
             self.push_body_blocks(col.body);
             for f in col.fields {
@@ -1367,6 +1537,12 @@ impl<'a> CardBuilder<'a> {
             } else {
                 self.push_body_blocks(sub.body);
             }
+        }
+        for f in sub.fields {
+            self.push_field(f.label, f.value, f.short);
+        }
+        for act in sub.actions {
+            self.push_action(act);
         }
     }
 
@@ -2398,5 +2574,115 @@ mod tests {
         };
         let mc_adv = map_card_content(&adv, &[], "u_self", None, None);
         assert_eq!(mc_adv.validate(), Ok(()));
+    }
+
+    #[test]
+    fn blockquote_preserves_nested_fields_and_actions_p1() {
+        let doc = Content {
+            kind: "card".into(),
+            raw: Some(json!({
+                "schema": "2.0",
+                "body": {
+                    "elements": [{
+                        "tag": "blockquote",
+                        "elements": [
+                            {
+                                "tag": "div",
+                                "text": { "tag": "plain_text", "content": "Quoted body" },
+                                "fields": [
+                                    { "is_short": true, "text": { "tag": "lark_md", "content": "**Owner**\nAlice" } }
+                                ]
+                            },
+                            {
+                                "tag": "button",
+                                "text": { "tag": "plain_text", "content": "Approve" },
+                                "url": "https://example.invalid/approve"
+                            }
+                        ]
+                    }]
+                }
+            })),
+            ..Default::default()
+        };
+        let mc = map_card_content(&doc, &[], "u_self", None, None);
+        assert_eq!(mc.validate(), Ok(()));
+        let ContentBlock::Card { card } = &mc.blocks[0] else { panic!() };
+        assert_eq!(card.fields.len(), 1);
+        assert_eq!(card.fields[0].label, "Owner");
+        assert_eq!(card.fields[0].value, "Alice");
+        assert_eq!(card.actions.len(), 1);
+        assert!(
+            matches!(&card.actions[0], CardAction::Link { label, url } if label == "Approve" && url == "https://example.invalid/approve")
+        );
+    }
+
+    #[test]
+    fn column_set_deduplicates_shared_assets_across_columns_p2() {
+        let doc = Content {
+            kind: "card".into(),
+            attachments: vec![GwAttachment {
+                kind: "image".into(),
+                media: "media_shared_1".into(),
+                key: Some("img_shared_1".into()),
+                name: Some("diagram.png".into()),
+                mime: Some("image/png".into()),
+                size: Some(1234),
+                width: None,
+                height: None,
+            }],
+            raw: Some(json!({
+                "schema": "2.0",
+                "body": {
+                    "elements": [{
+                        "tag": "column_set",
+                        "columns": [
+                            { "tag": "column", "elements": [{ "tag": "img", "img_key": "img_shared_1" }] },
+                            { "tag": "column", "elements": [{ "tag": "img", "img_key": "img_shared_1" }] }
+                        ]
+                    }]
+                }
+            })),
+            ..Default::default()
+        };
+        let mc = map_card_content(&doc, &[], "u_self", None, None);
+        assert_eq!(mc.validate(), Ok(()));
+        let ContentBlock::Card { card } = &mc.blocks[0] else { panic!() };
+        let att_count = card.body.iter().filter(|b| matches!(b, ContentBlock::Attachment { .. })).count();
+        assert_eq!(att_count, 1, "shared image across columns must emit only one Attachment block");
+    }
+
+    #[test]
+    fn find_attr_value_respects_case_whitespace_and_token_boundaries_p3() {
+        assert_eq!(find_attr_value(r#"ios_url="https://bad""#, &["url", "href"]), None);
+        assert_eq!(find_attr_value(r#"data-id="wrong""#, &["id"]), None);
+        assert_eq!(
+            find_attr_value(r#"HREF="https://a.invalid" url='https://b.invalid'"#, &["url", "href"]).as_deref(),
+            Some("https://b.invalid")
+        );
+        assert_eq!(find_attr_value(r#"URL = 'https://c.invalid'"#, &["url"]).as_deref(), Some("https://c.invalid"));
+        assert_eq!(find_attr_value(r#"disabled ID=ou_123"#, &["id"]).as_deref(), Some("ou_123"));
+    }
+
+    #[test]
+    fn upgrade_stub_detector_matches_tightened_contract_p4() {
+        for stub in [
+            "请升级至最新版本客户端查看此消息",
+            "请升级至最新版本客户端，以查看内容",
+            "请升级至最新版本客户端，以查看内容\n---",
+            "The current version does not support viewing this content",
+        ] {
+            assert!(is_upgrade_stub(stub), "should detect stub: {stub}");
+        }
+        for real in [
+            "App 已升级到最新版本，点击查看内容变更",
+            "SDK 已更新至最新版本，请查看内容说明",
+            "请更新至最新版本以查看此工单",
+            "Please update your app to review the content policy",
+            "Please upgrade the client to the latest version and check the contents of release notes",
+            "Alert: please update client to latest version to inspect the content pipeline",
+            "---",
+        ] {
+            assert!(!is_upgrade_stub(real), "must not misclassify real content: {real}");
+        }
     }
 }
