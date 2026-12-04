@@ -5,7 +5,7 @@
 //! whose `oc_` ID is temporarily unavailable stay in bounded in-memory TTL caches so a missing `oc`
 //! is never permanently pinned to a numeric ID on disk.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,8 +86,6 @@ struct ChatMapState {
     oc_misses: HashMap<String, Instant>,
     /// In-memory cooldown (`internal_id -> recorded_at`) after `chats.get` timed out on the realtime path. Never persisted.
     fetch_timeouts: HashMap<String, Instant>,
-    /// In-flight background `chats.get` tasks warming space metadata off the feeder path.
-    bg_fetches: HashSet<String>,
 }
 
 /// Thread-safe, bounded store for `gateway_chat_id <-> oc_...` translation and persistence.
@@ -170,25 +168,6 @@ impl ChatMapStore {
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         insert_transient(&mut st.fetch_timeouts, internal_id.to_string(), now, SPACE_TIMEOUT_RETRY_TTL);
-    }
-
-    /// Reserves a single-flight background `chats.get` slot if not already running and under cap.
-    pub fn try_begin_bg_fetch(&self, internal_id: &str) -> bool {
-        if !is_valid_opaque_id(internal_id) {
-            return false;
-        }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.bg_fetches.contains(internal_id) || st.bg_fetches.len() >= BG_CHAT_FETCH_INFLIGHT_MAX {
-            return false;
-        }
-        st.bg_fetches.insert(internal_id.to_string());
-        true
-    }
-
-    /// Releases the background `chats.get` slot for `internal_id`.
-    pub fn finish_bg_fetch(&self, internal_id: &str) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.bg_fetches.remove(internal_id);
     }
 
     /// Looks up the external `RemoteSpaceId` for an internal gateway chat ID.
@@ -486,11 +465,5 @@ mod tests {
         store.record_fetch_timeout(TOP_INT, t0);
         assert!(store.is_fetch_timed_out(TOP_INT, t0 + SPACE_TIMEOUT_RETRY_TTL - Duration::from_millis(1)));
         assert!(!store.is_fetch_timed_out(TOP_INT, t0 + SPACE_TIMEOUT_RETRY_TTL));
-
-        // Background fetch dedup.
-        assert!(store.try_begin_bg_fetch(TOP_INT));
-        assert!(!store.try_begin_bg_fetch(TOP_INT));
-        store.finish_bg_fetch(TOP_INT);
-        assert!(store.try_begin_bg_fetch(TOP_INT));
     }
 }
