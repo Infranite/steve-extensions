@@ -695,6 +695,47 @@ async fn normal_fast_senders_resolve_directory_then_cached_roster() {
     let _ = stop_tx.send(true);
 }
 
+#[tokio::test]
+async fn directory_sender_lookup_backfills_missing_avatar_and_asset_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::full();
+    state.org_people.insert(
+        "u_avatar_dir".to_string(),
+        json!({
+            "id": "u_avatar_dir",
+            "name": "Dir Avatar",
+            "kind": "user",
+            "avatar_url": "https://s16-imfile-sg.feishucdn.com/static-resource/v1/v3_synthetic_dir~",
+            "avatar_ref": "a.u.u_avatar_dir.dGVzdA"
+        }),
+    );
+
+    let gw = MockGateway::start(state).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let _ = driver.hello().await.unwrap();
+    gw.wait_for_subscribe_gen(0).await;
+    let (_sub, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+
+    {
+        let mut st = gw.state.lock().await;
+        push_msg(&mut st, SPACE_ID, "m_av_1", "u_avatar_dir", None);
+    }
+    let delivered = recv_n_messages(&driver, &mut rx, 1, Duration::from_secs(2)).await;
+    assert_eq!(delivered[0].1.sender.display_name.as_deref(), Some("Dir Avatar"));
+    assert_eq!(delivered[0].1.sender.name_source, Some(NameResolutionSource::Directory));
+    assert_eq!(
+        delivered[0].1.sender.avatar_url.as_deref(),
+        Some("https://s16-imfile-sg.feishucdn.com/static-resource/v1/v3_synthetic_dir~")
+    );
+    assert_eq!(delivered[0].1.sender.avatar_asset_id.as_ref().map(|a| a.as_str()), Some("a.u.u_avatar_dir.dGVzdA"));
+
+    let people_calls = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "people.batch").count();
+    assert_eq!(people_calls, 1);
+
+    let _ = stop_tx.send(true);
+}
+
 #[derive(Clone)]
 struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
 
