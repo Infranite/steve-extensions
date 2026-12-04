@@ -806,14 +806,25 @@ struct OwnedInflightGuard<T> {
     map: Arc<InflightMap<T>>,
     key: String,
     notify: Option<Arc<Notify>>,
+    slot_released: bool,
+}
+
+impl<T> OwnedInflightGuard<T> {
+    /// Removes the single-flight entry once the RPC response is committed to memory so
+    /// subsequent refresh triggers issue a fresh RPC instead of coalescing onto a completed
+    /// response while it waits on disk persistence. `Drop` still fires `notify`.
+    fn release_slot(&mut self) {
+        if !self.slot_released {
+            self.slot_released = true;
+            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&self.key);
+        }
+    }
 }
 
 impl<T> Drop for OwnedInflightGuard<T> {
     fn drop(&mut self) {
-        {
-            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-            map.remove(&self.key);
-        }
+        self.release_slot();
         if let Some(notify) = &self.notify {
             notify.notify_one();
         }
@@ -851,7 +862,10 @@ fn acquire_flight_slot_arc<T: Clone>(
     }
     let (tx, rx) = watch::channel(None);
     guard.insert(key.to_string(), rx);
-    FlightSlotArc::Leader { tx, guard: OwnedInflightGuard { map: Arc::clone(map), key: key.to_string(), notify } }
+    FlightSlotArc::Leader {
+        tx,
+        guard: OwnedInflightGuard { map: Arc::clone(map), key: key.to_string(), notify, slot_released: false },
+    }
 }
 
 /// Lookback window (7 days in ms) used by Tier 4b `@mention` sender-name scan.
@@ -2125,6 +2139,7 @@ impl OpenLarkDriver {
             actor_origin,
             dedup_key,
             content_map_ms,
+            enrich_deadline: deadline,
         };
         match resolution {
             RealtimeSpaceResolution::Ready(ext_id) => {
@@ -2370,7 +2385,10 @@ impl OpenLarkDriver {
         ext_space_id: &str,
         events: VecDeque<PendingChatEvent>,
     ) -> Option<Option<SpaceMetadata>> {
-        let flush_deadline = Instant::now() + self.settings.timing.realtime_enrich_budget;
+        // Honor each staged message's original feeder enrichment deadline so waiting on a slow
+        // `chats.get` / `chats.json` persist never grants a second full realtime budget on flush,
+        // while still capping any flush batch to one `realtime_enrich_budget` from flush start.
+        let flush_cap = Instant::now() + self.settings.timing.realtime_enrich_budget;
         // Snapshot any newly refreshed `space_cache` entry before earlier `SpaceLeft` events clear it.
         let refreshed_entry = self.space_cache.lock().await.get(chat_id).cloned();
         let mut last_space_meta: Option<Option<SpaceMetadata>> = None;
@@ -2404,10 +2422,11 @@ impl OpenLarkDriver {
                         .await;
                 }
                 PendingChatEventKind::MessageUpsert(upsert) => {
+                    let enrich_deadline = upsert.enrich_deadline.min(flush_cap);
                     self.emit_message_upsert(
                         *upsert,
                         ext_space_id.to_string(),
-                        flush_deadline,
+                        enrich_deadline,
                         ev.feeder_entered_ms,
                         space_lookup_ms,
                     )
@@ -3866,7 +3885,7 @@ impl OpenLarkDriver {
                 };
                 return Err(ChannelError::capability_unsupported(CapabilityKey::Audience, reason));
             }
-            let (tx, guard) = match acquire_flight_slot_arc(
+            let (tx, mut guard) = match acquire_flight_slot_arc(
                 &self.inflight_chats,
                 internal_id,
                 None,
@@ -3885,11 +3904,18 @@ impl OpenLarkDriver {
             let res = match self.link.call::<Chat>("chats.get", json!({ "chat": internal_id })).await {
                 Ok(chat) => {
                     let recorded_at = Instant::now();
-                    let (ext_id, changed) = self.chat_map.record_chat(&chat, recorded_at);
+                    let (ext_id, changed, meta) = record_and_cache_space_meta_into(
+                        &self.space_cache,
+                        &self.chat_map,
+                        internal_id,
+                        &chat,
+                        recorded_at,
+                        Some(&mut guard),
+                    )
+                    .await;
                     if changed {
                         self.chat_map.persist().await;
                     }
-                    let meta = self.cache_space_meta(internal_id, &chat, &ext_id, recorded_at).await;
                     tracing::debug!(
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         kind = %chat.kind,
@@ -3956,7 +3982,7 @@ impl OpenLarkDriver {
         let internal_owned = internal_id.to_string();
 
         tokio::spawn(async move {
-            let guard = guard;
+            let mut guard = guard;
             let _permit = tokio::select! {
                 biased;
                 () = wait_for_stop(&mut stop_rx) => return,
@@ -3977,13 +4003,18 @@ impl OpenLarkDriver {
             let res = match outcome {
                 Ok(Ok(chat)) => {
                     let recorded_at = Instant::now();
-                    let (ext_id, changed) = chat_map.record_chat(&chat, recorded_at);
+                    let (ext_id, changed, meta) = record_and_cache_space_meta_into(
+                        &space_cache,
+                        &chat_map,
+                        &internal_owned,
+                        &chat,
+                        recorded_at,
+                        Some(&mut guard),
+                    )
+                    .await;
                     if changed {
                         chat_map.persist().await;
                     }
-                    let meta =
-                        cache_space_meta_into(&space_cache, &chat_map, &internal_owned, &chat, &ext_id, recorded_at)
-                            .await;
                     tracing::debug!(
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         kind = %chat.kind,
@@ -4148,11 +4179,18 @@ impl OpenLarkDriver {
                         ))
                     } else {
                         let recorded_at = Instant::now();
-                        let (ext_id, changed) = self.chat_map.record_chat(&chat, recorded_at);
+                        let (_ext_id, changed, _) = record_and_cache_space_meta_into(
+                            &self.space_cache,
+                            &self.chat_map,
+                            &chat.id,
+                            &chat,
+                            recorded_at,
+                            None,
+                        )
+                        .await;
                         if changed {
                             self.chat_map.persist().await;
                         }
-                        self.cache_space_meta(&chat.id, &chat, &ext_id, recorded_at).await;
                         self.chat_ready_notify.notify_one();
                         tracing::debug!(
                             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -6396,6 +6434,7 @@ struct PendingMessageUpsert {
     actor_origin: ActorOrigin,
     dedup_key: String,
     content_map_ms: u64,
+    enrich_deadline: Instant,
 }
 
 enum PendingChatEventKind {
@@ -6916,8 +6955,8 @@ fn classify_space_change(prev: Option<&SpaceMetadata>, next: &SpaceMetadata) -> 
     }
 }
 
-async fn cache_space_meta_into(
-    space_cache: &Mutex<HashMap<String, SpaceCacheEntry>>,
+fn insert_space_cache_locked(
+    cache: &mut HashMap<String, SpaceCacheEntry>,
     chat_map: &ChatMapStore,
     internal_id: &str,
     chat: &Chat,
@@ -6930,7 +6969,6 @@ async fn cache_space_meta_into(
     } else {
         chat_map.oc_miss_retry_ttl()
     };
-    let mut cache = space_cache.lock().await;
     if cache.len() >= SPACE_CACHE_MAX_ENTRIES && !cache.contains_key(internal_id) {
         cache.retain(|_, v| now < v.expires_at);
         if cache.len() >= SPACE_CACHE_MAX_ENTRIES
@@ -6942,6 +6980,42 @@ async fn cache_space_meta_into(
     let version = SPACE_CACHE_VERSION_SEQ.fetch_add(1, Ordering::Relaxed);
     cache.insert(internal_id.to_string(), SpaceCacheEntry { meta: meta.clone(), expires_at: now + ttl, version });
     meta
+}
+
+async fn cache_space_meta_into(
+    space_cache: &Mutex<HashMap<String, SpaceCacheEntry>>,
+    chat_map: &ChatMapStore,
+    internal_id: &str,
+    chat: &Chat,
+    ext_id: &str,
+    now: Instant,
+) -> SpaceMetadata {
+    let mut cache = space_cache.lock().await;
+    insert_space_cache_locked(&mut cache, chat_map, internal_id, chat, ext_id, now)
+}
+
+/// Records `chat` in `chat_map`, publishes its `space_cache` entry, and (when provided)
+/// releases its single-flight `inflight_chats` slot under a single `space_cache` lock
+/// acquisition before any disk `persist().await`.
+///
+/// Lock order: `space_cache` -> `chat_map.state` (leaf) and `inflight_chats` (leaf).
+/// Readers that observe a new `chat_map` mapping and then lock `space_cache` are guaranteed
+/// to see both the corresponding `SpaceMetadata` and a cleared stale flight slot.
+async fn record_and_cache_space_meta_into(
+    space_cache: &Mutex<HashMap<String, SpaceCacheEntry>>,
+    chat_map: &ChatMapStore,
+    internal_id: &str,
+    chat: &Chat,
+    now: Instant,
+    inflight_guard: Option<&mut OwnedInflightGuard<SpaceMetadata>>,
+) -> (String, bool, SpaceMetadata) {
+    let mut cache = space_cache.lock().await;
+    let (ext_id, changed) = chat_map.record_chat(chat, now);
+    let meta = insert_space_cache_locked(&mut cache, chat_map, internal_id, chat, &ext_id, now);
+    if let Some(guard) = inflight_guard {
+        guard.release_slot();
+    }
+    (ext_id, changed, meta)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7085,6 +7159,7 @@ mod tests {
                 actor_origin: ActorOrigin::Peer,
                 dedup_key: format!("{chat}\0{msg_id}"),
                 content_map_ms: 0,
+                enrich_deadline: staged_at,
             })),
             occurred_at: TimestampMs::new(occurred_ms),
             feeder_entered_ms: occurred_ms,
@@ -7611,5 +7686,70 @@ mod tests {
             WorkerPick::Idle { .. }
         ));
         assert_eq!(st.metrics.cooldown_deferred, 1);
+    }
+
+    #[tokio::test]
+    async fn record_and_cache_space_meta_populates_space_cache_and_releases_flight_before_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat_map = crate::chat_map::ChatMapStore::open(dir.path());
+        let space_cache = Mutex::new(HashMap::new());
+        let inflight: Arc<InflightMap<SpaceMetadata>> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let notify = Arc::new(Notify::new());
+
+        let mut guard1 = match acquire_flight_slot_arc(&inflight, "7200999", Some(4), Some(Arc::clone(&notify))) {
+            FlightSlotArc::Leader { guard, .. } => guard,
+            FlightSlotArc::Waiter(_) | FlightSlotArc::Full => panic!("expected Leader slot"),
+        };
+
+        let chat = Chat {
+            id: "7200999".to_string(),
+            oc: Some("oc_atomic_999".to_string()),
+            kind: "group".to_string(),
+            name: Some("Atomic Group".to_string()),
+            external: Some(false),
+            member_count: None,
+            bot_count: None,
+            owner_id: None,
+            avatar_url: None,
+            avatar_key: None,
+            avatar_ref: None,
+        };
+        let now = Instant::now();
+        let (ext_id, changed, meta) =
+            record_and_cache_space_meta_into(&space_cache, &chat_map, "7200999", &chat, now, Some(&mut guard1)).await;
+
+        assert!(changed);
+        assert_eq!(ext_id, "oc_atomic_999");
+        assert_eq!(meta.space_id.as_str(), "oc_atomic_999");
+        assert_eq!(chat_map.lookup_external("7200999", now), InternalLookup::Hit("oc_atomic_999".to_string()));
+        {
+            let cache = space_cache.lock().await;
+            let entry = cache.get("7200999").expect("space_cache entry populated before persist");
+            assert_eq!(entry.meta.space_id.as_str(), "oc_atomic_999");
+            assert!(entry.version > 0);
+        }
+        assert!(!inflight.lock().unwrap().contains_key("7200999"), "inflight slot must be released before persist");
+        assert!(
+            !dir.path().join(crate::chat_map::CHAT_MAP_FILE).exists(),
+            "in-memory atomic publication must happen before any disk persist"
+        );
+
+        let guard2 = match acquire_flight_slot_arc(&inflight, "7200999", Some(4), Some(Arc::clone(&notify))) {
+            FlightSlotArc::Leader { guard, .. } => guard,
+            FlightSlotArc::Waiter(_) | FlightSlotArc::Full => {
+                panic!("subsequent trigger after release_slot must acquire a fresh Leader slot")
+            }
+        };
+
+        let notified = notify.notified();
+        drop(guard1);
+        tokio::time::timeout(Duration::from_secs(1), notified).await.expect("guard1 drop must still fire notify");
+        assert!(
+            inflight.lock().unwrap().contains_key("7200999"),
+            "dropping released guard1 must not clobber guard2's newer flight slot"
+        );
+
+        drop(guard2);
+        assert!(!inflight.lock().unwrap().contains_key("7200999"));
     }
 }

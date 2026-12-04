@@ -1412,3 +1412,97 @@ async fn failed_bare_chat_upsert_preserves_space_cache_metadata() {
 
     let _ = stop_tx.send(true);
 }
+
+#[tokio::test]
+async fn staged_message_flush_does_not_reset_expired_realtime_enrich_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::full();
+    state.chats.insert(
+        GRP_INT.to_string(),
+        json!({
+            "id": GRP_INT,
+            "oc": GRP_OC,
+            "kind": "group",
+            "name": "Staged Budget Group",
+            "external": false,
+        }),
+    );
+    state.org_people.insert(
+        "u_staged_dir".to_string(),
+        json!({
+            "id": "u_staged_dir",
+            "name": "Staged Dir User",
+            "kind": "user",
+        }),
+    );
+    // `chats.get` (240 ms) exceeds the 120 ms realtime budget, staging `m_staged_1`.
+    // When flushed after `chats.get` finishes, its original deadline is already exhausted;
+    // a fast 40 ms `people.batch` would only resolve `Directory` if flush reset the budget.
+    state.chats_get_delay = Some(Duration::from_millis(240));
+    state.rpc_delays.insert("people.batch".to_string(), Duration::from_millis(40));
+
+    let gw = MockGateway::start(state).await;
+    let mut settings = gw.settings(dir.path());
+    settings.timing.realtime_enrich_budget = Duration::from_millis(120);
+    settings.timing.sender_miss_ttl = Duration::from_secs(60);
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(settings, stop_rx);
+    let _ = driver.hello().await.unwrap();
+    gw.wait_for_subscribe_gen(0).await;
+    let (_sub, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+
+    {
+        let mut st = gw.state.lock().await;
+        push_msg(&mut st, GRP_INT, "m_staged_1", "u_staged_dir", None);
+    }
+
+    let got1 = recv_n_messages(&driver, &mut rx, 1, Duration::from_secs(2)).await;
+    assert_eq!(got1[0].1.locator.space_id.as_str(), GRP_OC);
+    assert_eq!(got1[0].1.sender.name_source, Some(NameResolutionSource::Unresolved));
+    assert_eq!(got1[0].1.sender.display_name, None);
+
+    // Wait via bounded poll for background `people.batch` warmup to finish and warm NameBook.
+    let wait_start = Instant::now();
+    loop {
+        if gw.state.lock().await.rpc_calls.iter().any(|(m, _)| m == "people.batch") {
+            break;
+        }
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(2),
+            "timed out waiting for background people.batch completion"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let probe_start = Instant::now();
+    let mut probe_idx = 0usize;
+    loop {
+        let msg_id = format!("m_staged_probe_{probe_idx}");
+        probe_idx += 1;
+        {
+            let mut st = gw.state.lock().await;
+            push_msg(&mut st, GRP_INT, &msg_id, "u_staged_dir", None);
+        }
+        let got = recv_n_messages(&driver, &mut rx, 1, Duration::from_secs(1)).await;
+        assert_ne!(
+            got[0].1.sender.name_source,
+            Some(NameResolutionSource::Directory),
+            "probe must resolve via CachedRoster rather than issuing another realtime Directory lookup"
+        );
+        if got[0].1.sender.name_source == Some(NameResolutionSource::CachedRoster) {
+            assert_eq!(got[0].1.sender.display_name.as_deref(), Some("Staged Dir User"));
+            break;
+        }
+        assert!(
+            probe_start.elapsed() < Duration::from_secs(2),
+            "timed out waiting for CachedRoster sender name after background warmup"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let people_started = gw.state.lock().await.rpc_started.iter().filter(|(m, _)| m == "people.batch").count();
+    assert_eq!(people_started, 1, "expected only one background people.batch call");
+
+    let _ = stop_tx.send(true);
+}
