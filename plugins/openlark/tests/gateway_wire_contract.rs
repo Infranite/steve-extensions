@@ -1954,3 +1954,74 @@ async fn directory_filters_cross_tenant_records_for_b9_isolation() {
 
     let _ = stop_tx.send(true);
 }
+
+#[tokio::test]
+async fn search_messages_filters_system_hits_with_and_without_hydration() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::full()).await;
+    {
+        let mut st = gw.state.lock().await;
+        st.messages.insert(
+            "7200000000000000301".to_string(),
+            json!({
+                "id": "7200000000000000301",
+                "chat": SPACE_ID,
+                "sender": { "id": "0", "name": "系统消息" },
+                "created_ms": 1_730_000_050_000_i64,
+                "content": {
+                    "type": "other",
+                    "lark_type": "system",
+                    "text": "system hit needle",
+                    "summary": "[system message]"
+                }
+            }),
+        );
+        st.messages.insert(
+            "7200000000000000302".to_string(),
+            json!({
+                "id": "7200000000000000302",
+                "chat": SPACE_ID,
+                "sender": { "id": PEER, "kind": "user", "name": "Peer User" },
+                "created_ms": 1_730_000_051_000_i64,
+                "content": {
+                    "type": "text",
+                    "text": "human hit needle"
+                }
+            }),
+        );
+    }
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let _hello = driver.hello().await.unwrap();
+
+    let req = || steve_channel_api::SearchReq {
+        query: "hit needle".into(),
+        space_id: Some(SPACE_ID.into()),
+        sender: None,
+        from_ms: None,
+        to_ms: None,
+        limit: 10,
+        page_token: None,
+    };
+
+    // 1. With hydration succeeding, `messages.get` + `is_system_message` filters the system hit.
+    let hydrated = driver.search_messages(req()).await.unwrap();
+    assert_eq!(hydrated.messages.len(), 1, "{hydrated:?}");
+    assert_eq!(hydrated.messages[0].locator.source_id.as_ref().map(|id| id.as_str()), Some("7200000000000000302"));
+
+    // 2. When `messages.get` hydration fails for both hits, the fallback must still drop `sender == "0"`.
+    {
+        let mut st = gw.state.lock().await;
+        let transient_err =
+            || GatewayFault { code: "upstream_unavailable".into(), retry_after_ms: None, lark_code: None, field: None };
+        st.messages_get_faults.push_back(transient_err());
+        st.messages_get_faults.push_back(transient_err());
+    }
+    let fallback = driver.search_messages(req()).await.unwrap();
+    assert_eq!(fallback.messages.len(), 1, "{fallback:?}");
+    assert_eq!(fallback.messages[0].locator.source_id.as_ref().map(|id| id.as_str()), Some("7200000000000000302"));
+    assert_eq!(fallback.messages[0].sender.id.as_str(), PEER);
+
+    let _ = stop_tx.send(true);
+}

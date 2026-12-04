@@ -1605,8 +1605,7 @@ impl ChannelDriver for OpenLarkDriver {
                     } else {
                         None
                     };
-                    let origin =
-                        map::resolve_actor_origin(&m.sender.id, &self_id, plugin_idem, map::is_system_message(&m));
+                    let origin = map::resolve_actor_origin(&m.sender.id, &self_id, plugin_idem, false);
                     out.push(Some(self.build_message_created_event(&m, &self_id, origin, true).await));
                 }
                 Err(GwError::Rpc { code, lark_code, .. })
@@ -1786,7 +1785,13 @@ impl ChannelDriver for OpenLarkDriver {
             #[serde(default)]
             sender: Option<String>,
             #[serde(default)]
+            sender_kind: Option<String>,
+            #[serde(default)]
             sender_name: Option<String>,
+            #[serde(default, rename = "type")]
+            content_type: Option<String>,
+            #[serde(default)]
+            lark_type: Option<String>,
             #[serde(default)]
             snippet: Option<String>,
             #[serde(default)]
@@ -1823,6 +1828,14 @@ impl ChannelDriver for OpenLarkDriver {
                 let origin = if full.sender.id == self_id { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
                 messages.push(self.build_message_created_event(&full, &self_id, origin, true).await);
             } else {
+                if map::is_system_search_hit(
+                    hit.sender.as_deref(),
+                    hit.sender_kind.as_deref(),
+                    hit.content_type.as_deref(),
+                    hit.lark_type.as_deref(),
+                ) {
+                    continue;
+                }
                 let space_id = self.resolve_external_space_id(raw_chat).await;
                 let sender_id = hit.sender.unwrap_or_else(|| "unknown".to_string());
                 let origin = if sender_id == self_id { ActorOrigin::SelfManual } else { ActorOrigin::Peer };

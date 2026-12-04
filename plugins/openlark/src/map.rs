@@ -482,6 +482,23 @@ pub fn is_system_message(msg: &Message) -> bool {
         || msg.sender.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("system"))
 }
 
+/// True when a gateway `search.messages` hit carries structured system-message metadata (used
+/// when `messages.get` hydration fails so system notices never fall back to
+/// `MessageCreatedEvent`). Omitted `sender_id` (`None`) is treated as unknown, not system.
+pub fn is_system_search_hit(
+    sender_id: Option<&str>,
+    sender_kind: Option<&str>,
+    content_type: Option<&str>,
+    lark_type: Option<&str>,
+) -> bool {
+    sender_id.is_some_and(|id| {
+        let trimmed = id.trim();
+        trimmed.is_empty() || trimmed == "0"
+    }) || sender_kind.is_some_and(|k| k.eq_ignore_ascii_case("system"))
+        || content_type.is_some_and(|t| t.eq_ignore_ascii_case("system"))
+        || lark_type.is_some_and(|t| t.eq_ignore_ascii_case("system"))
+}
+
 /// Classifies a Feishu system notice strictly from structured `Content::System.system_type`
 /// (`entities.SystemContent.Type`). Never guesses from natural-language text substrings.
 pub fn classify_system_notice(system_type: Option<i32>) -> SystemNoticeKind {
@@ -2283,5 +2300,19 @@ mod tests {
                     && unsupported.platform_type == "feishu_system_42"
                     && unsupported.title.is_none()
         ));
+    }
+
+    #[test]
+    fn system_search_hit_uses_structured_fields_without_treating_omitted_sender_as_system() {
+        assert!(is_system_search_hit(Some("0"), None, None, None));
+        assert!(is_system_search_hit(Some(" 0 "), None, None, None));
+        assert!(is_system_search_hit(Some(""), None, None, None));
+        assert!(is_system_search_hit(Some("71001"), Some("SYSTEM"), None, None));
+        assert!(is_system_search_hit(None, None, Some("system"), None));
+        assert!(is_system_search_hit(None, None, Some("other"), Some("system")));
+
+        // Omitted sender or normal human sender without system markers must NOT be dropped.
+        assert!(!is_system_search_hit(None, None, None, None));
+        assert!(!is_system_search_hit(Some("ou_user_1"), Some("user"), Some("text"), None));
     }
 }
