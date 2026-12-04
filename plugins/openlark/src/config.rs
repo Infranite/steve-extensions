@@ -139,6 +139,10 @@ pub struct Timing {
     pub gateway_idle: Duration,
     /// Negative-cache retry window when a non-DM gateway chat temporarily lacks an `oc_` ID.
     pub oc_miss_retry: Duration,
+    /// Shared wall-clock budget per realtime feeder event for space and sender-name resolution.
+    pub realtime_enrich_budget: Duration,
+    /// In-memory negative-cache TTL after an unresolvable or timed-out sender-name lookup.
+    pub sender_miss_ttl: Duration,
 }
 
 impl Default for Timing {
@@ -151,9 +155,18 @@ impl Default for Timing {
             hello_wait: Duration::from_secs(5),
             gateway_idle: Duration::from_secs(70),
             oc_miss_retry: crate::chat_map::OC_MISS_RETRY_TTL,
+            realtime_enrich_budget: DEFAULT_REALTIME_ENRICH_BUDGET,
+            sender_miss_ttl: DEFAULT_SENDER_MISS_TTL,
         }
     }
 }
+
+/// Default wall-clock budget shared by space and sender-name resolution on the realtime feeder path.
+/// Keeps a slow/hanging gateway RPC from causing head-of-line stalls across subsequent events.
+pub const DEFAULT_REALTIME_ENRICH_BUDGET: Duration = Duration::from_secs(2);
+
+/// Default in-memory negative-cache TTL for unresolvable or timed-out senders.
+pub const DEFAULT_SENDER_MISS_TTL: Duration = crate::name_book::DEFAULT_SENDER_MISS_TTL;
 
 /// Gateway endpoints derived from `gateway_url`: agent WebSocket, HTTP media download base, and HTTP upload route.
 #[derive(Debug, Clone, PartialEq, Eq)]
