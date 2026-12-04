@@ -2975,3 +2975,63 @@ async fn history_reaction_hydration_sub_timeout_degrades_without_failing_page() 
 
     let _ = stop_tx.send(true);
 }
+
+#[tokio::test]
+async fn reaction_worker_aborts_inflight_messages_get_promptly_on_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::full();
+    state.messages_get_delay = Some(Duration::from_secs(5));
+    state.messages.insert(
+        "7200000000000009901".to_string(),
+        json!({
+            "id": "7200000000000009901",
+            "chat": SPACE_ID,
+            "sender": { "id": PEER, "name": "Bob", "kind": "user" },
+            "created_ms": 1_730_000_080_000_i64,
+            "content": { "type": "text", "text": "shutdown target" },
+        }),
+    );
+
+    let gw = MockGateway::start(state).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut settings = gw.settings(dir.path());
+    settings.timing.call_timeout = Duration::from_secs(10);
+    settings.timing.reaction_hydrate_timeout = Duration::from_secs(5);
+    let driver = OpenLarkDriver::start(settings, stop_rx);
+    let _hello = driver.hello().await.unwrap();
+    gw.wait_for_subscribe_gen(0).await;
+
+    let notify = gw.state.lock().await.rpc_started_notify.clone();
+    gw.state.lock().await.broadcast_change(json!({
+        "kind": "reaction",
+        "op": "update",
+        "message_id": "7200000000000009901",
+        "at_ms": 1_730_000_080_100_i64,
+        "reaction": {
+            "action": "add",
+            "emoji": "THUMBSUP",
+            "user": { "id": PEER, "name": "Bob", "kind": "user" },
+            "at_ms": 1_730_000_080_100_i64,
+            "mine": false,
+            "auto": false
+        }
+    }));
+
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if gw.state.lock().await.rpc_started.iter().any(|m| m == "messages.get") {
+            break;
+        }
+        let rem = wait_deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::timeout(rem, notify.notified()).await.expect("messages.get did not start");
+    }
+
+    let stop_started = std::time::Instant::now();
+    let _ = stop_tx.send(true);
+    driver.flush_reaction_worker().await;
+    let elapsed = stop_started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "reaction worker must exit promptly on stop instead of waiting for 5s messages.get (took {elapsed:?})"
+    );
+}

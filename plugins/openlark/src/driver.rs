@@ -146,6 +146,9 @@ const FALLBACK_REACTION_FLUSH_CHANNEL_CAP: usize = 32;
 /// Minimum interval between worker `StreamGap` emissions so bursty exhaustion/eviction coalesces cleanly.
 const REACTION_GAP_EMIT_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Cap on distinct chat IDs buffered in `pending_gap_chats` before folding to `GapScope::All`.
+const REACTION_PENDING_GAP_CHATS_MAX: usize = 256;
+
 /// `openlark-protocol::org::limits::PEOPLE_SEARCH_MAX`.
 const GATEWAY_PEOPLE_SEARCH_MAX: u32 = 50;
 
@@ -288,6 +291,7 @@ pub struct ReactionWorkerMetricsSnapshot {
     pub hydrate_sub_timeouts: u64,
     pub dropped_retry_exhausted: u64,
     pub dropped_backlog_overflow: u64,
+    pub dropped_structured_overflow: u64,
     pub stream_gaps_emitted: u64,
 }
 
@@ -307,6 +311,7 @@ struct PendingReactionWork {
     chat: Option<String>,
     structured: VecDeque<DeferredStructuredReaction>,
     needs_fallback: bool,
+    folded_from_structured: bool,
     fallback_occurred_at: Option<TimestampMs>,
     chat_attempts: u32,
     list_attempts: u32,
@@ -362,6 +367,7 @@ struct ReactionWorkerState {
     pending_gap_at: Option<TimestampMs>,
     last_gap_at: Option<Instant>,
     cooldown_gate_noted: bool,
+    chat_cooldown_gate_noted: bool,
     window_gate_noted: bool,
     chat_window_gate_noted: bool,
     metrics: ReactionWorkerMetricsSnapshot,
@@ -405,10 +411,19 @@ impl ReactionWorkerState {
     fn arm_gap(&mut self, chat: Option<String>, now_ts: TimestampMs) {
         match chat {
             Some(cid) if is_valid_opaque_id(&cid) => {
-                self.pending_gap_chats.insert(cid);
+                if !self.pending_gap_all
+                    && !self.pending_gap_chats.contains(&cid)
+                    && self.pending_gap_chats.len() >= REACTION_PENDING_GAP_CHATS_MAX
+                {
+                    self.pending_gap_all = true;
+                    self.pending_gap_chats.clear();
+                } else if !self.pending_gap_all {
+                    self.pending_gap_chats.insert(cid);
+                }
             }
             _ => {
                 self.pending_gap_all = true;
+                self.pending_gap_chats.clear();
             }
         }
         self.pending_gap_at = Some(self.pending_gap_at.map_or(now_ts, |t| t.max(now_ts)));
@@ -448,6 +463,7 @@ impl ReactionWorkerState {
                 if entry.structured.len() >= FALLBACK_REACTION_STRUCTURED_PER_MSG_MAX {
                     if is_decimal_id(&msg_id) {
                         entry.needs_fallback = true;
+                        entry.folded_from_structured = true;
                         entry.list_attempts = 0;
                         entry.fallback_occurred_at = Some(
                             entry.fallback_occurred_at.map_or(delta.occurred_at, |prev| prev.max(delta.occurred_at)),
@@ -456,6 +472,12 @@ impl ReactionWorkerState {
                         entry.structured.pop_front();
                         entry.structured.push_back(delta);
                         let gap_chat = entry.chat.clone();
+                        self.metrics.dropped_structured_overflow += 1;
+                        tracing::warn!(
+                            message_id = %msg_id,
+                            cap = FALLBACK_REACTION_STRUCTURED_PER_MSG_MAX,
+                            "evicting oldest queued structured reaction after per-message cap overflow"
+                        );
                         self.arm_gap(gap_chat, occurred_at);
                     }
                 } else {
@@ -495,6 +517,7 @@ impl ReactionWorkerState {
                 chat: resolved_chat,
                 structured,
                 needs_fallback: is_fallback,
+                folded_from_structured: false,
                 fallback_occurred_at: is_fallback.then_some(occurred_at),
                 chat_attempts: 0,
                 list_attempts: 0,
@@ -517,15 +540,36 @@ impl ReactionWorkerState {
     fn pick_next_step(&mut self, now: Instant, window: Duration, can_fallback: bool) -> WorkerPick {
         if !can_fallback {
             let mut drop_ids = Vec::new();
+            let mut dropped_folded = Vec::new();
             for (id, entry) in &mut self.entries {
+                if self.in_flight_msgs.contains(id) {
+                    continue;
+                }
+                if entry.needs_fallback && entry.folded_from_structured {
+                    dropped_folded.push((
+                        id.clone(),
+                        entry.chat.clone(),
+                        entry.fallback_occurred_at.unwrap_or_else(TimestampMs::now_utc),
+                    ));
+                }
                 entry.needs_fallback = false;
-                if entry.structured.is_empty() && !self.in_flight_msgs.contains(id) {
+                entry.folded_from_structured = false;
+                if entry.structured.is_empty() {
                     drop_ids.push(id.clone());
                 }
             }
             for id in drop_ids {
                 self.entries.remove(&id);
                 self.order.retain(|k| k != &id);
+            }
+            for (id, chat, ts) in dropped_folded {
+                self.metrics.dropped_structured_overflow += 1;
+                tracing::warn!(
+                    message_id = %id,
+                    cap = FALLBACK_REACTION_STRUCTURED_PER_MSG_MAX,
+                    "dropping folded structured reaction overflow because fallback reactions.list is unavailable"
+                );
+                self.arm_gap(chat, ts);
             }
         }
 
@@ -561,8 +605,13 @@ impl ReactionWorkerState {
         } else {
             None
         };
-        if chat_cooldown_wait.is_none() && chat_window_wait.is_none() {
+        if chat_cooldown_wait.is_none() {
+            self.chat_cooldown_gate_noted = false;
+        }
+        if chat_window_wait.is_none() {
             self.chat_window_gate_noted = false;
+        }
+        if chat_cooldown_wait.is_none() && chat_window_wait.is_none() {
             if let Some(msg_id) = self
                 .order
                 .iter()
@@ -579,19 +628,28 @@ impl ReactionWorkerState {
                 self.chat_rpcs.push_back(now);
                 return WorkerPick::ResolveChat(msg_id);
             }
-        } else if chat_window_wait.is_none() {
-            self.chat_window_gate_noted = false;
-        } else if !self.chat_window_gate_noted {
-            let has_ready_chatless = self.order.iter().any(|id| {
-                !self.in_flight_msgs.contains(id)
-                    && self
-                        .entries
-                        .get(id)
-                        .is_some_and(|e| e.chat.is_none() && e.next_retry_at.is_none_or(|t| now >= t))
-            });
-            if has_ready_chatless {
-                self.chat_window_gate_noted = true;
-                self.metrics.chat_resolve_cap_deferred += 1;
+        } else {
+            if chat_cooldown_wait.is_some() && !self.chat_cooldown_gate_noted {
+                let has_any_chatless = self.order.iter().any(|id| {
+                    !self.in_flight_msgs.contains(id) && self.entries.get(id).is_some_and(|e| e.chat.is_none())
+                });
+                if has_any_chatless {
+                    self.chat_cooldown_gate_noted = true;
+                    self.metrics.cooldown_deferred += 1;
+                }
+            }
+            if chat_window_wait.is_some() && !self.chat_window_gate_noted {
+                let has_ready_chatless = self.order.iter().any(|id| {
+                    !self.in_flight_msgs.contains(id)
+                        && self
+                            .entries
+                            .get(id)
+                            .is_some_and(|e| e.chat.is_none() && e.next_retry_at.is_none_or(|t| now >= t))
+                });
+                if has_ready_chatless {
+                    self.chat_window_gate_noted = true;
+                    self.metrics.chat_resolve_cap_deferred += 1;
+                }
             }
         }
 
@@ -2012,7 +2070,7 @@ impl OpenLarkDriver {
         let mut link_watch = self.link.watch();
         let mut flush_waiters: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
 
-        loop {
+        'worker: loop {
             if *stop.borrow() {
                 break;
             }
@@ -2028,10 +2086,10 @@ impl OpenLarkDriver {
                 }
                 tokio::select! {
                     biased;
-                    _ = stop.changed() => break,
+                    () = wait_for_stop(&mut stop) => break 'worker,
                     changed = link_watch.changed() => {
                         if changed.is_err() {
-                            break;
+                            break 'worker;
                         }
                     }
                     _ = self.reaction_worker_notify.notified() => {}
@@ -2039,7 +2097,7 @@ impl OpenLarkDriver {
                         if let Some(tx) = maybe_flush {
                             let _ = tx.send(());
                         } else {
-                            break;
+                            break 'worker;
                         }
                     }
                 }
@@ -2060,15 +2118,18 @@ impl OpenLarkDriver {
                 WorkerPick::StructuredBatch(items) => {
                     for (msg_id, chat, deltas) in items {
                         for delta in deltas {
-                            self.ingest_structured_reaction(
-                                &chat,
-                                &msg_id,
-                                delta.rx,
-                                delta.ch_mine,
-                                &self_id,
-                                delta.occurred_at,
-                            )
-                            .await;
+                            tokio::select! {
+                                biased;
+                                () = wait_for_stop(&mut stop) => break 'worker,
+                                () = self.ingest_structured_reaction(
+                                    &chat,
+                                    &msg_id,
+                                    delta.rx,
+                                    delta.ch_mine,
+                                    &self_id,
+                                    delta.occurred_at,
+                                ) => {}
+                            }
                         }
                         let mut state = self.reaction_worker_state.lock().unwrap_or_else(|e| e.into_inner());
                         state.in_flight_msgs.remove(&msg_id);
@@ -2077,11 +2138,14 @@ impl OpenLarkDriver {
                 }
                 WorkerPick::ResolveChat(msg_id) => {
                     let timeout = self.reaction_hydrate_timeout();
-                    let res = tokio::time::timeout(
-                        timeout,
-                        self.link.call::<GwMessage>("messages.get", json!({ "message": &msg_id })),
-                    )
-                    .await;
+                    let res = tokio::select! {
+                        biased;
+                        () = wait_for_stop(&mut stop) => break 'worker,
+                        timed = tokio::time::timeout(
+                            timeout,
+                            self.link.call::<GwMessage>("messages.get", json!({ "message": &msg_id })),
+                        ) => timed,
+                    };
                     let timed_out = res.is_err();
                     let cooldown = self.settings.timing.fallback_reaction_cooldown;
                     let mut state = self.reaction_worker_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2137,33 +2201,46 @@ impl OpenLarkDriver {
                 WorkerPick::FetchFallbackBatch(items) => {
                     let msg_ids: Vec<&str> = items.iter().map(|(id, _, _)| id.as_str()).collect();
                     let timeout = self.reaction_hydrate_timeout();
-                    let res = tokio::time::timeout(
-                        timeout,
-                        self.link.call::<GwReactionsPage>("reactions.list", json!({ "messages": msg_ids })),
-                    )
-                    .await;
+                    let res = tokio::select! {
+                        biased;
+                        () = wait_for_stop(&mut stop) => break 'worker,
+                        timed = tokio::time::timeout(
+                            timeout,
+                            self.link.call::<GwReactionsPage>("reactions.list", json!({ "messages": msg_ids })),
+                        ) => timed,
+                    };
                     match res {
                         Ok(Ok(page)) => {
                             let mut by_msg: HashMap<String, Vec<GwReactionCount>> = HashMap::new();
                             for item in page.items {
-                                self.record_reaction_actor_names(&item.reactions).await;
+                                tokio::select! {
+                                    biased;
+                                    () = wait_for_stop(&mut stop) => break 'worker,
+                                    () = self.record_reaction_actor_names(&item.reactions) => {}
+                                }
                                 by_msg.entry(item.message).or_default().extend(item.reactions);
                             }
                             for (msg_id, internal_chat, occurred_at) in &items {
                                 let counts = by_msg.remove(msg_id).unwrap_or_default();
-                                self.apply_fallback_reaction_snapshot(
-                                    internal_chat,
-                                    msg_id,
-                                    &counts,
-                                    self_user.as_ref(),
-                                    &self_id,
-                                    *occurred_at,
-                                )
-                                .await;
+                                tokio::select! {
+                                    biased;
+                                    () = wait_for_stop(&mut stop) => break 'worker,
+                                    () = self.apply_fallback_reaction_snapshot(
+                                        internal_chat,
+                                        msg_id,
+                                        &counts,
+                                        self_user.as_ref(),
+                                        &self_id,
+                                        *occurred_at,
+                                    ) => {}
+                                }
                             }
                             let mut state = self.reaction_worker_state.lock().unwrap_or_else(|e| e.into_inner());
                             for (msg_id, _, _) in items {
                                 state.in_flight_msgs.remove(&msg_id);
+                                if let Some(entry) = state.entries.get_mut(&msg_id) {
+                                    entry.folded_from_structured = false;
+                                }
                                 state.cleanup_empty_entry(&msg_id);
                             }
                         }
@@ -2222,7 +2299,11 @@ impl OpenLarkDriver {
                             let mut spaces = Vec::with_capacity(chats.len());
                             for cid in chats {
                                 let ext = if is_valid_opaque_id(&cid) {
-                                    self.resolve_external_space_id(&cid).await
+                                    tokio::select! {
+                                        biased;
+                                        () = wait_for_stop(&mut stop) => break 'worker,
+                                        resolved = self.resolve_external_space_id(&cid) => resolved,
+                                    }
                                 } else {
                                     cid
                                 };
@@ -2231,16 +2312,19 @@ impl OpenLarkDriver {
                             GapScope::List { spaces }
                         };
                         let from_ms = TimestampMs::new(gap_ts.as_i64().saturating_sub(DEFAULT_GAP_LOOKBACK_MS));
-                        self.push_inbound_event(
-                            InboundEvent::StreamGap(StreamGapEvent {
-                                reason: StreamGapReason::BufferOverflow,
-                                affected_spaces,
-                                from_ms,
-                                to_ms: gap_ts,
-                            }),
-                            gap_ts,
-                        )
-                        .await;
+                        tokio::select! {
+                            biased;
+                            () = wait_for_stop(&mut stop) => break 'worker,
+                            () = self.push_inbound_event(
+                                InboundEvent::StreamGap(StreamGapEvent {
+                                    reason: StreamGapReason::BufferOverflow,
+                                    affected_spaces,
+                                    from_ms,
+                                    to_ms: gap_ts,
+                                }),
+                                gap_ts,
+                            ) => {}
+                        }
                     }
                     if in_flight_empty {
                         while let Ok(tx) = flush_rx.try_recv() {
@@ -2259,19 +2343,19 @@ impl OpenLarkDriver {
                     };
                     tokio::select! {
                         biased;
-                        _ = stop.changed() => break,
+                        () = wait_for_stop(&mut stop) => break 'worker,
                         _ = sleep_fut => {}
                         _ = self.reaction_worker_notify.notified() => {}
                         changed = link_watch.changed() => {
                             if changed.is_err() {
-                                break;
+                                break 'worker;
                             }
                         }
                         maybe_flush = flush_rx.recv() => {
                             if let Some(tx) = maybe_flush {
                                 flush_waiters.push(tx);
                             } else {
-                                break;
+                                break 'worker;
                             }
                         }
                     }
@@ -4705,6 +4789,10 @@ fn sniff_raster_avatar_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|&stopped| stopped).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4757,5 +4845,97 @@ mod tests {
         let entry = st.entries.get(&mid).expect("entry must remain tracked");
         assert_eq!(entry.structured.len(), FALLBACK_REACTION_STRUCTURED_PER_MSG_MAX);
         assert!(entry.needs_fallback, "overflow on structured per-message queue must fold into fallback refresh");
+        assert!(entry.folded_from_structured);
+    }
+
+    #[test]
+    fn reaction_worker_non_decimal_structured_overflow_counts_and_arms_gap() {
+        let mut st = ReactionWorkerState::default();
+        let mid = "om_non_decimal_overflow".to_string();
+        for i in 0..(FALLBACK_REACTION_STRUCTURED_PER_MSG_MAX + 2) {
+            let rx: GwReactionChange = serde_json::from_value(json!({
+                "action": "add",
+                "emoji": format!("E{i}"),
+                "user": { "id": "ou_peer", "name": "Bob", "kind": "user" },
+                "mine": false,
+                "auto": false,
+                "at_ms": 1_730_000_000_000_i64 + i as i64
+            }))
+            .unwrap();
+            st.enqueue(DeferredBatchReaction::Structured {
+                msg_id: mid.clone(),
+                chat: Some("7000000000000000001".to_string()),
+                delta: Box::new(DeferredStructuredReaction {
+                    rx,
+                    ch_mine: false,
+                    occurred_at: TimestampMs::new(1_730_000_000_000 + i as i64),
+                }),
+            });
+        }
+        let entry = st.entries.get(&mid).expect("non-decimal entry stays tracked");
+        assert_eq!(entry.structured.len(), FALLBACK_REACTION_STRUCTURED_PER_MSG_MAX);
+        assert!(!entry.needs_fallback);
+        assert_eq!(st.metrics.dropped_structured_overflow, 2);
+        assert!(st.pending_gap_chats.contains("7000000000000000001"));
+    }
+
+    #[test]
+    fn reaction_worker_decimal_structured_fold_dropped_without_fallback_counts_and_arms_gap() {
+        let mut st = ReactionWorkerState::default();
+        let mid = "7200000000000020099".to_string();
+        for i in 0..(FALLBACK_REACTION_STRUCTURED_PER_MSG_MAX + 1) {
+            let rx: GwReactionChange = serde_json::from_value(json!({
+                "action": "add",
+                "emoji": "OK",
+                "user": { "id": "ou_peer", "name": "Bob", "kind": "user" },
+                "mine": false,
+                "auto": false,
+                "at_ms": 1_730_000_000_000_i64 + i as i64
+            }))
+            .unwrap();
+            st.enqueue(DeferredBatchReaction::Structured {
+                msg_id: mid.clone(),
+                chat: Some("7000000000000000001".to_string()),
+                delta: Box::new(DeferredStructuredReaction {
+                    rx,
+                    ch_mine: false,
+                    occurred_at: TimestampMs::new(1_730_000_000_000 + i as i64),
+                }),
+            });
+        }
+        let now = Instant::now();
+        let pick = st.pick_next_step(now, Duration::from_secs(10), false);
+        assert!(matches!(pick, WorkerPick::StructuredBatch(_)), "remaining structured deltas still run");
+        assert_eq!(st.metrics.dropped_structured_overflow, 1);
+        assert!(st.pending_gap_chats.contains("7000000000000000001"));
+    }
+
+    #[test]
+    fn reaction_worker_pending_gap_chats_cap_folds_to_all() {
+        let mut st = ReactionWorkerState::default();
+        let ts = TimestampMs::new(1_730_000_000_000);
+        for i in 0..=REACTION_PENDING_GAP_CHATS_MAX {
+            st.arm_gap(Some(format!("{}", 7000000000000010000_u64 + i as u64)), ts);
+        }
+        assert!(st.pending_gap_all);
+        assert!(st.pending_gap_chats.is_empty());
+    }
+
+    #[test]
+    fn reaction_worker_chat_cooldown_counts_once_per_window() {
+        let mut st = ReactionWorkerState::default();
+        let t0 = Instant::now();
+        st.enqueue(DeferredBatchReaction::Fallback {
+            msg_id: "7200000000000030001".to_string(),
+            chat: None,
+            occurred_at: TimestampMs::new(1_730_000_000_000),
+        });
+        st.chat_cooldown_until = Some(t0 + Duration::from_secs(5));
+        assert!(matches!(st.pick_next_step(t0, Duration::from_secs(10), true), WorkerPick::Idle { .. }));
+        assert!(matches!(
+            st.pick_next_step(t0 + Duration::from_secs(1), Duration::from_secs(10), true),
+            WorkerPick::Idle { .. }
+        ));
+        assert_eq!(st.metrics.cooldown_deferred, 1);
     }
 }
