@@ -8,13 +8,15 @@ use std::time::Duration;
 
 use serde_json::json;
 use steve_channel_api::{
-    CapabilityGapReason, CapabilityKey, ChannelDriver, ChannelErrorCode, ConfigureCapabilitiesReq, DisconnectReq,
-    InboundEvent, NameResolutionSource, PrincipalRef, RevokeStatus, SubscribeFrom, SubscribeReq, TenantKind,
-    TimestampMs, WritePolicy,
+    AckBatchReq, CapabilityGapReason, CapabilityKey, ChannelDriver, ChannelErrorCode, ConfigureCapabilitiesReq,
+    DisconnectReq, InboundEvent, NameResolutionSource, PrincipalRef, RevokeStatus, SubscribeFrom, SubscribeReq,
+    TenantKind, TimestampMs, WritePolicy,
 };
 use steve_channel_conformance::{CaseVerdict, ConformanceConfig, ConformanceSuite, SkipReason, SuiteGroup};
 use steve_channel_wire::{UnixChannelServer, WireChannelDriver, WireTiming, WsChannelServer};
 use steve_plugin_openlark::driver::OpenLarkDriver;
+use steve_plugin_openlark::name_book::NAME_BOOK_FILE;
+use steve_plugin_openlark::store;
 use tokio::sync::watch;
 
 use common::{GatewayState, HUB_TOKEN, MockGateway, PEER, SPACE_ID, SPACE_OC_ID, TENANT_NAME, unique_socket_path};
@@ -297,6 +299,7 @@ async fn four_tier_sender_name_fallback_resolves_across_tiers_and_persists_name_
     };
 
     async fn next_message(
+        driver: &OpenLarkDriver,
         rx: &mut tokio::sync::mpsc::Receiver<steve_channel_api::InboundBatch>,
         expected_source_id: &str,
     ) -> steve_channel_api::MessageCreatedEvent {
@@ -304,39 +307,108 @@ async fn four_tier_sender_name_fallback_resolves_across_tiers_and_persists_name_
         loop {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             let batch = tokio::time::timeout(rem, rx.recv()).await.expect("timed out waiting for message").unwrap();
+            let ack_req = AckBatchReq { subscription: batch.subscription, seq: batch.seq };
+            let mut found = None;
             for env in batch.events {
-                if let InboundEvent::MessageCreated(m) = env.payload
+                if found.is_none()
+                    && let InboundEvent::MessageCreated(m) = env.payload
                     && m.locator.source_id.as_ref().map(|s| s.as_str()) == Some(expected_source_id)
                 {
-                    return m;
+                    found = Some(m);
                 }
+            }
+            let _ = driver.ack(ack_req).await;
+            if let Some(m) = found {
+                return m;
             }
         }
     }
 
+    // Helper: poll `name-book.json` until a background lookup records the expected user name.
+    let wait_for_name_book = |uid: &str, expected: &str| {
+        let path = dir.path().join(NAME_BOOK_FILE);
+        let uid = uid.to_string();
+        let expected = expected.to_string();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(disk) = store::read_json::<serde_json::Value>(&path)
+                    && disk.pointer(&format!("/entries/{uid}/name")).and_then(|v| v.as_str()) == Some(expected.as_str())
+                {
+                    return;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {uid} in name-book.json");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+
     // Tier 2: inline name populates persistent `name-book.json`.
     push_unnamed("om_t2", "u_cached_user", Some("Cached Carol")).await;
-    let m1 = next_message(&mut rx, "om_t2").await;
+    let m1 = next_message(&driver, &mut rx, "om_t2").await;
     assert_eq!(m1.sender.display_name.as_deref(), Some("Cached Carol"));
     assert_eq!(m1.sender.name_source, Some(NameResolutionSource::MessageInline));
 
-    // Tier 4a: unnamed sender resolved via lazy bounded `chats.members` pagination.
+    // Tier 4a: realtime path never waits on `chats.members`; first event emits `Unresolved` promptly
+    // while background scan populates `name-book.json` for subsequent messages.
     push_unnamed("om_t4a", "u_member_only", None).await;
-    let m2 = next_message(&mut rx, "om_t4a").await;
-    assert_eq!(m2.sender.display_name.as_deref(), Some("Member From Scan"));
-    assert_eq!(m2.sender.name_source, Some(NameResolutionSource::MemberScan));
+    let m2 = next_message(&driver, &mut rx, "om_t4a").await;
+    assert_eq!(m2.sender.display_name, None);
+    assert_eq!(m2.sender.name_source, Some(NameResolutionSource::Unresolved));
+    wait_for_name_book("u_member_only", "Member From Scan").await;
+    push_unnamed("om_t4a_2", "u_member_only", None).await;
+    let m2_cached = next_message(&driver, &mut rx, "om_t4a_2").await;
+    assert_eq!(m2_cached.sender.display_name.as_deref(), Some("Member From Scan"));
+    assert_eq!(m2_cached.sender.name_source, Some(NameResolutionSource::CachedRoster));
 
-    // Tier 4b: unnamed sender resolved via bounded surrounding `@mention` history window.
+    // Tier 4b: realtime path never waits on `messages.history`; first event emits `Unresolved`
+    // while background scan populates `name-book.json` for subsequent messages.
     push_unnamed("om_t4b", "u_mention_only", None).await;
-    let m3 = next_message(&mut rx, "om_t4b").await;
-    assert_eq!(m3.sender.display_name.as_deref(), Some("Mentioned Colleague"));
-    assert_eq!(m3.sender.name_source, Some(NameResolutionSource::MentionWindow));
+    let m3 = next_message(&driver, &mut rx, "om_t4b").await;
+    assert_eq!(m3.sender.display_name, None);
+    assert_eq!(m3.sender.name_source, Some(NameResolutionSource::Unresolved));
+    wait_for_name_book("u_mention_only", "Mentioned Colleague").await;
+    push_unnamed("om_t4b_2", "u_mention_only", None).await;
+    let m3_cached = next_message(&driver, &mut rx, "om_t4b_2").await;
+    assert_eq!(m3_cached.sender.display_name.as_deref(), Some("Mentioned Colleague"));
+    assert_eq!(m3_cached.sender.name_source, Some(NameResolutionSource::CachedRoster));
 
-    // All tiers miss -> Unresolved with display_name = None (zero fake ID-prefix fallback).
+    // All tiers miss -> Unresolved + negative cache prevents re-running scans on repeated messages.
     push_unnamed("om_unres", "u_ghost_999", None).await;
-    let m4 = next_message(&mut rx, "om_unres").await;
+    let m4 = next_message(&driver, &mut rx, "om_unres").await;
     assert_eq!(m4.sender.display_name, None);
     assert_eq!(m4.sender.name_source, Some(NameResolutionSource::Unresolved));
+    let bg_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let hist_calls = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "messages.history").count();
+        if hist_calls >= 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < bg_deadline, "background history scan did not finish in time");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (mem_before, hist_before) = {
+        let st = gw.state.lock().await;
+        (
+            st.rpc_calls.iter().filter(|(m, _)| m == "chats.members").count(),
+            st.rpc_calls.iter().filter(|(m, _)| m == "messages.history").count(),
+        )
+    };
+    push_unnamed("om_unres_2", "u_ghost_999", None).await;
+    let m4_repeat = next_message(&driver, &mut rx, "om_unres_2").await;
+    assert_eq!(m4_repeat.sender.display_name, None);
+    assert_eq!(m4_repeat.sender.name_source, Some(NameResolutionSource::Unresolved));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (mem_after, hist_after) = {
+        let st = gw.state.lock().await;
+        (
+            st.rpc_calls.iter().filter(|(m, _)| m == "chats.members").count(),
+            st.rpc_calls.iter().filter(|(m, _)| m == "messages.history").count(),
+        )
+    };
+    assert_eq!(mem_after, mem_before, "negative cache must prevent repeated chats.members scans");
+    assert_eq!(hist_after, hist_before, "negative cache must prevent repeated messages.history scans");
 
     // Restart driver against the SAME data_dir: Tier 3 `name-book.json` resolves `u_cached_user`
     // even when a new message omits inline sender name!
@@ -349,7 +421,7 @@ async fn four_tier_sender_name_fallback_resolves_across_tiers_and_persists_name_
     let _ = driver2.hello().await.unwrap();
     let (_sub2, mut rx2) = driver2.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
     push_unnamed("om_t3", "u_cached_user", None).await;
-    let m5 = next_message(&mut rx2, "om_t3").await;
+    let m5 = next_message(&driver2, &mut rx2, "om_t3").await;
     assert_eq!(m5.sender.display_name.as_deref(), Some("Cached Carol"));
     assert_eq!(m5.sender.name_source, Some(NameResolutionSource::CachedRoster));
     let _ = stop_tx2.send(true);

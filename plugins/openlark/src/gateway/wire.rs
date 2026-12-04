@@ -350,6 +350,56 @@ pub struct GwReactionChange {
     pub auto: bool,
 }
 
+/// One reacting user returned inside `reactions.list` (`reactions_events.v1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GwReactionActor {
+    #[serde(default)]
+    pub user: User,
+    /// Lark-side reaction time in milliseconds, when reported.
+    #[serde(default)]
+    pub at_ms: Option<i64>,
+    /// True when this actor is the signed-in account.
+    #[serde(default)]
+    pub mine: bool,
+}
+
+/// Aggregated reaction entry for one emoji on a message (`reactions.list`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GwReactionCount {
+    #[serde(default)]
+    pub emoji: String,
+    #[serde(default)]
+    pub count: u32,
+    /// Internal user ids that reacted, when Lark lists them.
+    #[serde(default)]
+    pub users: Vec<String>,
+    /// Whether the signed-in account reacted with this emoji (`reactions_events.v1`).
+    #[serde(default)]
+    pub mine: Option<bool>,
+    /// Latest reaction update time in milliseconds, when reported (`reactions_events.v1`).
+    #[serde(default)]
+    pub updated_ms: Option<i64>,
+    /// Per-user hydrated profiles and timestamps (`reactions_events.v1`).
+    #[serde(default)]
+    pub actors: Vec<GwReactionActor>,
+}
+
+/// Reactions belonging to one message in `reactions.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GwMessageReactions {
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub reactions: Vec<GwReactionCount>,
+}
+
+/// Response of `reactions.list`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GwReactionsPage {
+    #[serde(default)]
+    pub items: Vec<GwMessageReactions>,
+}
+
 /// Real `openlark-protocol::change::Change`. `message` stays raw so an unparseable entry still advances seq.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Change {

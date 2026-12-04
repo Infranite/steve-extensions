@@ -9,22 +9,20 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 use steve_channel_api::{
-    ActorOrigin, AssetId, AttachmentRef, CardAction, CardHeader, CardTone, ChannelError, ChannelErrorCode,
-    ChannelLimits, ContentBlock, ContentFidelity, ContentProvenance, DegradationCode, DeleteReason, DepartmentId,
-    DepartmentRef, ErrorScope, ExternalBoundary, IdempotencyKey, IdentityKey, IdentityKeyKind, InlineNode,
-    MAX_DEPT_CHAIN_DEPTH, MAX_REALM_CODE_BYTES, MAX_TENANT_NAME_BYTES, MediaKind, MemberRole, MentionTarget,
-    MessageContent, MessageCreatedEvent, MessageDeletedInfo, MessageLocator, MessageSourceId, NameResolutionSource,
-    OrgMemberProfile, OrgPersonRecord, PlatformMessageId, PrincipalId, PrincipalKind, PrincipalRef, RealmId,
-    RemoteSpaceId, RetryDirective, SemanticCard, SpaceKind, SpaceMember, SpaceMetadata, SystemNoticeEvent,
-    SystemNoticeKind, TenantInfo, TenantKind, TextStyleFlags, ThreadId, TimestampMs, UnsupportedBlock,
-    UnsupportedCategory, is_valid_opaque_id, is_valid_path_segment_id,
+    ActorOrigin, AssetId, AttachmentRef, ChannelError, ChannelErrorCode, ChannelLimits, ContentBlock, ContentFidelity,
+    ContentProvenance, DegradationCode, DeleteReason, DepartmentId, DepartmentRef, ErrorScope, ExternalBoundary,
+    IdempotencyKey, IdentityKey, IdentityKeyKind, InlineNode, MAX_DEPT_CHAIN_DEPTH, MAX_REALM_CODE_BYTES,
+    MAX_TENANT_NAME_BYTES, MediaKind, MemberRole, MentionTarget, MessageContent, MessageCreatedEvent,
+    MessageDeletedInfo, MessageLocator, MessageSourceId, NameResolutionSource, OrgMemberProfile, OrgPersonRecord,
+    PlatformMessageId, PrincipalId, PrincipalKind, PrincipalRef, RealmId, RemoteSpaceId, RetryDirective, SpaceKind,
+    SpaceMember, SpaceMetadata, SystemNoticeEvent, SystemNoticeKind, TenantInfo, TenantKind, TextStyleFlags, ThreadId,
+    TimestampMs, UnsupportedBlock, UnsupportedCategory, is_valid_opaque_id, is_valid_path_segment_id,
 };
 
 use crate::gateway::client::GwError;
 use crate::gateway::link::Identity;
 use crate::gateway::wire::{
-    Chat, ChatMember, Content, GwAttachment, GwCardActionLink, GwDepartment, GwPersonCard, Mention, Message, Person,
-    User,
+    Chat, ChatMember, Content, GwAttachment, GwDepartment, GwPersonCard, Mention, Message, Person, User,
 };
 
 /// Consumer email domains that MUST NOT be treated as verified corporate enterprise domains.
@@ -474,10 +472,29 @@ pub fn space_member(member: &ChatMember) -> SpaceMember {
 }
 
 /// True when a gateway message is a Feishu system notice (MUST emit `InboundEvent::SystemNotice`,
-/// never `InboundEvent::MessageCreated`).
+/// never `InboundEvent::MessageCreated`). Covers both `Content::System` (`type == "system"`)
+/// and legacy pre-`system_messages.v1` `Content::Other` (`lark_type == "system"`).
 pub fn is_system_message(msg: &Message) -> bool {
     msg.content.kind.eq_ignore_ascii_case("system")
+        || msg.content.lark_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("system"))
         || msg.sender.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("system"))
+}
+
+/// True when a gateway `search.messages` hit carries structured system-message metadata (used
+/// when `messages.get` hydration fails so system notices never fall back to
+/// `MessageCreatedEvent`). Omitted `sender_id` (`None`) is treated as unknown, not system.
+pub fn is_system_search_hit(
+    sender_id: Option<&str>,
+    sender_kind: Option<&str>,
+    content_type: Option<&str>,
+    lark_type: Option<&str>,
+) -> bool {
+    sender_id.is_some_and(|id| {
+        let trimmed = id.trim();
+        trimmed.is_empty() || trimmed == "0"
+    }) || sender_kind.is_some_and(|k| k.eq_ignore_ascii_case("system"))
+        || content_type.is_some_and(|t| t.eq_ignore_ascii_case("system"))
+        || lark_type.is_some_and(|t| t.eq_ignore_ascii_case("system"))
 }
 
 /// Classifies a Feishu system notice strictly from structured `Content::System.system_type`
@@ -491,10 +508,12 @@ pub fn classify_system_notice(system_type: Option<i32>) -> SystemNoticeKind {
     }
 }
 
-/// Builds a [`SystemNoticeEvent`] from a Feishu system message (`system_messages.v1`) using the
-/// caller-resolved canonical `space_id`.
+/// Builds a [`SystemNoticeEvent`] from a Feishu system message (`system_messages.v1` or legacy
+/// `lark_type == "system"`) using the caller-resolved canonical `space_id`. When no real expanded
+/// text or summary exists, emits a structured [`UnsupportedCategory::System`] block (title `None`)
+/// so Steve Hub & Web render a viewer-locale label instead of an English placeholder.
 pub fn system_notice_from_message(msg: &Message, self_id: &str, space_id: RemoteSpaceId) -> SystemNoticeEvent {
-    let fallback_text = if msg.content.unknown {
+    let resolved_text = if msg.content.unknown || msg.content.kind.eq_ignore_ascii_case("other") {
         msg.content
             .summary
             .as_deref()
@@ -502,10 +521,6 @@ pub fn system_notice_from_message(msg: &Message, self_id: &str, space_id: Remote
             .map(str::trim)
             .filter(|s| !s.is_empty() && !is_forbidden_placeholder(s))
             .map(str::to_string)
-            .unwrap_or_else(|| match msg.content.system_type {
-                Some(code) => format!("Feishu system notice (type {code})"),
-                None => "Space system activity".to_string(),
-            })
     } else {
         msg.content
             .text
@@ -514,26 +529,46 @@ pub fn system_notice_from_message(msg: &Message, self_id: &str, space_id: Remote
             .or(msg.content.markdown.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty() && !is_forbidden_placeholder(s))
-            .unwrap_or("Space system activity")
-            .to_string()
+            .map(str::to_string)
     };
-    let inlines = parse_inlines_with_mentions(&fallback_text, &msg.mentions, self_id);
-    let fidelity = if msg.content.unknown { ContentFidelity::SummaryOnly } else { ContentFidelity::Full };
     let platform_type = msg
         .content
         .system_type
         .map(|code| format!("feishu_system_{code}"))
-        .or_else(|| Some("feishu_system".to_string()));
-    let content = MessageContent::from_blocks(
-        vec![ContentBlock::Paragraph { inlines }],
-        ContentProvenance { fidelity, native_url: msg.content.native_url.clone(), platform_type },
-    );
-    let notice_kind = classify_system_notice(msg.content.system_type);
-    let actor = if !msg.sender.id.trim().is_empty() && !msg.sender.kind.as_deref().is_some_and(|k| k == "system") {
-        Some(principal_ref(&msg.sender, None))
-    } else {
-        None
+        .unwrap_or_else(|| "feishu_system".to_string());
+    let content = match resolved_text {
+        Some(text) => {
+            let inlines = parse_inlines_with_mentions(&text, &msg.mentions, self_id);
+            let fidelity = if msg.content.unknown { ContentFidelity::SummaryOnly } else { ContentFidelity::Full };
+            MessageContent::from_blocks(
+                vec![ContentBlock::Paragraph { inlines }],
+                ContentProvenance {
+                    fidelity,
+                    native_url: msg.content.native_url.clone(),
+                    platform_type: Some(platform_type),
+                },
+            )
+        }
+        None => {
+            let fallback_summary = match msg.content.system_type {
+                Some(code) => format!("Feishu system notice (type {code})"),
+                None => "Space system activity".to_string(),
+            };
+            MessageContent::unsupported(UnsupportedBlock {
+                platform_type,
+                category: UnsupportedCategory::System,
+                title: None,
+                summary: Some(fallback_summary),
+                native_url: msg.content.native_url.clone(),
+            })
+        }
     };
+    let notice_kind = classify_system_notice(msg.content.system_type);
+    let sender_id = msg.sender.id.trim();
+    let is_system_sender = sender_id.is_empty()
+        || sender_id == "0"
+        || msg.sender.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("system"));
+    let actor = if is_system_sender { None } else { Some(principal_ref(&msg.sender, None)) };
     SystemNoticeEvent {
         space_id,
         thread_id: msg.thread.as_deref().filter(|s| !s.is_empty()).map(ThreadId::from),
@@ -652,7 +687,7 @@ pub fn message_content(msg: &Message, self_id: &str) -> (MessageContent, bool) {
                 ContentProvenance { fidelity: ContentFidelity::Full, native_url, platform_type },
             )
         }
-        "card" => map_card_content(c, &msg.mentions, self_id, native_url, platform_type),
+        "card" => crate::card::map_card_content(c, &msg.mentions, self_id, native_url, platform_type),
         other => {
             let ptype = c
                 .lark_type
@@ -699,173 +734,6 @@ pub fn message_content(msg: &Message, self_id: &str) -> (MessageContent, bool) {
     (content, mentions_self)
 }
 
-fn map_card_content(
-    c: &Content,
-    mentions: &[Mention],
-    self_id: &str,
-    native_url: Option<String>,
-    platform_type: Option<String>,
-) -> MessageContent {
-    let header = extract_raw_card_header(c.raw.as_ref(), c.title.as_deref()).or_else(|| {
-        c.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|t| CardHeader {
-            title: t.to_string(),
-            subtitle: None,
-            tone: CardTone::Neutral,
-        })
-    });
-    let mut body = Vec::new();
-    if let Some(md) = c.markdown.as_deref().or(c.text.as_deref()).filter(|s| !s.trim().is_empty()) {
-        body.extend(parse_markdown_blocks(md, mentions, self_id));
-    }
-    append_embedded_attachments(&mut body, c);
-    let raw_action_labels = extract_raw_card_action_labels(c.raw.as_ref());
-    let actions: Vec<CardAction> = c
-        .actions
-        .iter()
-        .filter_map(|(action_key, link)| map_card_action_link(action_key, link, &raw_action_labels))
-        .collect();
-
-    if header.is_none() && body.is_empty() && actions.is_empty() {
-        return unsupported_content(
-            platform_type.as_deref().unwrap_or("feishu_card"),
-            UnsupportedCategory::Card,
-            c.title.clone().filter(|s| !is_forbidden_placeholder(s)),
-            c.summary.clone().filter(|s| !is_forbidden_placeholder(s)),
-            native_url,
-        );
-    }
-
-    let fidelity = if c.raw_omitted && body.is_empty() { ContentFidelity::SummaryOnly } else { ContentFidelity::Full };
-    let card = SemanticCard { header, body, fields: Vec::new(), actions, footer: None };
-    MessageContent::from_blocks(
-        vec![ContentBlock::Card { card }],
-        ContentProvenance {
-            fidelity,
-            native_url,
-            platform_type: platform_type.or_else(|| Some("interactive".to_string())),
-        },
-    )
-}
-
-fn parse_card_tone(raw: Option<&str>) -> CardTone {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("danger" | "red" | "carmine") => CardTone::Danger,
-        Some("warn" | "warning" | "orange" | "yellow") => CardTone::Warn,
-        Some("success" | "green" | "turquoise") => CardTone::Success,
-        Some("info" | "blue" | "indigo" | "wathet") => CardTone::Info,
-        _ => CardTone::Neutral,
-    }
-}
-
-fn extract_card_text_field(val: Option<&Value>) -> Option<String> {
-    match val? {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        }
-        Value::Object(obj) => obj
-            .get("content")
-            .or_else(|| obj.get("text"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        _ => None,
-    }
-}
-
-/// Extracts structured Card 1.0/2.0 header metadata (`title`, `subtitle`, `template` tone) from
-/// `Content::Card.raw["header"]` when `openlark-gateway` (`card_raw.v1`) attaches sanitized `raw`.
-fn extract_raw_card_header(raw: Option<&Value>, fallback_title: Option<&str>) -> Option<CardHeader> {
-    let header_obj = raw?.get("header")?.as_object()?;
-    let title = extract_card_text_field(header_obj.get("title"))
-        .or_else(|| fallback_title.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
-    let subtitle = extract_card_text_field(header_obj.get("subtitle"));
-    let tone = parse_card_tone(header_obj.get("template").and_then(Value::as_str));
-    Some(CardHeader { title, subtitle, tone })
-}
-
-/// Scans sanitized Card 1.0 / 2.0 `raw` JSON to recover button labels keyed by action id or URL.
-fn extract_raw_card_action_labels(raw: Option<&Value>) -> HashMap<String, String> {
-    fn walk(val: &Value, depth: usize, out: &mut HashMap<String, String>) {
-        if depth > 12 {
-            return;
-        }
-        match val {
-            Value::Array(items) => {
-                for item in items {
-                    walk(item, depth + 1, out);
-                }
-            }
-            Value::Object(obj) => {
-                if obj.get("tag").and_then(Value::as_str) == Some("button")
-                    && let Some(label) = extract_card_text_field(obj.get("text"))
-                {
-                    for key_field in ["action_id", "element_id", "name"] {
-                        if let Some(id) = obj.get(key_field).and_then(Value::as_str).map(str::trim)
-                            && !id.is_empty()
-                        {
-                            out.entry(id.to_string()).or_insert_with(|| label.clone());
-                        }
-                    }
-                    if let Some(url) = obj.get("url").and_then(Value::as_str).map(str::trim)
-                        && !url.is_empty()
-                    {
-                        out.entry(url.to_string()).or_insert_with(|| label.clone());
-                    }
-                    if let Some(url) =
-                        obj.get("multi_url").and_then(|m| m.get("url")).and_then(Value::as_str).map(str::trim)
-                        && !url.is_empty()
-                    {
-                        out.entry(url.to_string()).or_insert_with(|| label.clone());
-                    }
-                    if let Some(behaviors) = obj.get("behaviors").and_then(Value::as_array) {
-                        for b in behaviors {
-                            if let Some(url) =
-                                b.get("default_url").or_else(|| b.get("url")).and_then(Value::as_str).map(str::trim)
-                                && !url.is_empty()
-                            {
-                                out.entry(url.to_string()).or_insert_with(|| label.clone());
-                            }
-                        }
-                    }
-                }
-                for child in obj.values() {
-                    if matches!(child, Value::Array(_) | Value::Object(_)) {
-                        walk(child, depth + 1, out);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut labels = HashMap::new();
-    if let Some(root) = raw {
-        walk(root, 0, &mut labels);
-    }
-    labels
-}
-
-fn is_browsable_card_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
-    }
-    trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("mailto:")
-}
-
-fn map_card_action_link(
-    action_key: &str,
-    link: &GwCardActionLink,
-    raw_labels: &HashMap<String, String>,
-) -> Option<CardAction> {
-    let url = link.url.as_deref().map(str::trim).filter(|u| is_browsable_card_url(u))?;
-    let label =
-        raw_labels.get(action_key).or_else(|| raw_labels.get(url)).cloned().unwrap_or_else(|| "Open link".to_string());
-    Some(CardAction::Link { label, url: url.to_string() })
-}
-
 fn append_embedded_attachments(blocks: &mut Vec<ContentBlock>, c: &Content) {
     let mut seen = Vec::new();
     for att in &c.attachments {
@@ -901,7 +769,7 @@ fn append_embedded_attachments(blocks: &mut Vec<ContentBlock>, c: &Content) {
     }
 }
 
-fn map_gw_attachment(a: &GwAttachment) -> Option<AttachmentRef> {
+pub(crate) fn map_gw_attachment(a: &GwAttachment) -> Option<AttachmentRef> {
     let media = a.media.trim();
     if !is_safe_media_segment(media) {
         return None;
@@ -950,7 +818,7 @@ fn media_kind_from_str(s: &str) -> MediaKind {
     }
 }
 
-fn is_forbidden_placeholder(s: &str) -> bool {
+pub(crate) fn is_forbidden_placeholder(s: &str) -> bool {
     let t = s.trim();
     t.eq_ignore_ascii_case("[system message]")
         || t.eq_ignore_ascii_case("[unknown]")
@@ -958,7 +826,7 @@ fn is_forbidden_placeholder(s: &str) -> bool {
         || t.eq_ignore_ascii_case("[unsupported]")
 }
 
-fn unsupported_content(
+pub(crate) fn unsupported_content(
     platform_type: &str,
     category: UnsupportedCategory,
     title: Option<String>,
@@ -995,7 +863,7 @@ fn ensure_non_empty_blocks(
 }
 
 /// Parses Markdown-formatted Feishu text/post into `channel.v2` Layer-1 [`ContentBlock`]s.
-fn parse_markdown_blocks(input: &str, mentions: &[Mention], self_id: &str) -> Vec<ContentBlock> {
+pub(crate) fn parse_markdown_blocks(input: &str, mentions: &[Mention], self_id: &str) -> Vec<ContentBlock> {
     let mut blocks = Vec::new();
     let lines: Vec<&str> = input.lines().collect();
     let mut i = 0usize;
@@ -1145,7 +1013,7 @@ fn parse_ordered_list_line(trimmed: &str) -> Option<(u32, &str)> {
 
 /// Resolves Feishu `<at user_id="...">Label</at>` tags, `@_user_N` placeholders, `@Name` mentions,
 /// and inline Markdown formatting (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, `[text](url)`).
-fn parse_inlines_with_mentions(text: &str, mentions: &[Mention], self_id: &str) -> Vec<InlineNode> {
+pub(crate) fn parse_inlines_with_mentions(text: &str, mentions: &[Mention], self_id: &str) -> Vec<InlineNode> {
     let mut by_key: HashMap<String, &Mention> = HashMap::new();
     let mut by_user: HashMap<&str, &Mention> = HashMap::new();
     let mut by_name: HashMap<String, &Mention> = HashMap::new();
@@ -1969,7 +1837,7 @@ mod tests {
             ..Default::default()
         };
         let (card_content, _) = message_content(&card_msg, "u_self");
-        assert!(card_content.blocks.iter().any(|b| matches!(b, ContentBlock::Card { card } if card.header.as_ref().is_some_and(|h| h.tone == CardTone::Warn))));
+        assert!(card_content.blocks.iter().any(|b| matches!(b, ContentBlock::Card { card } if card.header.as_ref().is_some_and(|h| h.tone == steve_channel_api::CardTone::Warn))));
         assert!(card_content.plain_fallback.contains("Deploy"));
 
         let unknown_msg = Message {
@@ -2205,5 +2073,77 @@ mod tests {
             Some("https://s1-imfile.feishucdn.com/static-resource/v1/v3_ada_dir~")
         );
         assert_eq!(rec.principal.avatar_asset_id.as_ref().map(AssetId::as_str), Some("a.u.u_ada.djJfYWRh"));
+    }
+
+    #[test]
+    fn legacy_lark_type_system_and_unexpanded_system_emit_structured_unsupported_system_notice() {
+        // Legacy pre-`system_messages.v1` gateway emits `type: "other", lark_type: "system", summary: "[system message]"`.
+        let legacy = Message {
+            id: "m_sys_legacy".into(),
+            chat: "c1".into(),
+            sender: User { id: "0".into(), name: Some("系统消息".into()), ..Default::default() },
+            created_ms: 1_700_000_000_000,
+            content: Content {
+                kind: "other".into(),
+                lark_type: Some("system".into()),
+                summary: Some("[system message]".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(is_system_message(&legacy));
+        let notice = system_notice_from_message(&legacy, "u_self", RemoteSpaceId::from("oc_c1"));
+        assert_eq!(notice.notice_kind, SystemNoticeKind::Other);
+        assert!(notice.actor.is_none());
+        assert_eq!(notice.content.provenance.fidelity, ContentFidelity::SummaryOnly);
+        assert_eq!(notice.content.provenance.platform_type.as_deref(), Some("feishu_system"));
+        assert!(notice.content.validate().is_ok());
+        assert!(matches!(
+            notice.content.blocks.as_slice(),
+            [ContentBlock::Unsupported { unsupported }]
+                if unsupported.category == UnsupportedCategory::System
+                    && unsupported.platform_type == "feishu_system"
+                    && unsupported.title.is_none()
+        ));
+
+        // Unexpanded `Content::System` with `unknown: true` and `summary: None` emits structured `Unsupported`.
+        let unexpanded = Message {
+            id: "m_sys_unk".into(),
+            chat: "c1".into(),
+            sender: User { id: "0".into(), kind: Some("system".into()), ..Default::default() },
+            created_ms: 1_700_000_001_000,
+            content: Content {
+                kind: "system".into(),
+                unknown: true,
+                system_type: Some(42),
+                reason: Some("missing_template".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(is_system_message(&unexpanded));
+        let unk_notice = system_notice_from_message(&unexpanded, "u_self", RemoteSpaceId::from("oc_c1"));
+        assert!(unk_notice.content.validate().is_ok());
+        assert!(matches!(
+            unk_notice.content.blocks.as_slice(),
+            [ContentBlock::Unsupported { unsupported }]
+                if unsupported.category == UnsupportedCategory::System
+                    && unsupported.platform_type == "feishu_system_42"
+                    && unsupported.title.is_none()
+        ));
+    }
+
+    #[test]
+    fn system_search_hit_uses_structured_fields_without_treating_omitted_sender_as_system() {
+        assert!(is_system_search_hit(Some("0"), None, None, None));
+        assert!(is_system_search_hit(Some(" 0 "), None, None, None));
+        assert!(is_system_search_hit(Some(""), None, None, None));
+        assert!(is_system_search_hit(Some("71001"), Some("SYSTEM"), None, None));
+        assert!(is_system_search_hit(None, None, Some("system"), None));
+        assert!(is_system_search_hit(None, None, Some("other"), Some("system")));
+
+        // Omitted sender or normal human sender without system markers must NOT be dropped.
+        assert!(!is_system_search_hit(None, None, None, None));
+        assert!(!is_system_search_hit(Some("ou_user_1"), Some("user"), Some("text"), None));
     }
 }

@@ -123,6 +123,16 @@ pub enum ConfigError {
     Data { path: PathBuf, source: std::io::Error },
 }
 
+/// Bounded sub-timeout for best-effort reaction hydration (`reactions.list` / `messages.get`),
+/// kept well below the Hub's 15 s history budget so a slow gateway degrades without failing the page.
+pub const DEFAULT_REACTION_HYDRATE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Cooldown after a failed or timed-out fallback `reactions.list` / `messages.get` query before retrying.
+pub const DEFAULT_FALLBACK_REACTION_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Sliding rate-limit window for fallback `reactions.list` / `messages.get` background retries.
+pub const DEFAULT_FALLBACK_REACTION_WINDOW: Duration = Duration::from_secs(10);
+
 /// Timeouts and intervals for gateway communication. Tests shorten these for fast execution.
 #[derive(Debug, Clone)]
 pub struct Timing {
@@ -130,6 +140,12 @@ pub struct Timing {
     pub health_tick: Duration,
     /// The longest wait for one gateway RPC answer.
     pub call_timeout: Duration,
+    /// Bounded sub-timeout for best-effort history/fallback reaction hydration.
+    pub reaction_hydrate_timeout: Duration,
+    /// Cooldown applied after a fallback `reactions.list` / `messages.get` failure or timeout.
+    pub fallback_reaction_cooldown: Duration,
+    /// Sliding rate-limit window for fallback `reactions.list` / `messages.get` background queries.
+    pub fallback_reaction_window: Duration,
     /// Reconnect backoff towards the gateway, first and longest wait.
     pub reconnect_min: Duration,
     pub reconnect_max: Duration,
@@ -139,6 +155,10 @@ pub struct Timing {
     pub gateway_idle: Duration,
     /// Negative-cache retry window when a non-DM gateway chat temporarily lacks an `oc_` ID.
     pub oc_miss_retry: Duration,
+    /// Shared wall-clock budget per realtime feeder event for space and sender-name resolution.
+    pub realtime_enrich_budget: Duration,
+    /// In-memory negative-cache TTL after an unresolvable or timed-out sender-name lookup.
+    pub sender_miss_ttl: Duration,
 }
 
 impl Default for Timing {
@@ -146,14 +166,26 @@ impl Default for Timing {
         Self {
             health_tick: Duration::from_secs(15),
             call_timeout: Duration::from_secs(30),
+            reaction_hydrate_timeout: DEFAULT_REACTION_HYDRATE_TIMEOUT,
+            fallback_reaction_cooldown: DEFAULT_FALLBACK_REACTION_COOLDOWN,
+            fallback_reaction_window: DEFAULT_FALLBACK_REACTION_WINDOW,
             reconnect_min: Duration::from_secs(1),
             reconnect_max: Duration::from_secs(30),
             hello_wait: Duration::from_secs(5),
             gateway_idle: Duration::from_secs(70),
             oc_miss_retry: crate::chat_map::OC_MISS_RETRY_TTL,
+            realtime_enrich_budget: DEFAULT_REALTIME_ENRICH_BUDGET,
+            sender_miss_ttl: DEFAULT_SENDER_MISS_TTL,
         }
     }
 }
+
+/// Default wall-clock budget shared by space and sender-name resolution on the realtime feeder path.
+/// Keeps a slow/hanging gateway RPC from causing head-of-line stalls across subsequent events.
+pub const DEFAULT_REALTIME_ENRICH_BUDGET: Duration = Duration::from_secs(2);
+
+/// Default in-memory negative-cache TTL for unresolvable or timed-out senders.
+pub const DEFAULT_SENDER_MISS_TTL: Duration = crate::name_book::DEFAULT_SENDER_MISS_TTL;
 
 /// Gateway endpoints derived from `gateway_url`: agent WebSocket, HTTP media download base, and HTTP upload route.
 #[derive(Debug, Clone, PartialEq, Eq)]
