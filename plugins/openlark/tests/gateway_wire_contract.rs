@@ -94,7 +94,10 @@ async fn changes_subscribe_sends_only_valid_openlark_protocol_change_kinds() {
         serde_json::from_value(sub_params).expect("changes.subscribe must pass deny_unknown_fields");
     assert!(parsed.from_head);
     assert_eq!(parsed.after, None);
-    assert_eq!(parsed.kinds, vec![StrictChangeKind::Message, StrictChangeKind::Reaction, StrictChangeKind::Gap]);
+    assert_eq!(
+        parsed.kinds,
+        vec![StrictChangeKind::Message, StrictChangeKind::Chat, StrictChangeKind::Reaction, StrictChangeKind::Gap]
+    );
 
     let _ = stop_tx.send(true);
 }
@@ -512,6 +515,86 @@ async fn reactions_events_v1_feature_name_and_nested_reaction_change_origins() {
     let InboundEvent::ReactionChanged(r3) = e3 else { unreachable!() };
     assert_eq!(r3.actor_origin, ActorOrigin::SelfViaPlugin { idempotency_key: None });
     assert_eq!(r3.op, ReactionOp::Add);
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn realtime_structured_reaction_without_inline_name_resolves_name_book_and_self_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::full()).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let hello = driver.hello().await.unwrap();
+    let expected_self_name = hello.self_principal.display_name.clone();
+    assert!(expected_self_name.is_some(), "MockGateway self identity must carry display_name");
+
+    let (_sub, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+    {
+        let mut st = gw.state.lock().await;
+        // First seed PEER display name into `name_book` via a named reaction.
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": "upsert",
+            "message_id": "7200000000000000401",
+            "chat": SPACE_ID,
+            "mine": false,
+            "at_ms": 1_730_000_060_000_i64,
+            "reaction": {
+                "action": "add",
+                "emoji": "THUMBSUP",
+                "user": { "id": PEER, "name": "Bob", "kind": "user" },
+                "at_ms": 1_730_000_060_000_i64,
+                "mine": false,
+                "auto": false
+            }
+        }));
+        // Then emit a PEER structured reaction WITHOUT inline name -> resolves from `name_book`.
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": "upsert",
+            "message_id": "7200000000000000402",
+            "chat": SPACE_ID,
+            "mine": false,
+            "at_ms": 1_730_000_061_000_i64,
+            "reaction": {
+                "action": "add",
+                "emoji": "SMILE",
+                "user": { "id": PEER, "kind": "user" },
+                "at_ms": 1_730_000_061_000_i64,
+                "mine": false,
+                "auto": false
+            }
+        }));
+        // And emit a self structured reaction WITHOUT inline name -> resolves from gateway `identity`.
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": "upsert",
+            "message_id": "7200000000000000403",
+            "chat": SPACE_ID,
+            "mine": true,
+            "at_ms": 1_730_000_062_000_i64,
+            "reaction": {
+                "action": "add",
+                "emoji": "FullMoonFace",
+                "user": { "id": ME, "kind": "user" },
+                "at_ms": 1_730_000_062_000_i64,
+                "mine": true,
+                "auto": false
+            }
+        }));
+    }
+
+    let _seed = next_event(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let e_peer = next_event(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let InboundEvent::ReactionChanged(r_peer) = e_peer else { unreachable!() };
+    assert_eq!(r_peer.actor.display_name.as_deref(), Some("Bob"));
+    assert_eq!(r_peer.actor.name_source, Some(steve_channel_api::NameResolutionSource::CachedRoster));
+
+    let e_self = next_event(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let InboundEvent::ReactionChanged(r_self) = e_self else { unreachable!() };
+    assert_eq!(r_self.actor.display_name, expected_self_name);
+    assert_eq!(r_self.emoji, EmojiRef::unicode("🌝"));
 
     let _ = stop_tx.send(true);
 }
@@ -3171,4 +3254,127 @@ async fn reaction_worker_aborts_inflight_messages_get_promptly_on_stop() {
         elapsed < Duration::from_millis(500),
         "reaction worker must exit promptly on stop instead of waiting for 5s messages.get (took {elapsed:?})"
     );
+}
+
+#[tokio::test]
+async fn chat_changes_emit_space_updated_and_ignore_noisy_unavatar_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::full();
+    state.chats.insert(
+        "7200999".to_string(),
+        json!({
+            "id": "7200999",
+            "oc": "oc_chat_events_1",
+            "kind": "group",
+            "name": "Group One",
+            "external": false,
+            "member_count": 5,
+            "bot_count": 1,
+        }),
+    );
+
+    let gw = MockGateway::start(state).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let _hello = driver.hello().await.unwrap();
+    gw.wait_for_subscribe_gen(0).await;
+
+    let (_, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+
+    // Prime space cache so diff detects AvatarChanged cleanly.
+    let meta = driver.get_space(&RemoteSpaceId::from("oc_chat_events_1")).await.unwrap();
+    assert!(meta.avatar_asset_id.is_none());
+
+    // 1. `op: "upsert"` with new avatar emits `AvatarChanged` (resolving to `oc_`).
+    gw.state.lock().await.broadcast_change(json!({
+        "kind": "chat",
+        "op": "upsert",
+        "at_ms": 1_730_000_050_000_i64,
+        "chat": {
+            "id": "7200999",
+            "oc": "oc_chat_events_1",
+            "kind": "group",
+            "name": "Group One",
+            "external": false,
+            "member_count": 5,
+            "bot_count": 1,
+            "avatar_ref": "a.c.7200999.v1_new_ava"
+        }
+    }));
+    let ev1 = next_event(&mut rx, |e| matches!(e, InboundEvent::SpaceUpdated(_))).await;
+    let InboundEvent::SpaceUpdated(s1) = ev1 else { unreachable!() };
+    assert_eq!(s1.space_id.as_str(), "oc_chat_events_1");
+    assert_eq!(s1.change, steve_channel_api::SpaceChangeKind::AvatarChanged);
+    assert_eq!(
+        s1.metadata.as_ref().and_then(|m| m.avatar_asset_id.as_ref()).map(|a| a.as_str()),
+        Some("a.c.7200999.v1_new_ava")
+    );
+
+    // 2. Identical `op: "upsert"` AND bare `op: "update"` feed-card bump emit nothing and call NO `chats.get`.
+    let calls_before = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "chats.get").count();
+    {
+        let mut st = gw.state.lock().await;
+        st.broadcast_change(json!({
+            "kind": "chat",
+            "op": "upsert",
+            "at_ms": 1_730_000_051_000_i64,
+            "chat": {
+                "id": "7200999",
+                "oc": "oc_chat_events_1",
+                "kind": "group",
+                "name": "Group One",
+                "external": false,
+                "member_count": 5,
+                "bot_count": 1,
+                "avatar_ref": "a.c.7200999.v1_new_ava"
+            }
+        }));
+        st.broadcast_change(json!({
+            "kind": "chat",
+            "op": "update",
+            "at_ms": 1_730_000_052_000_i64,
+            "chat": "7200999"
+        }));
+    }
+
+    // 3. Hydrated `op: "update"` carrying a changed `avatar_ref` DOES emit `AvatarChanged` without `chats.get`.
+    gw.state.lock().await.broadcast_change(json!({
+        "kind": "chat",
+        "op": "update",
+        "at_ms": 1_730_000_053_000_i64,
+        "chat": {
+            "id": "7200999",
+            "oc": "oc_chat_events_1",
+            "kind": "group",
+            "name": "Group One",
+            "external": false,
+            "member_count": 5,
+            "bot_count": 1,
+            "avatar_ref": "a.c.7200999.v2_feed_ava"
+        }
+    }));
+    let ev2 = next_event(&mut rx, |e| matches!(e, InboundEvent::SpaceUpdated(_))).await;
+    let InboundEvent::SpaceUpdated(s2) = ev2 else { unreachable!() };
+    assert_eq!(s2.change, steve_channel_api::SpaceChangeKind::AvatarChanged);
+    assert_eq!(
+        s2.metadata.as_ref().and_then(|m| m.avatar_asset_id.as_ref()).map(|a| a.as_str()),
+        Some("a.c.7200999.v2_feed_ava")
+    );
+    let calls_after = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "chats.get").count();
+    assert_eq!(calls_after, calls_before, "noisy chat updates must never issue extra chats.get RPCs");
+
+    // 4. `op: "delete"` emits `SpaceChangeKind::Left`.
+    gw.state.lock().await.broadcast_change(json!({
+        "kind": "chat",
+        "op": "delete",
+        "at_ms": 1_730_000_054_000_i64,
+        "chat": "7200999"
+    }));
+    let ev3 = next_event(&mut rx, |e| matches!(e, InboundEvent::SpaceUpdated(_))).await;
+    let InboundEvent::SpaceUpdated(s3) = ev3 else { unreachable!() };
+    assert_eq!(s3.space_id.as_str(), "oc_chat_events_1");
+    assert_eq!(s3.change, steve_channel_api::SpaceChangeKind::Left);
+    assert!(s3.metadata.is_none());
+
+    let _ = stop_tx.send(true);
 }

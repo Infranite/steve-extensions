@@ -891,8 +891,8 @@ pub(crate) fn parse_markdown_blocks(input: &str, mentions: &[Mention], self_id: 
             blocks.push(ContentBlock::CodeBlock { language, code: code_lines.join("\n") });
             continue;
         }
-        // Divider.
-        if trimmed == "---" || trimmed == "***" {
+        // Divider (`---`, `***`, `___`).
+        if is_md_divider(trimmed) {
             blocks.push(ContentBlock::Divider);
             i += 1;
             continue;
@@ -927,11 +927,13 @@ pub(crate) fn parse_markdown_blocks(input: &str, mentions: &[Mention], self_id: 
             continue;
         }
         // Unordered list.
-        if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
             let mut items = Vec::new();
             while i < lines.len() {
                 let t = lines[i].trim();
-                if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+                if let Some(rest) =
+                    t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("+ "))
+                {
                     items.push(vec![ContentBlock::Paragraph {
                         inlines: parse_inlines_with_mentions(rest, mentions, self_id),
                     }]);
@@ -969,12 +971,12 @@ pub(crate) fn parse_markdown_blocks(input: &str, mentions: &[Mention], self_id: 
             let t = lines[i].trim();
             if t.is_empty()
                 || t.starts_with("```")
-                || t == "---"
-                || t == "***"
+                || is_md_divider(t)
                 || parse_heading_line(t).is_some()
                 || t.starts_with("> ")
                 || t.starts_with("- ")
                 || t.starts_with("* ")
+                || t.starts_with("+ ")
                 || parse_ordered_list_line(t).is_some()
             {
                 break;
@@ -994,6 +996,11 @@ pub(crate) fn parse_markdown_blocks(input: &str, mentions: &[Mention], self_id: 
         }
     }
     blocks
+}
+
+fn is_md_divider(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 3 && matches!(bytes[0], b'-' | b'*' | b'_') && bytes.iter().all(|&b| b == bytes[0])
 }
 
 fn parse_heading_line(trimmed: &str) -> Option<(u8, &str)> {
@@ -1056,6 +1063,19 @@ pub(crate) fn parse_inlines_with_mentions(text: &str, mentions: &[Mention], self
             continue;
         }
 
+        // 1b. Markdown angle-bracket autolink `<http://...>` / `<https://...>`.
+        if (text[i..].starts_with("<https://") || text[i..].starts_with("<http://"))
+            && let Some(gt) = text[i + 1..].find('>')
+        {
+            let url = &text[i + 1..i + 1 + gt];
+            if !url.chars().any(char::is_whitespace) && !url.contains('<') {
+                flush_buf(&mut buf, &mut out);
+                out.push(InlineNode::link(url, vec![InlineNode::text(url)]));
+                i += 1 + gt + 1;
+                continue;
+            }
+        }
+
         // 2. Feishu `@_user_N` placeholder.
         if text[i..].starts_with("@_user_") {
             let rest = &text[i + 7..];
@@ -1095,12 +1115,38 @@ pub(crate) fn parse_inlines_with_mentions(text: &str, mentions: &[Mention], self
             }
         }
 
+        // 3b. Inline Markdown external image link `![alt](url)`.
+        if bytes[i] == b'!'
+            && bytes.get(i + 1) == Some(&b'[')
+            && let Some((consumed, url, alt_raw)) = parse_inline_link_inner(&text[i + 1..], true)
+        {
+            flush_buf(&mut buf, &mut out);
+            let label = if alt_raw.trim().is_empty() {
+                vec![InlineNode::text(url)]
+            } else {
+                parse_inlines_with_mentions(alt_raw, mentions, self_id)
+            };
+            out.push(InlineNode::link(url, label));
+            i += 1 + consumed;
+            continue;
+        }
+
         // 4. Inline Markdown links `[label](url)`.
         if bytes[i] == b'['
             && let Some((consumed, url, label_raw)) = parse_inline_link(&text[i..])
         {
             flush_buf(&mut buf, &mut out);
             out.push(InlineNode::link(url, parse_inlines_with_mentions(label_raw, mentions, self_id)));
+            i += consumed;
+            continue;
+        }
+
+        // 4b. Feishu inline emoji tokens `[Key]` / `[名称]` (including gateway `emotion` elements).
+        if bytes[i] == b'['
+            && let Some((consumed, emoji)) = crate::emoji::parse_inline_lark_emoji(&text[i..])
+        {
+            flush_buf(&mut buf, &mut out);
+            out.push(InlineNode::Emoji { emoji });
             i += consumed;
             continue;
         }
@@ -1183,15 +1229,74 @@ fn mention_node_from_id(uid: &str, label: Option<&str>, m: Option<&Mention>, sel
 }
 
 fn parse_inline_link(slice: &str) -> Option<(usize, &str, &str)> {
-    let close_bracket = slice[1..].find(']')? + 1;
-    if slice.as_bytes().get(close_bracket + 1) != Some(&b'(') {
+    parse_inline_link_inner(slice, false)
+}
+
+/// Parses `[label](http(s)://url)` with balanced `[...]` inside the label and balanced `(...)` in the URL.
+fn parse_inline_link_inner(slice: &str, allow_empty_label: bool) -> Option<(usize, &str, &str)> {
+    let bytes = slice.as_bytes();
+    if bytes.first() != Some(&b'[') {
         return None;
     }
+
+    let mut depth = 1usize;
+    let mut pos = 1usize;
+    let mut close_bracket = None;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => {
+                pos += 1;
+                if let Some(ch) = slice[pos..].chars().next() {
+                    pos += ch.len_utf8();
+                }
+                continue;
+            }
+            b'\n' | b'\r' => return None,
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_bracket = Some(pos);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+
+    let close_bracket = close_bracket?;
+    if bytes.get(close_bracket + 1) != Some(&b'(') {
+        return None;
+    }
+
     let url_start = close_bracket + 2;
-    let close_paren = slice[url_start..].find(')')? + url_start;
+    let mut paren_depth = 1usize;
+    let mut close_paren = None;
+    for (off, ch) in slice[url_start..].char_indices() {
+        if ch.is_ascii_whitespace() || ch.is_ascii_control() {
+            return None;
+        }
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    close_paren = Some(url_start + off);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let close_paren = close_paren?;
     let label = &slice[1..close_bracket];
     let url = slice[url_start..close_paren].trim();
-    if label.is_empty() || url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
+    if (!allow_empty_label && label.trim().is_empty())
+        || url.is_empty()
+        || (!url.starts_with("http://") && !url.starts_with("https://"))
+    {
         return None;
     }
     Some((close_paren + 1, url, label))
@@ -2145,5 +2250,97 @@ mod tests {
         // Omitted sender or normal human sender without system markers must NOT be dropped.
         assert!(!is_system_search_hit(None, None, None, None));
         assert!(!is_system_search_hit(Some("ou_user_1"), Some("user"), Some("text"), None));
+    }
+
+    #[test]
+    fn parse_markdown_handles_nested_bracket_links_balanced_parens_autolinks_and_lists() {
+        let md = concat!(
+            "Alert: [[P1][RS] Primary Cluster](https://ops.example.invalid/wiki/Item_(v2)) and [1 [MiniApp]](https://apps.example.invalid/m/1)\n",
+            "Broken [outer [ok](https://ops.example.invalid/ok) · <https://docs.example.invalid/ref>\n",
+            "Inline ext image: ![chart](https://cdn.example.invalid/c.png) ![](https://cdn.example.invalid/d.png)\n",
+            "___\n",
+            "+ item alpha\n",
+            "+ item beta"
+        );
+        let blocks = parse_markdown_blocks(md, &[], "u_self");
+        assert!(matches!(blocks[0], ContentBlock::Paragraph { .. }));
+        let ContentBlock::Paragraph { inlines } = &blocks[0] else { panic!() };
+        let links: Vec<(&str, String)> = inlines
+            .iter()
+            .filter_map(|n| match n {
+                InlineNode::Link { url, label } => Some((
+                    url.as_str(),
+                    label
+                        .iter()
+                        .filter_map(|l| match l {
+                            InlineNode::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                ("https://ops.example.invalid/wiki/Item_(v2)", "[P1][RS] Primary Cluster".to_string()),
+                ("https://apps.example.invalid/m/1", "1 [MiniApp]".to_string()),
+                ("https://ops.example.invalid/ok", "ok".to_string()),
+                ("https://docs.example.invalid/ref", "https://docs.example.invalid/ref".to_string()),
+                ("https://cdn.example.invalid/c.png", "chart".to_string()),
+                ("https://cdn.example.invalid/d.png", "https://cdn.example.invalid/d.png".to_string()),
+            ]
+        );
+        assert!(matches!(blocks[1], ContentBlock::Divider));
+        assert!(matches!(&blocks[2], ContentBlock::List { ordered: false, items, .. } if items.len() == 2));
+    }
+
+    #[test]
+    fn inline_emoji_tokens_map_to_unicode_without_breaking_code_links_or_tags() {
+        let single = parse_inlines_with_mentions("[FullMoonFace]", &[], "u_self");
+        assert_eq!(single, vec![InlineNode::Emoji { emoji: steve_channel_api::EmojiRef::unicode("🌝") }]);
+
+        let mixed = parse_markdown_blocks(
+            "Nice work [FullMoonFace] [赞] `[FullMoonFace]` [card] [LGTM] [OK] [FullMoonFace](https://example.invalid/moon)\n```\n[FullMoonFace]\n```",
+            &[],
+            "u_self",
+        );
+        assert_eq!(mixed.len(), 2);
+        let ContentBlock::Paragraph { inlines } = &mixed[0] else { panic!("expected paragraph") };
+        assert!(inlines.contains(&InlineNode::Emoji { emoji: steve_channel_api::EmojiRef::unicode("🌝") }));
+        assert!(inlines.contains(&InlineNode::Emoji { emoji: steve_channel_api::EmojiRef::unicode("👍") }));
+        assert!(
+            inlines
+                .contains(&InlineNode::styled(TextStyleFlags::NONE.code(), vec![InlineNode::text("[FullMoonFace]")]))
+        );
+        assert!(
+            inlines.iter().any(|n| matches!(n, InlineNode::Link { url, .. } if url == "https://example.invalid/moon"))
+        );
+        let rendered_plain = MessageContent::from_blocks(
+            vec![ContentBlock::Paragraph { inlines: inlines.clone() }],
+            ContentProvenance { fidelity: ContentFidelity::Full, native_url: None, platform_type: None },
+        )
+        .plain_fallback;
+        assert!(rendered_plain.contains("🌝"));
+        assert!(rendered_plain.contains("👍"));
+        assert!(rendered_plain.contains("[card]"));
+        assert!(rendered_plain.contains("[LGTM]"));
+        assert!(rendered_plain.contains("[OK]"));
+        assert!(matches!(&mixed[1], ContentBlock::CodeBlock { code, .. } if code == "[FullMoonFace]"));
+
+        // Card-v2 nested-bracket links compose cleanly with fidelity-0217 inline emoji tokens.
+        let nested_link =
+            parse_inlines_with_mentions("[[Tag] [FullMoonFace]](https://example.invalid/x)", &[], "u_self");
+        assert_eq!(
+            nested_link,
+            vec![InlineNode::link(
+                "https://example.invalid/x",
+                vec![
+                    InlineNode::text("[Tag] "),
+                    InlineNode::Emoji { emoji: steve_channel_api::EmojiRef::unicode("🌝") },
+                ],
+            )]
+        );
     }
 }

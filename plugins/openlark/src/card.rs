@@ -36,6 +36,13 @@ const MAX_UPGRADE_STUB_CHARS: usize = 160;
 const MAX_TEXT_DEPTH: usize = 12;
 const MAX_ACTION_OPTIONS: usize = 50;
 const MAX_URL_BYTES: usize = 2_048;
+const MAX_FIELD_LABEL_CHARS: usize = 60;
+const MAX_FIELD_VALUE_CHARS: usize = 240;
+const MAX_CONTAINER_LABEL_CHARS: usize = 60;
+const MIN_EPOCH_MS: i64 = 0;
+const MAX_EPOCH_MS: i64 = 4_102_444_800_000;
+const MAX_FENCE_INDENT: usize = 3;
+const MIN_FENCE_LEN: usize = 3;
 const DEFAULT_LOCALE_ORDER: [&str; 3] = ["zh_cn", "en_us", "ja_jp"];
 const LARK_CALLBACK_PATH_FRAGMENT: &str = "/card/api/";
 
@@ -264,6 +271,7 @@ pub fn map_card_content(
     let mut builder = CardBuilder::new(c, mentions, self_id);
 
     if let Some(raw) = c.raw.as_ref().filter(|v| v.is_object()) {
+        builder.mark_header_icon_used(raw);
         builder.walk_root(raw);
     }
 
@@ -274,13 +282,15 @@ pub fn map_card_content(
         if is_forbidden_or_stub(md) {
             builder.had_downgrade_stub = true;
         } else {
-            let parsed = parse_card_markdown_blocks(md, mentions, self_id);
-            builder.push_body_blocks(parsed);
+            builder.push_plain_or_stub(md, false);
         }
     }
 
     builder.append_remaining_attachments();
     builder.append_remaining_actions();
+    if let Some(raw) = c.raw.as_ref().filter(|v| v.is_object()) {
+        builder.append_card_link_action(raw);
+    }
 
     let footer = if let Some(ContentBlock::Footer { .. }) = builder.body.last() {
         match builder.body.pop() {
@@ -309,7 +319,8 @@ pub fn map_card_content(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !is_forbidden_or_stub(s))
-                .map(str::to_string),
+                .map(str::to_string)
+                .or_else(|| extract_raw_config_summary(c.raw.as_ref(), mentions)),
             native_url,
         );
     }
@@ -461,19 +472,155 @@ fn extract_raw_text(val: &Value, mentions: &[Mention], depth: usize) -> String {
     }
 }
 
+fn non_empty_object(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| !o.is_empty())
+}
+
+fn select_body_value(obj: &Map<String, Value>) -> Option<&Value> {
+    obj.get("newBody").filter(|v| non_empty_object(v)).or_else(|| obj.get("body").filter(|v| non_empty_object(v)))
+}
+
+fn element_children(p: &Value) -> &[Value] {
+    if let Some(i18n) = p.get("i18nElements").or_else(|| p.get("i18n_elements")).and_then(Value::as_object)
+        && let Some(arr) = pick_i18n_entry(i18n).and_then(Value::as_array)
+        && !arr.is_empty()
+    {
+        return arr.as_slice();
+    }
+    p.get("elements").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+}
+
+fn find_body_card_header(root: &Map<String, Value>) -> Option<&Value> {
+    let body = select_body_value(root)?;
+    element_children(props_of(body))
+        .iter()
+        .find(|el| el.get("tag").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("card_header")))
+}
+
+fn find_raw_header_object(root: &Map<String, Value>) -> Option<&Value> {
+    root.get("header")
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            root.get("i18n_header")
+                .or_else(|| root.get("i18nHeader"))
+                .and_then(Value::as_object)
+                .and_then(pick_i18n_entry)
+                .filter(|v| v.is_object())
+        })
+        .or_else(|| find_body_card_header(root))
+}
+
+fn extract_raw_config_summary(raw: Option<&Value>, mentions: &[Mention]) -> Option<String> {
+    let root = raw?.as_object()?;
+    let cfg = root.get("config").and_then(Value::as_object)?;
+    let sum = cfg.get("summary")?;
+    let text = extract_raw_text(sum, mentions, 0);
+    (!text.is_empty() && !is_forbidden_or_stub(&text)).then_some(text)
+}
+
+fn extract_raw_card_link_url(raw: &Value) -> Option<String> {
+    let root = raw.as_object()?;
+    let link = root.get("card_link").or_else(|| root.get("cardLink"))?;
+    if let Some(s) = link.as_str().filter(|u| is_browsable_card_url(u)) {
+        return Some(s.trim().to_string());
+    }
+    let obj = props_of(link).as_object()?;
+    for key in ["pc_url", "pcUrl", "url", "default_url", "defaultUrl", "ios_url", "iosUrl", "android_url", "androidUrl"]
+    {
+        if let Some(u) = obj.get(key).and_then(Value::as_str).filter(|u| is_browsable_card_url(u)) {
+            return Some(u.trim().to_string());
+        }
+    }
+    None
+}
+
+fn extract_slot_scalar(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        Value::Number(n) => n.as_u64().map(|u| u.to_string()).or_else(|| n.as_i64().map(|i| i.to_string())),
+        _ => None,
+    }
+}
+
+fn extract_nested_image_key_rec(val: &Value, depth: usize) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        Value::Object(obj) => {
+            for field in ["image_key", "img_key", "imgKey", "token"] {
+                if let Some(s) = obj.get(field).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(s.to_string());
+                }
+            }
+            pick_i18n_entry(obj).and_then(|sub| extract_nested_image_key_rec(sub, depth + 1))
+        }
+        _ => None,
+    }
+}
+
+fn extract_image_lookup_keys(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |k: String| {
+        if !k.is_empty() && !out.contains(&k) {
+            out.push(k);
+        }
+    };
+    let props = props_of(v);
+    let scopes: [&Value; 2] = if std::ptr::eq(props, v) { [props, props] } else { [props, v] };
+    let scope_count = if std::ptr::eq(props, v) { 1 } else { 2 };
+
+    // Slot IDs first (`property.imageID` / `imageId` / `image_id` + i18n variants).
+    for scope in &scopes[..scope_count] {
+        let Some(obj) = scope.as_object() else { continue };
+        for field in ["imageID", "imageId", "image_id"] {
+            if let Some(id) = obj.get(field).and_then(extract_slot_scalar) {
+                push_unique(id);
+            }
+        }
+        for i18n_field in ["i18nImageID", "i18nImageId", "i18n_image_id"] {
+            if let Some(i18n) = obj.get(i18n_field).and_then(Value::as_object)
+                && let Some(id) = pick_i18n_entry(i18n).and_then(extract_slot_scalar)
+            {
+                push_unique(id);
+            }
+        }
+    }
+
+    // Image keys (`img_key`, `imgKey`, `image_key`, `imageKey`, `token` + i18n variants).
+    for scope in &scopes[..scope_count] {
+        let Some(obj) = scope.as_object() else { continue };
+        for field in ["img_key", "imgKey", "image_key", "imageKey", "token"] {
+            if let Some(k) = obj.get(field).and_then(|val| extract_nested_image_key_rec(val, 0)) {
+                push_unique(k);
+            }
+        }
+        for i18n_field in ["i18n_img_key", "i18nImgKey", "i18n_image_key", "i18nImageKey"] {
+            if let Some(i18n) = obj.get(i18n_field).and_then(Value::as_object)
+                && let Some(k) = pick_i18n_entry(i18n).and_then(|val| extract_nested_image_key_rec(val, 0))
+            {
+                push_unique(k);
+            }
+        }
+    }
+
+    out
+}
+
 fn extract_raw_card_header(
     raw: Option<&Value>,
     fallback_title: Option<&str>,
     mentions: &[Mention],
 ) -> Option<CardHeader> {
     let root = raw?.as_object()?;
-    let header_val = root.get("header").filter(|v| v.is_object()).or_else(|| {
-        root.get("i18n_header")
-            .or_else(|| root.get("i18nHeader"))
-            .and_then(Value::as_object)
-            .and_then(pick_i18n_entry)
-            .filter(|v| v.is_object())
-    });
+    let header_val = find_raw_header_object(root);
 
     let Some(h) = header_val else {
         let title = root
@@ -487,10 +634,23 @@ fn extract_raw_card_header(
 
     let hp = props_of(h);
     let hp_obj = hp.as_object()?;
-    let title = hp_obj
-        .get("title")
-        .map(|v| extract_raw_text(v, mentions, 0))
-        .filter(|s| !s.is_empty() && !is_forbidden_or_stub(s))
+    let title = ["title", "main_title", "mainTitle"]
+        .into_iter()
+        .find_map(|k| {
+            hp_obj
+                .get(k)
+                .map(|v| extract_raw_text(v, mentions, 0))
+                .filter(|s| !s.is_empty() && !is_forbidden_or_stub(s))
+        })
+        .or_else(|| {
+            hp_obj
+                .get("i18n_title")
+                .or_else(|| hp_obj.get("i18nTitle"))
+                .and_then(Value::as_object)
+                .and_then(pick_i18n_entry)
+                .map(|v| extract_raw_text(v, mentions, 0))
+                .filter(|s| !s.is_empty() && !is_forbidden_or_stub(s))
+        })
         .or_else(|| {
             fallback_title.map(str::trim).filter(|s| !s.is_empty() && !is_forbidden_or_stub(s)).map(str::to_string)
         })?;
@@ -499,6 +659,13 @@ fn extract_raw_card_header(
     if let Some(sub) = hp_obj
         .get("subtitle")
         .or_else(|| hp_obj.get("subTitle"))
+        .or_else(|| {
+            hp_obj
+                .get("i18n_subtitle")
+                .or_else(|| hp_obj.get("i18nSubtitle"))
+                .and_then(Value::as_object)
+                .and_then(pick_i18n_entry)
+        })
         .map(|v| extract_raw_text(v, mentions, 0))
         .filter(|s| !s.is_empty() && !is_forbidden_or_stub(s))
     {
@@ -625,7 +792,7 @@ fn parse_tag_attrs(attrs: &str) -> Vec<(&str, &str)> {
                     let val_start = pos;
                     while pos < len {
                         let ch = attrs[pos..].chars().next().expect("pos < len");
-                        if ch.is_ascii_whitespace() || ch == '/' || ch == '>' {
+                        if ch.is_ascii_whitespace() || ch == '>' || (ch == '/' && attrs[pos + 1..].starts_with('>')) {
                             break;
                         }
                         pos += ch.len_utf8();
@@ -654,11 +821,116 @@ fn strip_tag_only(tag: &str, name: &str) -> bool {
     lower == format!("<{name}>") || lower == format!("</{name}>") || lower.starts_with(&format!("<{name} "))
 }
 
-/// Normalizes Feishu Card Markdown pseudo-HTML tags (`<br>`, `<at>`, `<link>`, `<font>`, `<text_tag>`,
-/// `<number_tag>`, `<local_datetime>`, `<person>`, `<b>`, `<i>`, `<s>`, `<u>`) into clean Markdown
+fn format_epoch_ms_utc(ms: i64) -> Option<String> {
+    if !(MIN_EPOCH_MS..=MAX_EPOCH_MS).contains(&ms) {
+        return None;
+    }
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+
+    // Howard Hinnant's `civil_from_days` algorithm (UTC proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    Some(format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02} UTC"))
+}
+
+/// Normalizes Feishu Card Markdown pseudo-HTML tags (`<br>`, `<hr>`, `<at>`, `<a>`/`<link>`, `<font>`,
+/// `<text_tag>`, `<number_tag>`, `<local_datetime>`, `<person>`, `<b>`, `<i>`, `<s>`, `<u>`) into clean Markdown
 /// understood by `parse_markdown_blocks` + `parse_inlines_with_mentions`.
 fn normalize_card_markdown(input: &str, mentions: &[Mention]) -> String {
     normalize_card_markdown_depth(input, mentions, 0)
+}
+
+fn find_inline_code_span_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'`') {
+        return None;
+    }
+    let mut pos = start;
+    while bytes.get(pos) == Some(&b'`') {
+        pos += 1;
+    }
+    let open_len = pos - start;
+    let line_end = s[pos..].find('\n').map_or(s.len(), |rel| pos + rel);
+    while pos < line_end {
+        if bytes[pos] == b'`' {
+            let run_start = pos;
+            while pos < line_end && bytes[pos] == b'`' {
+                pos += 1;
+            }
+            if pos - run_start == open_len {
+                return Some(pos);
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    None
+}
+
+fn find_fenced_code_block_span(s: &str, start: usize) -> Option<(usize, bool)> {
+    let bytes = s.as_bytes();
+    if start > 0 && bytes[start - 1] != b'\n' {
+        return None;
+    }
+    let mut pos = start;
+    let mut spaces = 0usize;
+    while spaces < MAX_FENCE_INDENT && bytes.get(pos) == Some(&b' ') {
+        pos += 1;
+        spaces += 1;
+    }
+    let fence_byte = *bytes.get(pos)?;
+    if fence_byte != b'`' && fence_byte != b'~' {
+        return None;
+    }
+    let fence_start = pos;
+    while bytes.get(pos) == Some(&fence_byte) {
+        pos += 1;
+    }
+    let open_len = pos - fence_start;
+    if open_len < MIN_FENCE_LEN {
+        return None;
+    }
+    let open_line_end = s[pos..].find('\n').map_or(s.len(), |rel| pos + rel);
+    if fence_byte == b'`' && bytes[pos..open_line_end].contains(&b'`') {
+        return None;
+    }
+    if open_line_end >= s.len() {
+        return Some((s.len(), false));
+    }
+    let mut line_start = open_line_end + 1;
+    while line_start <= s.len() {
+        let line_end = s[line_start..].find('\n').map_or(s.len(), |rel| line_start + rel);
+        let mut p = line_start;
+        let mut indent = 0usize;
+        while indent < MAX_FENCE_INDENT && p < line_end && bytes[p] == b' ' {
+            p += 1;
+            indent += 1;
+        }
+        let close_start = p;
+        while p < line_end && bytes[p] == fence_byte {
+            p += 1;
+        }
+        if p - close_start >= open_len && bytes[p..line_end].iter().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
+            return Some((line_end, true));
+        }
+        if line_end == s.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    Some((s.len(), false))
 }
 
 fn normalize_card_markdown_depth(input: &str, mentions: &[Mention], depth: usize) -> String {
@@ -669,10 +941,38 @@ fn normalize_card_markdown_depth(input: &str, mentions: &[Mention], depth: usize
     let mut i = 0usize;
 
     while i < input.len() {
+        // Preserve fenced code blocks (` ``` ` / `~~~`) and variable-length inline code spans verbatim.
+        if let Some((end, _closed)) = find_fenced_code_block_span(input, i) {
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+        if input.as_bytes()[i] == b'`'
+            && let Some(end) = find_inline_code_span_end(input, i)
+        {
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+
         if input.as_bytes()[i] != b'<' {
             let ch = input[i..].chars().next().expect("valid utf-8 boundary");
             out.push(ch);
             i += ch.len_utf8();
+            if matches!(ch, '。' | '！' | '？')
+                || (ch == '.' && out.len() >= 2 && {
+                    let prev = out[..out.len() - 1].chars().next_back();
+                    prev.is_some_and(|p| !p.is_ascii() || p == ')')
+                })
+            {
+                let rem = &input[i..];
+                let after_spaces = rem.trim_start_matches(' ');
+                let hashes = after_spaces.bytes().take_while(|&b| b == b'#').count();
+                if (1..=6).contains(&hashes) && after_spaces[hashes..].starts_with(' ') {
+                    out.push_str("\n\n");
+                    i += rem.len() - after_spaces.len();
+                }
+            }
             continue;
         }
         let rest = &input[i..];
@@ -689,6 +989,11 @@ fn normalize_card_markdown_depth(input: &str, mentions: &[Mention], depth: usize
             i = after_gt;
             continue;
         }
+        if tag_lower == "<hr>" || tag_lower == "<hr/>" || tag_lower == "<hr />" {
+            out.push_str("\n---\n");
+            i = after_gt;
+            continue;
+        }
         if tag_lower == "<at>" || tag_lower.starts_with("<at ") {
             let self_closing = tag_raw.ends_with("/>");
             let attrs = tag_raw.trim_end_matches("/>").trim_end_matches('>');
@@ -699,33 +1004,88 @@ fn normalize_card_markdown_depth(input: &str, mentions: &[Mention], depth: usize
             } else {
                 (after_gt, "")
             };
-            let uid = find_attr_value(attrs, &["user_id", "id", "ids"]).unwrap_or_else(|| "unknown".into());
-            if uid.eq_ignore_ascii_case("all") {
+            let raw_uid =
+                find_attr_value(attrs, &["user_id", "id", "ids", "email"]).unwrap_or_else(|| "unknown".into());
+            if raw_uid.contains(',') {
+                let mut first = true;
+                for part in raw_uid.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !first {
+                        out.push(' ');
+                    }
+                    first = false;
+                    if part.eq_ignore_ascii_case("all") {
+                        out.push_str("@all");
+                    } else if part.eq_ignore_ascii_case("here") {
+                        out.push_str("@here");
+                    } else {
+                        out.push_str(&format!("<at user_id=\"{part}\">{inner}</at>"));
+                    }
+                }
+            } else if raw_uid.eq_ignore_ascii_case("all") {
                 out.push_str("@all");
-            } else if uid.eq_ignore_ascii_case("here") {
+            } else if raw_uid.eq_ignore_ascii_case("here") {
                 out.push_str("@here");
             } else {
-                out.push_str(&format!("<at user_id=\"{uid}\">{inner}</at>"));
+                out.push_str(&format!("<at user_id=\"{raw_uid}\">{inner}</at>"));
             }
             i = next_i;
             continue;
         }
-        if tag_lower.starts_with("<link ") || tag_lower == "<link>" {
+        let link_tag = if tag_lower == "<link>" || tag_lower.starts_with("<link ") {
+            Some("link")
+        } else if tag_lower == "<a>" || tag_lower.starts_with("<a ") {
+            Some("a")
+        } else {
+            None
+        };
+        if let Some(tname) = link_tag {
             let self_closing = tag_raw.ends_with("/>");
             let attrs = tag_raw.trim_end_matches("/>").trim_end_matches('>');
-            let (next_i, inner) = if !self_closing
-                && let Some((close_rel, close_end_rel)) = find_ascii_tag_close(&input[after_gt..], "link")
+            let (next_i, raw_inner) = if !self_closing
+                && let Some((close_rel, close_end_rel)) = find_ascii_tag_close(&input[after_gt..], tname)
             {
                 (after_gt + close_end_rel, input[after_gt..after_gt + close_rel].trim())
             } else {
                 (after_gt, "")
             };
+            let norm_inner = if raw_inner.is_empty() {
+                String::new()
+            } else {
+                normalize_card_markdown_depth(raw_inner, mentions, depth + 1)
+            };
+            let inner = norm_inner.trim();
             let url = find_attr_value(attrs, &["pc_url", "url", "href"]);
             if let Some(u) = url.as_deref().filter(|u| is_browsable_card_url(u)) {
                 let label = if inner.is_empty() { u } else { inner };
                 out.push_str(&format!("[{label}]({u})"));
             } else {
                 out.push_str(inner);
+            }
+            i = next_i;
+            continue;
+        }
+        if tag_lower == "<local_datetime>" || tag_lower.starts_with("<local_datetime ") {
+            let self_closing = tag_raw.ends_with("/>");
+            let attrs = tag_raw.trim_end_matches("/>").trim_end_matches('>');
+            let (next_i, raw_inner) = if !self_closing
+                && let Some((close_rel, close_end_rel)) = find_ascii_tag_close(&input[after_gt..], "local_datetime")
+            {
+                (after_gt + close_end_rel, input[after_gt..after_gt + close_rel].trim())
+            } else {
+                (after_gt, "")
+            };
+            let norm_inner = if raw_inner.is_empty() {
+                String::new()
+            } else {
+                normalize_card_markdown_depth(raw_inner, mentions, depth + 1)
+            };
+            if !norm_inner.trim().is_empty() {
+                out.push_str(norm_inner.trim());
+            } else if let Some(formatted) = find_attr_value(attrs, &["millisecond", "ms", "timestamp"])
+                .and_then(|s| s.parse::<i64>().ok())
+                .and_then(format_epoch_ms_utc)
+            {
+                out.push_str(&formatted);
             }
             i = next_i;
             continue;
@@ -763,15 +1123,23 @@ fn normalize_card_markdown_depth(input: &str, mentions: &[Mention], depth: usize
         .find(|(n, _)| tag_lower == format!("<{n}>") || tag_lower.starts_with(&format!("<{n} ")))
             && let Some((close_rel, close_end_rel)) = find_ascii_tag_close(&input[after_gt..], open_name)
         {
+            let attrs = tag_raw.trim_end_matches("/>").trim_end_matches('>');
             let inner = normalize_card_markdown_depth(&input[after_gt..after_gt + close_rel], mentions, depth + 1);
             let trimmed = inner.trim();
             if !trimmed.is_empty() {
                 if md_wrap == Some("`") {
                     let clean = trimmed.replace('`', "");
                     if !clean.is_empty() {
-                        out.push('`');
-                        out.push_str(&clean);
-                        out.push('`');
+                        let tag_url = (open_name == "number_tag")
+                            .then(|| find_attr_value(attrs, &["pc_url", "url", "href"]))
+                            .flatten();
+                        if let Some(u) = tag_url.as_deref().filter(|u| is_browsable_card_url(u)) {
+                            out.push_str(&format!("[`{clean}`]({u})"));
+                        } else {
+                            out.push('`');
+                            out.push_str(&clean);
+                            out.push('`');
+                        }
                     }
                 } else if !trimmed.contains('\n')
                     && let Some(w) = md_wrap
@@ -786,7 +1154,7 @@ fn normalize_card_markdown_depth(input: &str, mentions: &[Mention], depth: usize
             i = after_gt + close_end_rel;
             continue;
         }
-        if ["font", "u", "local_datetime"].into_iter().any(|n| strip_tag_only(tag_raw, n)) {
+        if ["font", "u", "span", "local_datetime"].into_iter().any(|n| strip_tag_only(tag_raw, n)) {
             i = after_gt;
             continue;
         }
@@ -810,7 +1178,29 @@ fn is_pipe_table_separator(line: &str) -> bool {
 }
 
 fn split_pipe_cells(line: &str) -> Vec<String> {
-    line.trim().trim_matches('|').split('|').take(MAX_TABLE_COLS).map(|s| s.trim().to_string()).collect()
+    let mut trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix('|') {
+        trimmed = rest;
+    }
+    if trimmed.ends_with('|') && !trimmed.ends_with("\\|") {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            cur.push('|');
+            chars.next();
+        } else if ch == '|' {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells.into_iter().take(MAX_TABLE_COLS).collect()
 }
 
 fn table_row_paragraph(cells: &[(&str, String)], mentions: &[Mention], self_id: &str) -> Option<ContentBlock> {
@@ -913,6 +1303,12 @@ impl<'a> CardBuilder<'a> {
             if let Some(k) = att.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 att_by_key.entry(k.to_string()).or_insert(att);
             }
+            for alias in &att.aliases {
+                let k = alias.trim();
+                if !k.is_empty() {
+                    att_by_key.entry(k.to_string()).or_insert(att);
+                }
+            }
         }
         Self {
             content,
@@ -991,6 +1387,36 @@ impl<'a> CardBuilder<'a> {
         }
     }
 
+    fn mark_header_icon_used(&mut self, raw: &Value) {
+        let Some(root) = raw.as_object() else { return };
+        let Some(header) = find_raw_header_object(root) else { return };
+        let hp = props_of(header);
+        for key in ["icon", "ud_icon", "udIcon"] {
+            if let Some(icon_val) = hp.get(key) {
+                for img_key in extract_image_lookup_keys(icon_val) {
+                    if let Some(att) = self.att_by_key.get(&img_key).copied()
+                        && let Some(mapped) = map_gw_attachment(att)
+                    {
+                        self.used_assets.insert(mapped.asset_id.as_str().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn append_card_link_action(&mut self, raw: &Value) {
+        let Some(url) = extract_raw_card_link_url(raw) else { return };
+        let already_present =
+            self.actions.iter().any(|a| matches!(a, CardAction::Link { url: existing, .. } if existing == &url));
+        if !already_present {
+            self.push_action(CardAction::Link { label: "Open card".to_string(), url });
+        }
+    }
+
+    fn can_hoist_fields(&self) -> bool {
+        !self.body.iter().any(|b| matches!(b, ContentBlock::Attachment { .. } | ContentBlock::List { .. }))
+    }
+
     fn push_plain_or_stub(&mut self, text: &str, as_footer: bool) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -1009,8 +1435,50 @@ impl<'a> CardBuilder<'a> {
             if !inlines.is_empty() {
                 self.push_block(ContentBlock::Footer { inlines });
             }
-        } else {
+            return;
+        }
+        if self.att_by_key.is_empty() {
             let blocks = parse_card_markdown_blocks(trimmed, self.mentions, self.self_id);
+            self.push_body_blocks(blocks);
+            return;
+        }
+
+        // Bind inline `![alt](img_key)` refs matched against `c.attachments` (`key`/`aliases`) in order.
+        let mut seg_start = 0usize;
+        let mut i = 0usize;
+        while i < trimmed.len() {
+            if let Some((end, _closed)) = find_fenced_code_block_span(trimmed, i) {
+                i = end;
+                continue;
+            }
+            if trimmed.as_bytes()[i] == b'`'
+                && let Some(end) = find_inline_code_span_end(trimmed, i)
+            {
+                i = end;
+                continue;
+            }
+            if trimmed.as_bytes()[i] == b'!'
+                && trimmed.as_bytes().get(i + 1) == Some(&b'[')
+                && let Some((end_pos, alt, key)) = parse_inline_asset_image(&trimmed[i..])
+                && self.att_by_key.contains_key(key)
+            {
+                let before = trimmed[seg_start..i].trim();
+                if !before.is_empty() {
+                    let blocks = parse_card_markdown_blocks(before, self.mentions, self.self_id);
+                    self.push_body_blocks(blocks);
+                }
+                let caption = (!alt.is_empty() && !is_forbidden_or_stub(alt)).then(|| alt.to_string());
+                self.emit_image_by_key(key, caption);
+                i += end_pos;
+                seg_start = i;
+                continue;
+            }
+            let ch = trimmed[i..].chars().next().expect("valid utf-8 boundary");
+            i += ch.len_utf8();
+        }
+        let tail = trimmed[seg_start..].trim();
+        if !tail.is_empty() {
+            let blocks = parse_card_markdown_blocks(tail, self.mentions, self.self_id);
             self.push_body_blocks(blocks);
         }
     }
@@ -1025,8 +1493,7 @@ impl<'a> CardBuilder<'a> {
     }
 
     fn walk_root(&mut self, root: &Value) {
-        let body_val = root.get("newBody").or_else(|| root.get("body"));
-        if let Some(b) = body_val {
+        if let Some(b) = root.as_object().and_then(select_body_value) {
             self.walk_element(b, 0);
             return;
         }
@@ -1047,13 +1514,7 @@ impl<'a> CardBuilder<'a> {
     }
 
     fn node_elements<'v>(&self, p: &'v Value) -> &'v [Value] {
-        if let Some(i18n) = p.get("i18nElements").or_else(|| p.get("i18n_elements")).and_then(Value::as_object)
-            && let Some(arr) = pick_i18n_entry(i18n).and_then(Value::as_array)
-            && !arr.is_empty()
-        {
-            return arr.as_slice();
-        }
-        p.get("elements").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+        element_children(p)
     }
 
     fn walk_flattened_elements(&mut self, rows: &[Value], depth: usize) {
@@ -1117,9 +1578,7 @@ impl<'a> CardBuilder<'a> {
 
         match tag.as_str() {
             "" => {
-                if let Some(nb) = obj.get("newBody") {
-                    self.walk_element(nb, depth + 1);
-                } else if let Some(b) = obj.get("body") {
+                if let Some(b) = select_body_value(obj) {
                     self.walk_element(b, depth + 1);
                 } else if !elems.is_empty() {
                     self.walk_elements(elems, depth + 1);
@@ -1134,8 +1593,15 @@ impl<'a> CardBuilder<'a> {
                     let label = p
                         .get("title")
                         .or_else(|| p.get("text"))
+                        .or_else(|| p.get("tooltip"))
                         .map(|v| extract_raw_text(v, self.mentions, 0))
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.is_empty() && !is_forbidden_or_stub(s))
+                        .or_else(|| {
+                            (!elems.is_empty())
+                                .then(|| self.collect_inline_text(elems, depth + 1))
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty() && s.chars().count() <= MAX_CONTAINER_LABEL_CHARS)
+                        })
                         .unwrap_or_else(|| "Open link".to_string());
                     self.push_action(CardAction::Link { label, url });
                 }
@@ -1176,6 +1642,20 @@ impl<'a> CardBuilder<'a> {
                             self.push_block(ContentBlock::Paragraph { inlines });
                         }
                     }
+                } else if tag == "plain_text" {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        if is_forbidden_or_stub(trimmed) {
+                            self.had_downgrade_stub = true;
+                        } else {
+                            let inlines = vec![InlineNode::text(trimmed)];
+                            if is_notation_style(p) {
+                                self.push_block(ContentBlock::Footer { inlines });
+                            } else {
+                                self.push_block(ContentBlock::Paragraph { inlines });
+                            }
+                        }
+                    }
                 } else {
                     self.push_plain_or_stub(&s, is_notation_style(p));
                 }
@@ -1206,7 +1686,7 @@ impl<'a> CardBuilder<'a> {
             "list" => self.handle_list(p, depth + 1),
             "code_block" => self.handle_code_block(p),
             "table" => self.handle_table(p),
-            "img" | "image" => self.handle_image(p),
+            "img" | "image" => self.handle_image(elem),
             "img_combination" => {
                 let list = p
                     .get("img_list")
@@ -1215,8 +1695,11 @@ impl<'a> CardBuilder<'a> {
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 for item in list {
-                    let ip = props_of(item);
-                    self.handle_image(ip);
+                    if let Some(k) = extract_slot_scalar(item) {
+                        self.emit_image_by_key(&k, None);
+                    } else {
+                        self.handle_image(item);
+                    }
                 }
             }
             "button" => self.handle_button(p),
@@ -1255,16 +1738,36 @@ impl<'a> CardBuilder<'a> {
                 }
             }
             "chart" => {
-                let title = p
-                    .get("chart_spec")
-                    .or_else(|| p.get("chartSpec"))
+                let parsed_spec;
+                let spec = match p.get("chart_spec").or_else(|| p.get("chartSpec")) {
+                    Some(Value::String(s)) => {
+                        parsed_spec = serde_json::from_str::<Value>(s).ok();
+                        parsed_spec.as_ref()
+                    }
+                    other => other,
+                };
+                let chart_title = spec
                     .and_then(|c| c.get("title"))
-                    .and_then(|t| t.get("text"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Chart");
-                self.push_plain_or_stub(title, true);
+                    .map(|t| {
+                        t.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| extract_raw_text(t, self.mentions, 0))
+                    })
+                    .filter(|s| !s.is_empty() && !is_forbidden_or_stub(s));
+                let label = match chart_title {
+                    Some(t) => format!("Chart: {t}"),
+                    None => "Chart".to_string(),
+                };
+                self.push_plain_or_stub(&label, true);
+            }
+            "markdown_table" => {
+                if p.get("columns").is_some_and(Value::is_array) && p.get("rows").is_some_and(Value::is_array) {
+                    self.handle_table(p);
+                } else {
+                    self.handle_markdown_table(p);
+                }
             }
             "input" | "date_picker" | "picker_date" | "picker_time" | "picker_datetime" => {
                 let text = p
@@ -1348,9 +1851,26 @@ impl<'a> CardBuilder<'a> {
     fn handle_div(&mut self, p: &Value, elems: &[Value], depth: usize) {
         if let Some(t) = p.get("text").filter(|v| !v.is_null()) {
             let raw = extract_raw_text(t, self.mentions, 0);
-            self.push_plain_or_stub(&raw, is_notation_style(props_of(t)));
+            let trimmed = raw.trim();
+            if is_plain_text_node(t) {
+                if !trimmed.is_empty() {
+                    if is_forbidden_or_stub(trimmed) {
+                        self.had_downgrade_stub = true;
+                    } else {
+                        let inlines = vec![InlineNode::text(trimmed)];
+                        if is_notation_style(props_of(t)) {
+                            self.push_block(ContentBlock::Footer { inlines });
+                        } else {
+                            self.push_block(ContentBlock::Paragraph { inlines });
+                        }
+                    }
+                }
+            } else {
+                self.push_plain_or_stub(&raw, is_notation_style(props_of(t)));
+            }
         }
         if let Some(fields) = p.get("fields").and_then(Value::as_array) {
+            let allow_hoist = self.can_hoist_fields();
             for f in fields {
                 let fp = props_of(f);
                 let is_short =
@@ -1365,18 +1885,24 @@ impl<'a> CardBuilder<'a> {
                     self.had_downgrade_stub = true;
                     continue;
                 }
-                let inlines = parse_inlines_with_mentions(
-                    &normalize_card_markdown(trimmed, self.mentions),
-                    self.mentions,
-                    self.self_id,
-                );
-                if is_short
+                let is_literal = is_plain_text_node(ft);
+                let normalized =
+                    if is_literal { trimmed.to_string() } else { normalize_card_markdown(trimmed, self.mentions) };
+                let norm_trimmed = normalized.trim();
+                let inlines = if is_literal {
+                    vec![InlineNode::text(trimmed)]
+                } else {
+                    parse_inlines_with_mentions(norm_trimmed, self.mentions, self.self_id)
+                };
+                if allow_hoist
+                    && is_short
                     && !inlines_have_interactive(&inlines)
-                    && let Some((label, value)) = split_key_value_text(trimmed)
+                    && let Some((label, value)) = split_key_value_text(norm_trimmed)
                 {
                     self.push_field(label, value, true);
-                } else if !inlines_have_interactive(&inlines)
-                    && let Some((label, value)) = split_key_value_pair(trimmed)
+                } else if allow_hoist
+                    && !inlines_have_interactive(&inlines)
+                    && let Some((label, value)) = split_key_value_pair(norm_trimmed)
                 {
                     self.push_field(label, value, false);
                 } else if !inlines.is_empty() {
@@ -1439,8 +1965,9 @@ impl<'a> CardBuilder<'a> {
             return;
         }
 
-        // >= 2 concise plain key/value columns -> render as a clean 2-col CardField grid.
-        if parsed_cols.len() >= 2 {
+        // >= 2 concise plain key/value columns -> render as a clean 2-col CardField grid,
+        // unless rich attachment/list content precedes this column_set (keep visual flow intact).
+        if parsed_cols.len() >= 2 && self.can_hoist_fields() {
             let mut kv_pairs = Vec::with_capacity(parsed_cols.len());
             for col in &parsed_cols {
                 if let Some(pair) = col_as_plain_field(col) {
@@ -1596,7 +2123,7 @@ impl<'a> CardBuilder<'a> {
 
     fn handle_table(&mut self, p: &Value) {
         let cols = p.get("columns").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-        let col_specs: Vec<(String, String)> = cols
+        let col_specs: Vec<(String, String, String)> = cols
             .iter()
             .take(MAX_TABLE_COLS)
             .filter_map(|c| {
@@ -1608,7 +2135,13 @@ impl<'a> CardBuilder<'a> {
                     .map(|v| extract_raw_text(v, self.mentions, 0))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| name.clone());
-                (!name.is_empty() || !display.is_empty()).then_some((name, display))
+                let data_type = co
+                    .get("data_type")
+                    .or_else(|| co.get("dataType"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                (!name.is_empty() || !display.is_empty()).then_some((name, display, data_type))
             })
             .collect();
         if col_specs.is_empty() {
@@ -1620,34 +2153,10 @@ impl<'a> CardBuilder<'a> {
         for row in rows.iter().take(MAX_TABLE_ROWS) {
             let Some(ro) = row.as_object() else { continue };
             let mut paired = Vec::with_capacity(col_specs.len());
-            for (name, display) in &col_specs {
+            for (name, display, data_type) in &col_specs {
                 let Some(val) = ro.get(name) else { continue };
                 let inner = val.as_object().and_then(|o| o.get("data")).unwrap_or(val);
-                let cell = match inner {
-                    Value::String(s) => s.trim().to_string(),
-                    Value::Number(n) => n.to_string(),
-                    Value::Bool(b) => b.to_string(),
-                    Value::Array(arr) => arr
-                        .iter()
-                        .filter_map(|item| {
-                            let text = extract_raw_text(item, self.mentions, 0);
-                            let val = if text.is_empty() {
-                                item.as_object()
-                                    .and_then(|o| o.get("value"))
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .unwrap_or("")
-                                    .to_string()
-                            } else {
-                                text
-                            };
-                            (!val.is_empty()).then_some(val)
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    Value::Object(_) => extract_raw_text(inner, self.mentions, 0),
-                    Value::Null => String::new(),
-                };
+                let cell = format_table_cell(inner, data_type, self.mentions);
                 if !cell.is_empty() {
                     paired.push((display.as_str(), cell));
                 }
@@ -1661,31 +2170,77 @@ impl<'a> CardBuilder<'a> {
         }
     }
 
-    fn handle_image(&mut self, p: &Value) {
-        let key = p.get("img_key").or_else(|| p.get("imgKey")).or_else(|| p.get("token")).and_then(|v| {
-            v.as_str().map(str::to_string).or_else(|| v.get("image_key").and_then(Value::as_str).map(str::to_string))
-        });
+    fn handle_markdown_table(&mut self, p: &Value) {
+        let headers: Vec<String> = p
+            .get("headers")
+            .or_else(|| p.get("header"))
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().take(MAX_TABLE_COLS).map(|h| extract_raw_text(h, self.mentions, 0)).collect())
+            .unwrap_or_default();
+        let rows = p.get("rows").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+        if headers.is_empty() || rows.is_empty() {
+            return;
+        }
+        let mut items = Vec::new();
+        for row in rows.iter().take(MAX_TABLE_ROWS) {
+            let Some(cells) = row.as_array() else { continue };
+            let paired: Vec<(&str, String)> = headers
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, h)| {
+                    cells
+                        .get(idx)
+                        .map(|c| (h.as_str(), extract_raw_text(c, self.mentions, 0)))
+                        .filter(|(_, v)| !v.is_empty())
+                })
+                .collect();
+            if let Some(para) = table_row_paragraph(&paired, self.mentions, self.self_id) {
+                items.push(vec![para]);
+            }
+        }
+        if !items.is_empty() {
+            self.push_block(ContentBlock::List { ordered: false, start: 1, items });
+        }
+    }
+
+    fn emit_image_by_key(&mut self, key: &str, alt: Option<String>) -> bool {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(att) = self.att_by_key.get(trimmed).copied() else {
+            return false;
+        };
+        let Some(mut mapped) = map_gw_attachment(att) else {
+            return false;
+        };
+        let asset_id = mapped.asset_id.as_str().to_string();
+        if self.used_assets.contains(&asset_id) {
+            return true;
+        }
+        if let Some(cap) = alt {
+            mapped.caption = Some(cap);
+        }
+        if self.push_block(ContentBlock::Attachment { attachment: mapped }) {
+            self.used_assets.insert(asset_id);
+        }
+        true
+    }
+
+    fn handle_image(&mut self, elem: &Value) {
+        let p = props_of(elem);
         let alt = p
             .get("alt")
             .or_else(|| p.get("title"))
+            .or_else(|| elem.get("alt"))
+            .or_else(|| elem.get("title"))
             .map(|v| extract_raw_text(v, self.mentions, 0))
             .filter(|s| !s.is_empty() && !is_forbidden_or_stub(s));
 
-        if let Some(k) = key.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && let Some(att) = self.att_by_key.get(k).copied()
-            && let Some(mut mapped) = map_gw_attachment(att)
-        {
-            let asset_id = mapped.asset_id.as_str().to_string();
-            if self.used_assets.contains(&asset_id) {
+        for k in extract_image_lookup_keys(elem) {
+            if self.emit_image_by_key(&k, alt.clone()) {
                 return;
             }
-            if let Some(cap) = alt {
-                mapped.caption = Some(cap);
-            }
-            if self.push_block(ContentBlock::Attachment { attachment: mapped }) {
-                self.used_assets.insert(asset_id);
-            }
-            return;
         }
         if let Some(label) = alt {
             self.push_plain_or_stub(&label, true);
@@ -1880,10 +2435,24 @@ impl<'a> CardBuilder<'a> {
             "person_list" => {
                 let names: Vec<String> = p
                     .get("persons")
+                    .or_else(|| p.get("person_list"))
+                    .or_else(|| p.get("personList"))
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
                     .filter_map(|item| {
+                        if let Some(raw_id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            return Some(
+                                self.mentions
+                                    .iter()
+                                    .find(|m| m.user == raw_id)
+                                    .and_then(|m| m.name.as_deref())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(raw_id)
+                                    .to_string(),
+                            );
+                        }
                         let ip = props_of(item);
                         let id = ip
                             .get("id")
@@ -1906,6 +2475,22 @@ impl<'a> CardBuilder<'a> {
                     })
                     .collect();
                 if names.is_empty() { Vec::new() } else { vec![InlineNode::text(names.join(", "))] }
+            }
+            "local_datetime" => {
+                let raw = extract_raw_text(p, self.mentions, 0);
+                if !raw.is_empty() {
+                    vec![InlineNode::text(raw)]
+                } else if let Some(formatted) = p
+                    .get("millisecond")
+                    .or_else(|| p.get("ms"))
+                    .or_else(|| p.get("timestamp"))
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok())))
+                    .and_then(format_epoch_ms_utc)
+                {
+                    vec![InlineNode::text(formatted)]
+                } else {
+                    Vec::new()
+                }
             }
             "a" | "link" => {
                 let label = if !sub_elems.is_empty() {
@@ -1997,11 +2582,18 @@ impl<'a> CardBuilder<'a> {
         elems.iter().map(|e| extract_raw_text(e, self.mentions, 0)).collect::<Vec<_>>().join("")
     }
 
-    fn collect_note_inlines(&self, elems: &[Value], depth: usize) -> Vec<InlineNode> {
+    fn collect_note_inlines(&mut self, elems: &[Value], depth: usize) -> Vec<InlineNode> {
         let mut out = Vec::new();
         for e in elems {
             let tag = e.get("tag").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
             if tag == "img" || tag == "image" {
+                for key in extract_image_lookup_keys(e) {
+                    if let Some(att) = self.att_by_key.get(&key).copied()
+                        && let Some(mapped) = map_gw_attachment(att)
+                    {
+                        self.used_assets.insert(mapped.asset_id.as_str().to_string());
+                    }
+                }
                 continue;
             }
             let part = self.inline_node_inlines(e, depth + 1);
@@ -2051,6 +2643,14 @@ impl<'a> CardBuilder<'a> {
 
     fn append_remaining_actions(&mut self) {
         let raw_labels = extract_raw_card_action_labels(self.content.raw.as_ref());
+        let mut used_urls: HashSet<String> = self
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                CardAction::Link { url, .. } => Some(url.clone()),
+                _ => None,
+            })
+            .collect();
         let actions: &BTreeMap<String, GwCardActionLink> = &self.content.actions;
         for (key, link) in actions {
             if self.actions.len() >= MAX_CARD_ACTIONS {
@@ -2059,7 +2659,9 @@ impl<'a> CardBuilder<'a> {
             if self.used_action_keys.contains(key) {
                 continue;
             }
-            if let Some(url) = link.url.as_deref().map(str::trim).filter(|u| is_browsable_card_url(u)) {
+            if let Some(url) = link.url.as_deref().map(str::trim).filter(|u| is_browsable_card_url(u))
+                && used_urls.insert(url.to_string())
+            {
                 let label = raw_labels
                     .get(key)
                     .or_else(|| raw_labels.get(url))
@@ -2068,6 +2670,160 @@ impl<'a> CardBuilder<'a> {
                 self.push_action(CardAction::Link { label, url: url.to_string() });
             }
         }
+    }
+}
+
+fn is_plain_text_node(v: &Value) -> bool {
+    v.get("tag").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("plain_text"))
+}
+
+fn is_quoted_link_title(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    let Some(quote) = chars.next().filter(|&c| c == '"' || c == '\'') else {
+        return false;
+    };
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if chars.next().is_none() {
+                return false;
+            }
+            continue;
+        }
+        if ch == quote {
+            return chars.next().is_none();
+        }
+    }
+    false
+}
+
+fn parse_inline_asset_image(slice: &str) -> Option<(usize, &str, &str)> {
+    let bytes = slice.as_bytes();
+    if !slice.starts_with("![") {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut pos = 2usize;
+    let mut close_bracket = None;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => {
+                pos += 1;
+                if let Some(ch) = slice[pos..].chars().next() {
+                    pos += ch.len_utf8();
+                }
+                continue;
+            }
+            b'\n' | b'\r' => return None,
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_bracket = Some(pos);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    let close_bracket = close_bracket?;
+    if bytes.get(close_bracket + 1) != Some(&b'(') {
+        return None;
+    }
+    let dest_start = close_bracket + 2;
+    let close_paren = slice[dest_start..].find(')')? + dest_start;
+    let inside = &slice[dest_start..close_paren];
+    if inside.contains(['\n', '\r']) {
+        return None;
+    }
+    let trimmed_dest = inside.trim();
+    let (key, rest) = if let Some(after_lt) = trimmed_dest.strip_prefix('<') {
+        let gt = after_lt.find('>')?;
+        (&after_lt[..gt], after_lt[gt + 1..].trim())
+    } else {
+        match trimmed_dest.find(char::is_whitespace) {
+            Some(ws_idx) => (&trimmed_dest[..ws_idx], trimmed_dest[ws_idx..].trim()),
+            None => (trimmed_dest, ""),
+        }
+    };
+    if !rest.is_empty() && !is_quoted_link_title(rest) {
+        return None;
+    }
+    if key.is_empty() || key.chars().any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>')) {
+        return None;
+    }
+    Some((close_paren + 1, slice[2..close_bracket].trim(), key))
+}
+
+fn resolve_person_token(token: &str, mentions: &[Mention]) -> String {
+    let trimmed = token.trim();
+    mentions
+        .iter()
+        .find(|m| m.user == trimmed)
+        .and_then(|m| m.name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn format_table_cell(inner: &Value, data_type: &str, mentions: &[Mention]) -> String {
+    if data_type == "date"
+        && let Some(ms) = inner.as_i64().or_else(|| inner.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        && let Some(formatted) = format_epoch_ms_utc(ms)
+    {
+        return formatted;
+    }
+    match inner {
+        Value::String(s) => {
+            if data_type == "persons" {
+                resolve_person_token(s, mentions)
+            } else {
+                s.trim().to_string()
+            }
+        }
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                if let Some(s) = item.as_str() {
+                    let val =
+                        if data_type == "persons" { resolve_person_token(s, mentions) } else { s.trim().to_string() };
+                    return (!val.is_empty()).then_some(val);
+                }
+                let text = extract_raw_text(item, mentions, 0);
+                let val = if !text.is_empty() {
+                    text
+                } else if let Some(id) = item
+                    .as_object()
+                    .and_then(|o| o.get("id").or_else(|| o.get("user_id")).or_else(|| o.get("userID")))
+                    .and_then(Value::as_str)
+                {
+                    resolve_person_token(id, mentions)
+                } else {
+                    item.as_object()
+                        .and_then(|o| o.get("value"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string()
+                };
+                (!val.is_empty()).then_some(val)
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Object(obj) => {
+            if data_type == "persons"
+                && let Some(id) =
+                    obj.get("id").or_else(|| obj.get("user_id")).or_else(|| obj.get("userID")).and_then(Value::as_str)
+            {
+                let name = obj.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                return name.map(str::to_string).unwrap_or_else(|| resolve_person_token(id, mentions));
+            }
+            extract_raw_text(inner, mentions, 0)
+        }
+        Value::Null => String::new(),
     }
 }
 
@@ -2176,11 +2932,17 @@ fn col_as_plain_field(col: &CardBuilder<'_>) -> Option<(String, String)> {
     if lines.len() == 2 {
         let label = strip_md_bold(&lines[0]).trim_end_matches([':', '：']).trim().to_string();
         let value = strip_md_bold(&lines[1]);
-        if !label.is_empty() && !value.is_empty() {
+        if !label.is_empty()
+            && !value.is_empty()
+            && label.chars().count() <= MAX_FIELD_LABEL_CHARS
+            && value.chars().count() <= MAX_FIELD_VALUE_CHARS
+        {
             return Some((label, value));
         }
     } else if lines.len() == 1 {
-        return split_key_value_pair(&lines[0]);
+        return split_key_value_pair(&lines[0]).filter(|(label, value)| {
+            label.chars().count() <= MAX_FIELD_LABEL_CHARS && value.chars().count() <= MAX_FIELD_VALUE_CHARS
+        });
     }
     None
 }
@@ -2624,6 +3386,7 @@ mod tests {
                 kind: "image".into(),
                 media: "media_shared_1".into(),
                 key: Some("img_shared_1".into()),
+                aliases: Vec::new(),
                 name: Some("diagram.png".into()),
                 mime: Some("image/png".into()),
                 size: Some(1234),
@@ -2684,5 +3447,521 @@ mod tests {
         ] {
             assert!(!is_upgrade_stub(real), "must not misclassify real content: {real}");
         }
+    }
+
+    #[test]
+    fn card_v2_alarm_pattern_parses_nested_links_jammed_headings_and_inline_alias_images() {
+        let doc = Content {
+            kind: "card".into(),
+            attachments: vec![GwAttachment {
+                kind: "image".into(),
+                media: "m.chat.msg.img_v3_demo_orig".into(),
+                key: Some("img_v3_demo_orig".into()),
+                aliases: vec!["img_v3_demo_middle".into(), "img_v3_demo_thumb".into()],
+                name: Some("metric.png".into()),
+                ..Default::default()
+            }],
+            raw: Some(json!({
+                "schema": "2.0",
+                "header": {
+                    "template": "red",
+                    "main_title": { "tag": "plain_text", "content": "Latency Alert" }
+                },
+                "body": {
+                    "elements": [{
+                        "tag": "markdown",
+                        "content": concat!(
+                            "**Policy**: [[P1][RS] API Edge](https://ops.example.invalid/alerts/1) ",
+                            "and [1 [MiniApp]](https://apps.example.invalid/m/2) 恢复处理。### 指标图\n",
+                            "![Metric Image](img_v3_demo_thumb)"
+                        )
+                    }]
+                }
+            })),
+            ..Default::default()
+        };
+        let mc = map_card_content(&doc, &[], "u_self", None, None);
+        assert_eq!(mc.validate(), Ok(()));
+        let ContentBlock::Card { card } = &mc.blocks[0] else { panic!() };
+        assert_eq!(card.header.as_ref().map(|h| h.title.as_str()), Some("Latency Alert"));
+        assert_eq!(card.header.as_ref().map(|h| h.tone), Some(CardTone::Danger));
+
+        assert!(card.body.iter().any(|b| matches!(b, ContentBlock::Heading { level: 3, .. })));
+        let atts: Vec<&AttachmentRef> = card
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Attachment { attachment } => Some(attachment),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].asset_id.as_str(), "m.chat.msg.img_v3_demo_orig");
+        assert_eq!(atts[0].caption.as_deref(), Some("Metric Image"));
+        assert!(!mc.plain_fallback.contains("[Metric Image]"));
+    }
+
+    #[test]
+    fn card_v2_templates_body_card_header_icon_dedup_card_link_and_config_summary() {
+        let template_cases = [
+            ("blue", CardTone::Info),
+            ("wathet", CardTone::Info),
+            ("indigo", CardTone::Info),
+            ("purple", CardTone::Info),
+            ("violet", CardTone::Info),
+            ("turquoise", CardTone::Success),
+            ("green", CardTone::Success),
+            ("lime", CardTone::Success),
+            ("yellow", CardTone::Warn),
+            ("orange", CardTone::Warn),
+            ("red", CardTone::Danger),
+            ("carmine", CardTone::Danger),
+            ("grey", CardTone::Neutral),
+            ("default", CardTone::Neutral),
+        ];
+        for (tmpl, expected) in template_cases {
+            let doc = Content {
+                kind: "card".into(),
+                raw: Some(json!({
+                    "schema": "2.0",
+                    "header": { "template": tmpl, "title": { "tag": "plain_text", "content": tmpl } },
+                    "body": { "elements": [{ "tag": "markdown", "content": "ok" }] }
+                })),
+                ..Default::default()
+            };
+            let mc = map_card_content(&doc, &[], "u_self", None, None);
+            let ContentBlock::Card { card } = &mc.blocks[0] else { panic!() };
+            assert_eq!(card.header.as_ref().map(|h| h.tone), Some(expected), "template {tmpl}");
+        }
+
+        // Protobuf-style card_header inside body + header.icon dedup + card_link dedup.
+        let mut actions = BTreeMap::new();
+        actions.insert(
+            "act_dup".into(),
+            GwCardActionLink { method: "open_url".into(), url: Some("https://ops.example.invalid/card".into()) },
+        );
+        let proto_card = Content {
+            kind: "card".into(),
+            actions,
+            attachments: vec![GwAttachment {
+                kind: "image".into(),
+                media: "media_hdr_icon".into(),
+                key: Some("img_hdr_icon".into()),
+                ..Default::default()
+            }],
+            raw: Some(json!({
+                "card_link": { "pc_url": "https://ops.example.invalid/card" },
+                "body": {
+                    "elements": [
+                        {
+                            "tag": "card_header",
+                            "i18n_title": { "zh_cn": "中文标题", "en_us": "EN" },
+                            "i18n_subtitle": { "zh_cn": "副标题" },
+                            "icon": { "img_key": "img_hdr_icon" },
+                            "template": "wathet"
+                        },
+                        { "tag": "markdown", "content": "Body text" }
+                    ]
+                }
+            })),
+            ..Default::default()
+        };
+        let mc = map_card_content(&proto_card, &[], "u_self", None, None);
+        assert_eq!(mc.validate(), Ok(()));
+        let ContentBlock::Card { card } = &mc.blocks[0] else { panic!() };
+        assert_eq!(card.header.as_ref().map(|h| h.title.as_str()), Some("中文标题"));
+        assert_eq!(card.header.as_ref().and_then(|h| h.subtitle.as_deref()), Some("副标题"));
+        assert_eq!(card.header.as_ref().map(|h| h.tone), Some(CardTone::Info));
+        assert!(
+            card.body.iter().all(|b| !matches!(b, ContentBlock::Attachment { .. })),
+            "header icon must not become body attachment"
+        );
+        assert_eq!(card.actions.len(), 1, "duplicate card_link / action URL must be deduped");
+
+        // Stub-only card falls back to `config.summary` as Unsupported summary.
+        let stub_with_summary = Content {
+            kind: "card".into(),
+            raw: Some(json!({
+                "schema": "2.0",
+                "config": { "summary": { "content": "Deployment notice" } },
+                "body": { "elements": [{ "tag": "markdown", "content": "请升级至最新版本客户端，以查看内容" }] }
+            })),
+            ..Default::default()
+        };
+        let mc_stub = map_card_content(&stub_with_summary, &[], "u_self", None, None);
+        assert!(matches!(
+            &mc_stub.blocks[0],
+            ContentBlock::Unsupported { unsupported } if unsupported.summary.as_deref() == Some("Deployment notice")
+        ));
+    }
+
+    #[test]
+    fn card_v2_pseudo_html_tags_code_fences_and_escaped_table_pipes() {
+        let mentions = vec![
+            Mention { user: "u_alice".into(), name: Some("Alice".into()) },
+            Mention { user: "u_bob".into(), name: Some("Bob".into()) },
+        ];
+        let md = concat!(
+            "<a href=https://docs.example.invalid/a/b><b>Docs</b></a> · ",
+            "<at ids=\"u_alice, u_bob\"></at> · ",
+            "<number_tag url=\"https://metrics.example.invalid/1\">42</number_tag> · ",
+            "<local_datetime millisecond=\"1700000000000\"></local_datetime><hr/>",
+            "Code: `<a href=\"raw\">keep</a>`\n",
+            "```html\n<a href=\"fence\">kept</a>\n```\n",
+            "| Key | Expr |\n",
+            "| --- | --- |\n",
+            "| Or | a \\| b |"
+        );
+        let doc = Content {
+            kind: "card".into(),
+            raw: Some(json!({ "schema": "2.0", "body": { "elements": [{ "tag": "markdown", "content": md }] } })),
+            ..Default::default()
+        };
+        let mc = map_card_content(&doc, &mentions, "u_self", None, None);
+        assert_eq!(mc.validate(), Ok(()));
+        let ContentBlock::Card { card } = &mc.blocks[0] else { panic!() };
+        assert!(card.body.iter().any(|b| matches!(b, ContentBlock::Divider)));
+        assert!(
+            card.body
+                .iter()
+                .any(|b| matches!(b, ContentBlock::CodeBlock { code, .. } if code.contains("<a href=\"fence\">")))
+        );
+        assert!(mc.plain_fallback.contains("https://docs.example.invalid/a/b"));
+        assert!(mc.plain_fallback.contains("2023-11-14 22:13 UTC"));
+        assert!(mc.plain_fallback.contains("a | b"));
+        assert!(mc.plain_fallback.contains("<a href=\"raw\">keep</a>"));
+        assert!(!mc.plain_fallback.contains("<number_tag"));
+    }
+
+    #[test]
+    fn card_v2_components_plain_text_img_combination_note_icon_table_chart_container() {
+        let mentions = vec![Mention { user: "ou_1".into(), name: Some("Carol".into()) }];
+        let doc = Content {
+            kind: "card".into(),
+            attachments: vec![
+                GwAttachment {
+                    kind: "image".into(),
+                    media: "m_comb_1".into(),
+                    key: Some("k_comb_1".into()),
+                    ..Default::default()
+                },
+                GwAttachment {
+                    kind: "image".into(),
+                    media: "m_note_ico".into(),
+                    key: Some("k_note_ico".into()),
+                    ..Default::default()
+                },
+            ],
+            raw: Some(json!({
+                "schema": "2.0",
+                "body": {
+                    "elements": [
+                        { "tag": "div", "text": { "tag": "plain_text", "content": "**literal** [keep](raw) <at>" } },
+                        { "tag": "img_combination", "img_list": ["k_comb_1"] },
+                        { "tag": "person_list", "persons": ["ou_1"] },
+                        { "tag": "local_datetime", "millisecond": "0" },
+                        {
+                            "tag": "table",
+                            "columns": [
+                                { "name": "who", "display_name": "Owner", "data_type": "persons" },
+                                { "name": "when", "display_name": "At", "data_type": "date" }
+                            ],
+                            "rows": [{ "who": ["ou_1"], "when": 0 }]
+                        },
+                        {
+                            "tag": "markdown_table",
+                            "headers": ["ColA", "ColB"],
+                            "rows": [["v1", "v2"]]
+                        },
+                        { "tag": "chart", "chart_spec": "{\"title\":\"Latency P99\"}" },
+                        {
+                            "tag": "interactive_container",
+                            "tooltip": { "content": "Inspect trace" },
+                            "behaviors": [{ "type": "open_url", "default_url": "https://trace.example.invalid/1" }],
+                            "elements": []
+                        },
+                        {
+                            "tag": "note",
+                            "elements": [
+                                { "tag": "img", "img_key": "k_note_ico" },
+                                { "tag": "plain_text", "content": "Footnote" }
+                            ]
+                        }
+                    ]
+                }
+            })),
+            ..Default::default()
+        };
+        let mc = map_card_content(&doc, &mentions, "u_self", None, None);
+        assert_eq!(mc.validate(), Ok(()));
+        let ContentBlock::Card { card } = &mc.blocks[0] else { panic!() };
+        assert!(
+            matches!(&card.body[0], ContentBlock::Paragraph { inlines } if matches!(&inlines[0], InlineNode::Text { text } if text.contains("**literal**")))
+        );
+        let att_ids: Vec<&str> = card
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Attachment { attachment } => Some(attachment.asset_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(att_ids, vec!["m_comb_1"], "note icon must be excluded from attachments");
+        assert!(mc.plain_fallback.contains("1970-01-01 00:00 UTC"));
+        assert!(mc.plain_fallback.contains("ColA：v1"));
+        assert!(mc.plain_fallback.contains("Chart: Latency P99"));
+        assert!(card.actions.iter().any(|a| matches!(a, CardAction::Link { label, .. } if label == "Inspect trace")));
+
+        // Protobuf-style `property.imageID` (string and integer scalars) binds via `aliases`.
+        let slot_card = Content {
+            kind: "card".into(),
+            attachments: vec![
+                GwAttachment {
+                    kind: "image".into(),
+                    media: "m_slot_str".into(),
+                    key: Some("img_slot_str".into()),
+                    aliases: vec!["12".into()],
+                    ..Default::default()
+                },
+                GwAttachment {
+                    kind: "image".into(),
+                    media: "m_slot_num".into(),
+                    key: Some("img_slot_num".into()),
+                    aliases: vec!["13".into()],
+                    ..Default::default()
+                },
+            ],
+            raw: Some(json!({
+                "schema": "2.0",
+                "newBody": {
+                    "tag": "body",
+                    "property": {
+                        "elements": [
+                            { "tag": "img", "property": { "imageID": "12" } },
+                            { "tag": "img", "property": { "imageID": 13 } }
+                        ]
+                    }
+                }
+            })),
+            ..Default::default()
+        };
+        let mc_slot = map_card_content(&slot_card, &[], "u_self", None, None);
+        assert_eq!(mc_slot.validate(), Ok(()));
+        let ContentBlock::Card { card: scard } = &mc_slot.blocks[0] else { panic!() };
+        let slot_ids: Vec<&str> = scard
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Attachment { attachment } => Some(attachment.asset_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(slot_ids, vec!["m_slot_str", "m_slot_num"]);
+    }
+
+    #[test]
+    fn card_v2_column_set_skips_hoisting_long_prose_or_post_list_fields() {
+        let doc = Content {
+            kind: "card".into(),
+            raw: Some(json!({
+                "schema": "2.0",
+                "body": {
+                    "elements": [
+                        {
+                            "tag": "column_set",
+                            "columns": [
+                                { "tag": "column", "elements": [{ "tag": "markdown", "content": "**Summary**\nVery long prose paragraph explaining incident progression across multiple clusters exceeding normal compact metadata value thresholds cleanly so it must stay in body rather than hoisting into metadata fields at the top of the card UI view right here." }] },
+                                { "tag": "column", "elements": [{ "tag": "markdown", "content": "**Impact**\nAnother concise col" }] }
+                            ]
+                        },
+                        { "tag": "hr" },
+                        {
+                            "tag": "table",
+                            "columns": [{ "name": "k", "display_name": "K" }],
+                            "rows": [{ "k": "v" }]
+                        },
+                        {
+                            "tag": "column_set",
+                            "columns": [
+                                { "tag": "column", "elements": [{ "tag": "markdown", "content": "**After**\nLater" }] },
+                                { "tag": "column", "elements": [{ "tag": "markdown", "content": "**State**\nDone" }] }
+                            ]
+                        }
+                    ]
+                }
+            })),
+            ..Default::default()
+        };
+        let mc = map_card_content(&doc, &[], "u_self", None, None);
+        assert_eq!(mc.validate(), Ok(()));
+        let ContentBlock::Card { card } = &mc.blocks[0] else { panic!() };
+        assert!(card.fields.is_empty(), "prose column_set and post-list column_set must stay in body");
+        assert!(card.body.iter().any(|b| matches!(b, ContentBlock::List { .. })));
+    }
+
+    #[test]
+    fn card_v2_degrades_cleanly_without_gateway_aliases_field() {
+        // Mirrors gateway 612843b `PostAttachment` (no `aliases` field on the wire).
+        let raw_content = serde_json::json!({
+            "type": "card",
+            "attachments": [
+                {
+                    "type": "image",
+                    "ref": "med_primary_no_aliases",
+                    "key": "img_v3_primary_only"
+                },
+                {
+                    "type": "image",
+                    "ref": "med_slot_no_aliases",
+                    "key": "img_v3_secondary_only"
+                }
+            ],
+            "raw": {
+                "schema": "2.0",
+                "body": {
+                    "elements": [
+                        { "tag": "img", "img_key": "img_v3_primary_only", "alt": { "content": "Primary" } },
+                        { "tag": "img", "property": { "imageID": 42 }, "alt": { "content": "UnaliasedSlot" } }
+                    ]
+                }
+            }
+        });
+        let parsed: Content = serde_json::from_value(raw_content).expect("deserialize legacy gateway content");
+        assert_eq!(parsed.kind, "card");
+        assert!(parsed.attachments.iter().all(|a| a.aliases.is_empty()));
+
+        let mc = map_card_content(&parsed, &[], "u_self", None, None);
+        assert_eq!(mc.validate(), Ok(()));
+        let ContentBlock::Card { card } = &mc.blocks[0] else { panic!("expected Card") };
+
+        let asset_ids: Vec<&str> = card
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Attachment { attachment } => Some(attachment.asset_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asset_ids, vec!["med_primary_no_aliases", "med_slot_no_aliases"]);
+    }
+
+    #[test]
+    fn card_v2_e1_empty_new_body_falls_back_to_body_and_i18n_header() {
+        let doc = Content {
+            kind: "card".to_string(),
+            raw: Some(serde_json::json!({
+                "newBody": {},
+                "body": {
+                    "i18nElements": {
+                        "en_us": [
+                            {
+                                "tag": "card_header",
+                                "property": { "title": { "content": "Fallback Header" }, "template": "blue" }
+                            },
+                            {
+                                "tag": "markdown",
+                                "content": "Visible body copy"
+                            }
+                        ]
+                    }
+                }
+            })),
+            ..Default::default()
+        };
+        let mc = map_card_content(&doc, &[], "u_self", None, None);
+        assert_eq!(mc.validate(), Ok(()));
+        let ContentBlock::Card { card } = &mc.blocks[0] else { panic!("expected Card") };
+        assert_eq!(card.header.as_ref().map(|h| h.title.as_str()), Some("Fallback Header"));
+        assert!(mc.plain_fallback.contains("Visible body copy"));
+    }
+
+    #[test]
+    fn card_v2_e4_e5_code_spans_tilde_fences_and_nested_image_alt() {
+        assert_eq!(normalize_card_markdown("``a `<b>kept</b>` c``", &[]), "``a `<b>kept</b>` c``");
+        assert_eq!(
+            normalize_card_markdown("~~~html\n<a href=\"raw\">tilde_kept</a>\n~~~\n<b>bold</b>", &[]),
+            "~~~html\n<a href=\"raw\">tilde_kept</a>\n~~~\n**bold**"
+        );
+
+        let doc = Content {
+            kind: "card".to_string(),
+            attachments: vec![
+                GwAttachment {
+                    kind: "image".to_string(),
+                    media: "med_e4_nested".to_string(),
+                    key: Some("img_e4_nested".to_string()),
+                    ..Default::default()
+                },
+                GwAttachment {
+                    kind: "image".to_string(),
+                    media: "med_e4_angle".to_string(),
+                    key: Some("img_e4_angle".to_string()),
+                    ..Default::default()
+                },
+                GwAttachment {
+                    kind: "image".to_string(),
+                    media: "med_e4_titled".to_string(),
+                    key: Some("img_e4_titled".to_string()),
+                    ..Default::default()
+                },
+            ],
+            raw: Some(serde_json::json!({
+                "schema": "2.0",
+                "body": {
+                    "elements": [
+                        {
+                            "tag": "markdown",
+                            "content": concat!(
+                                "Literal inline: `![ignored](img_e4_nested)` and `<b>kept</b>`\n",
+                                "~~~html\n",
+                                "![fenced](img_e4_angle)\n",
+                                "~~~\n",
+                                "![[P1] metric](img_e4_nested)\n",
+                                "![angle](<img_e4_angle>)\n",
+                                "![titled](img_e4_titled \"chart title\")"
+                            )
+                        }
+                    ]
+                }
+            })),
+            ..Default::default()
+        };
+        let mc = map_card_content(&doc, &[], "u_self", None, None);
+        assert_eq!(mc.validate(), Ok(()));
+        let ContentBlock::Card { card } = &mc.blocks[0] else { panic!("expected Card") };
+
+        assert!(
+            matches!(&card.body[0], ContentBlock::Paragraph { inlines } if inlines.iter().any(|n| matches!(n, InlineNode::Styled { flags, children } if flags.code && children == &[InlineNode::text("![ignored](img_e4_nested)")]))),
+            "inline code image syntax must stay literal code: {:?}",
+            card.body
+        );
+        assert!(
+            matches!(&card.body[0], ContentBlock::Paragraph { inlines } if inlines.iter().any(|n| matches!(n, InlineNode::Styled { flags, children } if flags.code && children == &[InlineNode::text("<b>kept</b>")]))),
+            "inline code raw tag must remain literal: {:?}",
+            card.body
+        );
+        assert!(
+            mc.plain_fallback.contains("![fenced](img_e4_angle)"),
+            "tilde fence must protect image syntax from attachment extraction: {:?}",
+            mc.plain_fallback
+        );
+        let atts: Vec<(&str, Option<&str>)> = card
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Attachment { attachment } => {
+                    Some((attachment.asset_id.as_str(), attachment.caption.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            atts,
+            vec![
+                ("med_e4_nested", Some("[P1] metric")),
+                ("med_e4_angle", Some("angle")),
+                ("med_e4_titled", Some("titled")),
+            ]
+        );
     }
 }
