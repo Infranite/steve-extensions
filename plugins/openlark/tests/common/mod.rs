@@ -116,6 +116,8 @@ pub struct GatewayState {
     pub strict_decimal_chat_ids: bool,
     pub revoked_self: bool,
     pub subscribers: Vec<mpsc::UnboundedSender<Value>>,
+    pub rpc_started: Vec<(String, Value)>,
+    pub rpc_delays: HashMap<String, Duration>,
     next_msg: u64,
     next_seq: u64,
     next_media: u64,
@@ -302,6 +304,8 @@ impl GatewayState {
             strict_decimal_chat_ids: false,
             revoked_self: false,
             subscribers: Vec::new(),
+            rpc_started: Vec::new(),
+            rpc_delays: HashMap::new(),
             next_msg: 1,
             next_seq: 1,
             next_media: 1,
@@ -442,6 +446,8 @@ impl MockGateway {
                 hello_wait: Duration::from_secs(5),
                 gateway_idle: Duration::from_secs(60),
                 oc_miss_retry: steve_plugin_openlark::chat_map::OC_MISS_RETRY_TTL,
+                realtime_enrich_budget: steve_plugin_openlark::config::DEFAULT_REALTIME_ENRICH_BUDGET,
+                sender_miss_ttl: steve_plugin_openlark::config::DEFAULT_SENDER_MISS_TTL,
             },
             enabled_capabilities: None,
         }
@@ -965,11 +971,12 @@ async fn handle_rpc(
     out_tx: &mpsc::UnboundedSender<Value>,
 ) -> Result<Value, Value> {
     let pre_delay = {
-        let st = state.lock().await;
+        let mut st = state.lock().await;
+        st.rpc_started.push((method.to_string(), params.clone()));
         match method {
-            "chats.get" => st.chats_get_delay,
-            "chats.resolve" => st.chats_resolve_delay,
-            _ => None,
+            "chats.get" => st.chats_get_delay.or_else(|| st.rpc_delays.get(method).copied()),
+            "chats.resolve" => st.chats_resolve_delay.or_else(|| st.rpc_delays.get(method).copied()),
+            _ => st.rpc_delays.get(method).copied(),
         }
     };
     if let Some(delay) = pre_delay {

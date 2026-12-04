@@ -40,7 +40,7 @@ use steve_channel_api::{
     ThreadSpec, ThreadTarget, TimestampMs, TurnEventReq, TurnHandle, TurnReceipt, TypingReq, UpstreamState,
     WritePolicy, is_valid_idempotency_key, is_valid_opaque_id,
 };
-use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 
 use crate::chat_map::{ChatMapStore, InternalLookup};
 use crate::config::Settings;
@@ -188,6 +188,12 @@ const MENTION_SCAN_LOOKAHEAD_MS: i64 = 60 * 1000;
 /// Page size used by Tier 4a/4b lazy sender-name fallback scans.
 const NAME_SCAN_PAGE_LIMIT: u32 = 50;
 
+/// Wall-clock cap for a single off-thread background sender-name resolution task.
+const BG_NAME_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Lag threshold (ms from `occurred_at` to feeder emission) above which a warning is logged with per-stage breakdown.
+const FEEDER_LAG_WARN_THRESHOLD_MS: i64 = 30_000;
+
 /// Prefix for deterministic offset cursors emitted by `org.root` local pagination.
 const DIR_OFFSET_PREFIX: &str = "off:";
 
@@ -206,6 +212,8 @@ pub struct OpenLarkDriver {
     inbound_dedup: Arc<Mutex<InboundDedupStore>>,
     pacer: Arc<Mutex<AccountPacer>>,
     name_book: Arc<Mutex<NameBook>>,
+    bg_name_sem: Arc<Semaphore>,
+    stop_rx: watch::Receiver<bool>,
     self_org_cache: Arc<Mutex<Option<OrgMemberProfile>>>,
     stream_hub: Arc<Mutex<StreamHub>>,
     stream_notify: Arc<Notify>,
@@ -237,7 +245,10 @@ impl OpenLarkDriver {
         let idem = Arc::new(Mutex::new(IdemStore::open(&settings.data)));
         let inbound_dedup = Arc::new(Mutex::new(InboundDedupStore::open(&settings.data)));
         let pacer = Arc::new(Mutex::new(AccountPacer::default()));
-        let name_book = Arc::new(Mutex::new(NameBook::open(&settings.data)));
+        let name_book =
+            Arc::new(Mutex::new(NameBook::open_with_miss_ttl(&settings.data, settings.timing.sender_miss_ttl)));
+        let bg_name_sem = Arc::new(Semaphore::new(crate::name_book::BG_NAME_CONCURRENCY_MAX));
+        let stop_rx = stop.clone();
         let chat_map = Arc::new(ChatMapStore::open_with_ttls(
             &settings.data,
             crate::chat_map::DIRECT_CACHE_TTL,
@@ -251,6 +262,8 @@ impl OpenLarkDriver {
             inbound_dedup,
             pacer,
             name_book,
+            bg_name_sem,
+            stop_rx,
             self_org_cache: Arc::new(Mutex::new(None)),
             stream_hub: Arc::new(Mutex::new(StreamHub::default())),
             stream_notify: Arc::new(Notify::new()),
@@ -451,15 +464,16 @@ impl OpenLarkDriver {
     /// - Tier 1: `Directory` (`people.batch`)
     /// - Tier 2: `MessageInline` (sender field or `@mention` in the same message)
     /// - Tier 3: `CachedRoster` (persistent bounded LRU `name-book.json`)
-    /// - Tier 4a: `MemberScan` (bounded lazy resumable `chats.members` pagination)
-    /// - Tier 4b: `MentionWindow` (bounded surrounding `messages.history` `@mention` scan)
-    /// - Fallback: `Unresolved` (`display_name = None`)
-    async fn resolve_sender_name(
+    /// - Tier 4a/4b (`MemberScan` / `MentionWindow`) NEVER block the realtime path; when Tier 1/2/3
+    ///   cannot resolve within the shared realtime budget, they run bounded in the background and
+    ///   failures/timeouts populate an in-memory negative cache so repeated messages don't re-scan.
+    async fn resolve_sender_name_until(
         &self,
         space_id: &str,
         sender: &mut PrincipalRef,
         mentions: &[GwMention],
         created_ms: i64,
+        deadline: Instant,
     ) {
         // Tier 2a: already resolved inline on the message sender.
         if let Some(name) = sender.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -487,131 +501,140 @@ impl OpenLarkDriver {
             return;
         }
 
-        let st = self.link.state();
+        let sender_id = sender.id.as_str().to_string();
 
-        // Tier 1: authoritative directory lookup (`people.batch`) when permitted by both gateway
-        // scopes and Hub capability configuration (`directory.read`).
-        if self.is_capability_enabled(CapabilityKey::Directory).await
-            && st.has_feature("org.v1")
-            && st.has_scope("people.read")
-            && let Ok(people) = self.link.call::<People>("people.batch", json!({ "users": [sender.id.as_str()] })).await
-            && let Some(person) = people.people.into_iter().find(|p| p.user.id == sender.id.as_str())
-            && let Some(name) = map::display(&person.user)
+        // Fast memory/roster paths: Tier 3 positive cache, in-memory negative cache, or active bg scan.
         {
-            sender.display_name = Some(name.clone());
-            sender.name_source = Some(NameResolutionSource::Directory);
-            self.name_book.lock().await.record(sender.id.as_str(), &name, NameResolutionSource::Directory);
-            return;
+            let mut book = self.name_book.lock().await;
+            if let Some(cached) = book.lookup(&sender_id) {
+                sender.display_name = Some(cached);
+                sender.name_source = Some(NameResolutionSource::CachedRoster);
+                return;
+            }
+            if book.is_negatively_cached(&sender_id, Instant::now()) || book.is_bg_lookup_inflight(&sender_id) {
+                sender.name_source = Some(NameResolutionSource::Unresolved);
+                return;
+            }
         }
 
-        // Tier 3: persistent bounded LRU roster (`name-book.json`).
-        if let Some(cached) = self.name_book.lock().await.lookup(sender.id.as_str()) {
-            sender.display_name = Some(cached);
-            sender.name_source = Some(NameResolutionSource::CachedRoster);
-            return;
-        }
+        let st = self.link.state();
+        let dir_allowed = self.is_capability_enabled(CapabilityKey::Directory).await
+            && st.has_feature("org.v1")
+            && st.has_scope("people.read");
 
-        // Tier 4a: lazy bounded space member pagination (<= MEMBER_SCAN_MAX_PAGES_PER_ROUND per round,
-        // <= MEMBER_SCAN_TOTAL_PAGES_CAP total per space).
-        if st.has_feature("chat_members.v1") && st.has_scope("chats.read") && is_valid_opaque_id(space_id) {
-            for _ in 0..MEMBER_SCAN_MAX_PAGES_PER_ROUND {
-                let prog = self.name_book.lock().await.member_scan_progress(space_id);
-                if prog.exhausted {
-                    break;
-                }
-                let mut params = Map::new();
-                params.insert("chat".to_string(), json!(space_id));
-                params.insert("limit".to_string(), json!(NAME_SCAN_PAGE_LIMIT));
-                if let Some(cur) = prog.next_cursor {
-                    params.insert("cursor".to_string(), json!(cur));
-                }
-                let Ok(page) = self.link.call::<ChatMembersPage>("chats.members", Value::Object(params)).await else {
-                    break;
-                };
-                let mut found: Option<String> = None;
-                {
-                    let mut book = self.name_book.lock().await;
-                    for m in &page.items {
-                        if let Some(name) = map::display(&m.user) {
-                            book.record(&m.user.id, &name, NameResolutionSource::MemberScan);
-                            if m.user.id == sender.id.as_str() {
-                                found = Some(name);
-                            }
-                        }
+        // Tier 1: authoritative directory lookup (`people.batch`) — ONLY network call allowed on the
+        // realtime path, strictly bounded by the remaining shared feeder enrichment budget.
+        let mut tried_directory = false;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if dir_allowed && !remaining.is_zero() {
+            tried_directory = true;
+            match tokio::time::timeout(
+                remaining,
+                self.link.call::<People>("people.batch", json!({ "users": [&sender_id] })),
+            )
+            .await
+            {
+                Ok(Ok(people)) => {
+                    if let Some(person) = people.people.into_iter().find(|p| p.user.id == sender_id)
+                        && let Some(name) = map::display(&person.user)
+                    {
+                        sender.display_name = Some(name.clone());
+                        sender.name_source = Some(NameResolutionSource::Directory);
+                        self.name_book.lock().await.record(&sender_id, &name, NameResolutionSource::Directory);
+                        return;
                     }
-                    book.record_member_scan_page(space_id, page.next_cursor, page.complete.unwrap_or(false));
                 }
-                if let Some(name) = found {
-                    sender.display_name = Some(name);
-                    sender.name_source = Some(NameResolutionSource::MemberScan);
+                Ok(Err(_)) => {}
+                Err(_elapsed) => {
+                    tracing::debug!(
+                        sender_id = %sender_id,
+                        "realtime people.batch exceeded enrichment budget; caching miss and falling back"
+                    );
+                    self.name_book.lock().await.record_miss(&sender_id, Instant::now());
+                    sender.name_source = Some(NameResolutionSource::Unresolved);
                     return;
                 }
             }
         }
 
-        // Tier 4b: bounded surrounding `@mention` scan (<= MENTION_SCAN_WINDOW_PAGES pages).
-        if st.has_feature("history_time.v1") && st.has_scope("messages.read") && is_valid_opaque_id(space_id) {
-            let mut cursor: Option<String> = None;
-            let from_ms = created_ms.saturating_sub(MENTION_SCAN_LOOKBACK_MS).max(0);
-            let to_ms = created_ms.saturating_add(MENTION_SCAN_LOOKAHEAD_MS);
-            for _ in 0..MENTION_SCAN_WINDOW_PAGES {
-                let mut params = Map::new();
-                params.insert("chat".to_string(), json!(space_id));
-                params.insert("limit".to_string(), json!(NAME_SCAN_PAGE_LIMIT));
-                if let Some(cur) = cursor.take() {
-                    params.insert("after".to_string(), json!(cur));
-                } else {
-                    params.insert("at_ms".to_string(), json!(from_ms));
-                    params.insert("at_direction".to_string(), json!("after"));
-                }
-                let Ok(page) = self.link.call::<GwHistoryPage>("messages.history", Value::Object(params)).await else {
-                    break;
-                };
-                let mut found: Option<String> = None;
-                let mut passed_window = false;
-                {
-                    let mut book = self.name_book.lock().await;
-                    for item in &page.items {
-                        if item.created_ms > to_ms {
-                            passed_window = true;
-                            continue;
-                        }
-                        if let Some(name) = map::display(&item.sender) {
-                            book.record(&item.sender.id, &name, NameResolutionSource::MessageInline);
-                            if item.sender.id == sender.id.as_str() && found.is_none() {
-                                found = Some(name);
-                            }
-                        }
-                        for mention in &item.mentions {
-                            if let Some(name) = mention.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                                && !mention.user.is_empty()
-                                && !mention.user.eq_ignore_ascii_case("all")
-                                && !mention.user.eq_ignore_ascii_case("here")
-                            {
-                                book.record(&mention.user, name, NameResolutionSource::MentionWindow);
-                                if mention.user == sender.id.as_str() {
-                                    found = Some(name.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(name) = found {
-                    sender.display_name = Some(name);
-                    sender.name_source = Some(NameResolutionSource::MentionWindow);
-                    return;
-                }
-                if passed_window {
-                    break;
-                }
-                cursor = page.next;
-                if cursor.is_none() {
-                    break;
-                }
-            }
-        }
-
+        // Realtime path NEVER blocks on Tier 4a/4b scans; emit Unresolved promptly and warm asynchronously.
         sender.name_source = Some(NameResolutionSource::Unresolved);
+
+        let can_bg_dir = dir_allowed && !tried_directory;
+        let can_bg_members =
+            st.has_feature("chat_members.v1") && st.has_scope("chats.read") && is_valid_opaque_id(space_id);
+        let can_bg_mentions =
+            st.has_feature("history_time.v1") && st.has_scope("messages.read") && is_valid_opaque_id(space_id);
+
+        if !can_bg_dir && !can_bg_members && !can_bg_mentions {
+            self.name_book.lock().await.record_miss(&sender_id, Instant::now());
+            return;
+        }
+
+        {
+            let mut book = self.name_book.lock().await;
+            if let Some(cached) = book.lookup(&sender_id) {
+                sender.display_name = Some(cached);
+                sender.name_source = Some(NameResolutionSource::CachedRoster);
+                return;
+            }
+            if book.is_negatively_cached(&sender_id, Instant::now()) || !book.try_begin_bg_lookup(&sender_id) {
+                return;
+            }
+        }
+
+        let link = Arc::clone(&self.link);
+        let name_book = Arc::clone(&self.name_book);
+        let bg_name_sem = Arc::clone(&self.bg_name_sem);
+        let mut stop_rx = self.stop_rx.clone();
+        let space_id_owned = space_id.to_string();
+
+        tokio::spawn(async move {
+            enum BgLookupResult {
+                Stopped,
+                Resolved,
+                NotFoundOrTimedOut,
+            }
+
+            let res = async {
+                let _permit = tokio::select! {
+                    biased;
+                    () = wait_for_stop(&mut stop_rx) => return BgLookupResult::Stopped,
+                    acquired = bg_name_sem.acquire_owned() => match acquired {
+                        Ok(p) => p,
+                        Err(_) => return BgLookupResult::Stopped,
+                    },
+                };
+
+                tokio::select! {
+                    biased;
+                    () = wait_for_stop(&mut stop_rx) => BgLookupResult::Stopped,
+                    out = tokio::time::timeout(
+                        BG_NAME_LOOKUP_TIMEOUT,
+                        run_bg_sender_name_tiers(
+                            &link,
+                            &name_book,
+                            &space_id_owned,
+                            &sender_id,
+                            created_ms,
+                            can_bg_dir,
+                            can_bg_members,
+                            can_bg_mentions,
+                        ),
+                    ) => match out {
+                        Ok(true) => BgLookupResult::Resolved,
+                        Ok(false) | Err(_) => BgLookupResult::NotFoundOrTimedOut,
+                    },
+                }
+            }
+            .await;
+
+            let mut book = name_book.lock().await;
+            if matches!(res, BgLookupResult::NotFoundOrTimedOut) {
+                book.record_miss(&sender_id, Instant::now());
+            }
+            book.finish_bg_lookup(&sender_id);
+        });
     }
 
     fn build_limits(&self) -> ChannelLimits {
@@ -659,6 +682,18 @@ impl OpenLarkDriver {
     }
 
     async fn push_inbound_event(&self, event: InboundEvent, occurred_at: TimestampMs) {
+        let now_ms = TimestampMs::now_utc().as_i64();
+        self.push_inbound_event_timed(event, occurred_at, now_ms, FeederStageTimings::default()).await;
+    }
+
+    async fn push_inbound_event_timed(
+        &self,
+        event: InboundEvent,
+        occurred_at: TimestampMs,
+        feeder_entered_ms: i64,
+        mut stages: FeederStageTimings,
+    ) {
+        let push_started = Instant::now();
         let now = TimestampMs::now_utc();
         let mut hub = self.stream_hub.lock().await;
         let next_id = hub.head_pos.saturating_add(1);
@@ -671,8 +706,34 @@ impl OpenLarkDriver {
             payload: event,
         };
         hub.push(env);
+        stages.queue_push_ms = push_started.elapsed().as_millis() as u64;
+        let emitted_ms = TimestampMs::now_utc().as_i64();
+        let total_lag_ms = if occurred_at.as_i64() > 0 { emitted_ms.saturating_sub(occurred_at.as_i64()) } else { 0 };
+        let lag_meta = (total_lag_ms > FEEDER_LAG_WARN_THRESHOLD_MS)
+            .then(|| hub.events.back().and_then(|s| inbound_event_log_meta(&s.envelope.payload)))
+            .flatten();
         drop(hub);
         self.stream_notify.notify_waiters();
+
+        if let Some((kind, space_id, msg_id)) = lag_meta {
+            let upstream_before_feeder_ms = feeder_entered_ms.saturating_sub(occurred_at.as_i64());
+            let slowest_stage = stages.slowest_stage(upstream_before_feeder_ms);
+            tracing::warn!(
+                kind,
+                %space_id,
+                %msg_id,
+                occurred_at_ms = occurred_at.as_i64(),
+                received_at_ms = now.as_i64(),
+                total_lag_ms,
+                upstream_before_feeder_ms,
+                space_lookup_ms = stages.space_lookup_ms,
+                sender_lookup_ms = stages.sender_lookup_ms,
+                content_map_ms = stages.content_map_ms,
+                queue_push_ms = stages.queue_push_ms,
+                slowest_stage,
+                "openlark feeder emitted inbound event >30s after occurred_at"
+            );
+        }
     }
 
     async fn run_feeder(
@@ -882,6 +943,8 @@ impl OpenLarkDriver {
     }
 
     async fn ingest_message_change(&self, ch: Change, self_id: &str, occurred_at: TimestampMs) {
+        let feeder_entered_ms = TimestampMs::now_utc().as_i64();
+        let deadline = Instant::now() + self.settings.timing.realtime_enrich_budget;
         let op = ch.op.as_deref().unwrap_or("upsert");
         if matches!(op, "recall" | "delete") {
             let internal_chat = ch
@@ -898,7 +961,9 @@ impl OpenLarkDriver {
             if !is_valid_opaque_id(&internal_chat) || !is_valid_opaque_id(&msg_id) {
                 return;
             }
-            let space_id = self.resolve_external_space_id(&internal_chat).await;
+            let space_started = Instant::now();
+            let space_id = self.resolve_external_space_id_until(&internal_chat, deadline).await;
+            let space_lookup_ms = space_started.elapsed().as_millis() as u64;
             let actor_origin = if ch.mine { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
             let reason = if op == "recall" {
                 steve_channel_api::DeleteReason::RecalledBySender
@@ -912,7 +977,13 @@ impl OpenLarkDriver {
                 actor_origin,
                 reason,
             });
-            self.push_inbound_event(ev, occurred_at).await;
+            self.push_inbound_event_timed(
+                ev,
+                occurred_at,
+                feeder_entered_ms,
+                FeederStageTimings { space_lookup_ms, ..Default::default() },
+            )
+            .await;
             return;
         }
 
@@ -924,19 +995,33 @@ impl OpenLarkDriver {
             return;
         }
         if map::is_system_message(&msg) {
-            let space_id = RemoteSpaceId::from(self.resolve_external_space_id(&msg.chat).await);
+            let space_started = Instant::now();
+            let space_id = RemoteSpaceId::from(self.resolve_external_space_id_until(&msg.chat, deadline).await);
+            let space_lookup_ms = space_started.elapsed().as_millis() as u64;
+            let map_started = Instant::now();
             let notice = map::system_notice_from_message(&msg, self_id, space_id);
-            self.push_inbound_event(InboundEvent::SystemNotice(notice), TimestampMs::new(msg.created_ms)).await;
+            let content_map_ms = map_started.elapsed().as_millis() as u64;
+            self.push_inbound_event_timed(
+                InboundEvent::SystemNotice(notice),
+                TimestampMs::new(msg.created_ms),
+                feeder_entered_ms,
+                FeederStageTimings { space_lookup_ms, content_map_ms, ..Default::default() },
+            )
+            .await;
             return;
         }
 
         if op == "update" || ch.edited_ms.is_some() {
+            let map_started = Instant::now();
             let (new_content, _) = map::message_content(&msg, self_id);
             let edited_at = ch.edited_ms.or(msg.edited_ms).map(TimestampMs::new).unwrap_or(occurred_at);
             let editor = map::principal_ref(&msg.sender, None);
             let actor_origin =
                 if ch.mine || msg.sender.id == self_id { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
-            let space_id = RemoteSpaceId::from(self.resolve_external_space_id(&msg.chat).await);
+            let content_map_ms = map_started.elapsed().as_millis() as u64;
+            let space_started = Instant::now();
+            let space_id = RemoteSpaceId::from(self.resolve_external_space_id_until(&msg.chat, deadline).await);
+            let space_lookup_ms = space_started.elapsed().as_millis() as u64;
             let target = MessageLocator {
                 space_id,
                 source_id: Some(MessageSourceId::from(msg.id.clone())),
@@ -950,21 +1035,30 @@ impl OpenLarkDriver {
                 actor_origin,
                 new_content,
             });
-            self.push_inbound_event(ev, edited_at).await;
+            self.push_inbound_event_timed(
+                ev,
+                edited_at,
+                feeder_entered_ms,
+                FeederStageTimings { space_lookup_ms, content_map_ms, ..Default::default() },
+            )
+            .await;
             return;
         }
 
         // Standard new message (`upsert`): suppress WebSocket redeliveries via 1,024-entry
         // persistent SHA-256 receipt window (keyed by immutable internal gateway chat id),
-        // then resolve G4 echo attribution via IdemStore + 4-tier sender name fallback.
+        // then resolve G4 echo attribution via IdemStore + bounded space/sender resolution.
         let dedup_key = format!("{}\0{}", msg.chat, msg.id);
         if self.inbound_dedup.lock().await.begin_or_is_duplicate("msg", &dedup_key) {
             return;
         }
         self.record_inline_names(&msg).await;
-        let (preview_content, _) = map::message_content(&msg, self_id);
         let is_self = ch.mine || msg.sender.id == self_id;
+        let mut content_map_ms = 0u64;
         let plugin_idem = if is_self {
+            let map_started = Instant::now();
+            let (preview_content, _) = map::message_content(&msg, self_id);
+            content_map_ms = content_map_ms.saturating_add(map_started.elapsed().as_millis() as u64);
             self.idem.lock().await.lookup_plugin_echo(
                 &msg.id,
                 msg.om.as_deref(),
@@ -976,9 +1070,22 @@ impl OpenLarkDriver {
         };
         let actor_origin =
             map::resolve_actor_origin(if is_self { self_id } else { &msg.sender.id }, self_id, plugin_idem, false);
-        let mut created = self.build_message_created_event(&msg, self_id, actor_origin, false).await;
-        self.resolve_sender_name(&msg.chat, &mut created.sender, &msg.mentions, msg.created_ms).await;
-        self.push_inbound_event(InboundEvent::MessageCreated(created), TimestampMs::new(msg.created_ms)).await;
+        let space_started = Instant::now();
+        let space_id = RemoteSpaceId::from(self.resolve_external_space_id_until(&msg.chat, deadline).await);
+        let space_lookup_ms = space_started.elapsed().as_millis() as u64;
+        let map_started = Instant::now();
+        let mut created = map::message_created(&msg, self_id, actor_origin, false, space_id);
+        content_map_ms = content_map_ms.saturating_add(map_started.elapsed().as_millis() as u64);
+        let sender_started = Instant::now();
+        self.resolve_sender_name_until(&msg.chat, &mut created.sender, &msg.mentions, msg.created_ms, deadline).await;
+        let sender_lookup_ms = sender_started.elapsed().as_millis() as u64;
+        self.push_inbound_event_timed(
+            InboundEvent::MessageCreated(created),
+            TimestampMs::new(msg.created_ms),
+            feeder_entered_ms,
+            FeederStageTimings { space_lookup_ms, sender_lookup_ms, content_map_ms, queue_push_ms: 0 },
+        )
+        .await;
         self.inbound_dedup.lock().await.complete("msg", &dedup_key);
     }
 
@@ -994,23 +1101,7 @@ impl OpenLarkDriver {
     }
 
     async fn cache_space_meta(&self, internal_id: &str, chat: &Chat, ext_id: &str, now: Instant) -> SpaceMetadata {
-        let meta = map::space_metadata_with_id(chat, ext_id);
-        let ttl = if map::is_direct_chat(chat) || map::is_open_chat_id(ext_id) {
-            SPACE_CACHE_TTL
-        } else {
-            self.chat_map.oc_miss_retry_ttl()
-        };
-        let mut cache = self.space_cache.lock().await;
-        if cache.len() >= SPACE_CACHE_MAX_ENTRIES && !cache.contains_key(internal_id) {
-            cache.retain(|_, v| now < v.expires_at);
-            if cache.len() >= SPACE_CACHE_MAX_ENTRIES
-                && let Some(earliest_key) = cache.iter().min_by_key(|(_, v)| v.expires_at).map(|(k, _)| k.clone())
-            {
-                cache.remove(&earliest_key);
-            }
-        }
-        cache.insert(internal_id.to_string(), SpaceCacheEntry { meta: meta.clone(), expires_at: now + ttl });
-        meta
+        cache_space_meta_into(&self.space_cache, &self.chat_map, internal_id, chat, ext_id, now).await
     }
 
     async fn fetch_chat_by_internal(&self, internal_id: &str) -> Result<SpaceMetadata, ChannelError> {
@@ -1072,19 +1163,101 @@ impl OpenLarkDriver {
     }
 
     async fn resolve_external_space_id(&self, internal_id: &str) -> String {
+        let deadline = Instant::now() + self.settings.timing.realtime_enrich_budget;
+        self.resolve_external_space_id_until(internal_id, deadline).await
+    }
+
+    async fn resolve_external_space_id_until(&self, internal_id: &str, deadline: Instant) -> String {
         if map::is_open_chat_id(internal_id) || !is_valid_opaque_id(internal_id) {
             return internal_id.to_string();
         }
-        if let InternalLookup::Hit(ext) = self.chat_map.lookup_external(internal_id, Instant::now()) {
+        let now = Instant::now();
+        if let InternalLookup::Hit(ext) = self.chat_map.lookup_external(internal_id, now) {
             return ext;
+        }
+        if let Some(entry) = self.space_cache.lock().await.get(internal_id)
+            && now < entry.expires_at
+        {
+            return entry.meta.space_id.as_str().to_string();
+        }
+        if self.chat_map.is_fetch_timed_out(internal_id, now) {
+            return internal_id.to_string();
         }
         let st = self.link.state();
         if !st.has_feature("im.v1") || !st.has_scope("chats.read") {
             return internal_id.to_string();
         }
-        match self.fetch_chat_by_internal(internal_id).await {
-            Ok(meta) => meta.space_id.as_str().to_string(),
-            Err(_) => internal_id.to_string(),
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !self.chat_map.try_begin_bg_fetch(internal_id) {
+            return internal_id.to_string();
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, ()>>();
+        let link = Arc::clone(&self.link);
+        let chat_map = Arc::clone(&self.chat_map);
+        let space_cache = Arc::clone(&self.space_cache);
+        let mut stop_rx = self.stop_rx.clone();
+        let internal_owned = internal_id.to_string();
+
+        tokio::spawn(async move {
+            let _guard = BgChatFetchGuard { chat_map: Arc::clone(&chat_map), internal_id: internal_owned.clone() };
+            let started = Instant::now();
+            tokio::select! {
+                biased;
+                () = wait_for_stop(&mut stop_rx) => {}
+                res = link.call::<Chat>("chats.get", json!({ "chat": &internal_owned })) => {
+                    match res {
+                        Ok(chat) => {
+                            let recorded_at = Instant::now();
+                            let (ext_id, changed) = chat_map.record_chat(&chat, recorded_at);
+                            if changed {
+                                chat_map.persist().await;
+                            }
+                            let _ = cache_space_meta_into(
+                                &space_cache,
+                                &chat_map,
+                                &internal_owned,
+                                &chat,
+                                &ext_id,
+                                recorded_at,
+                            )
+                            .await;
+                            tracing::debug!(
+                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                kind = %chat.kind,
+                                resolved_oc = map::is_open_chat_id(&ext_id),
+                                "fetched chat metadata via single-flight background chats.get"
+                            );
+                            let _ = tx.send(Ok(ext_id));
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                error = %e,
+                                "realtime chats.get failed; keeping internal chat id fallback"
+                            );
+                            let _ = tx.send(Err(()));
+                        }
+                    }
+                }
+            }
+        });
+
+        if remaining.is_zero() {
+            return internal_id.to_string();
+        }
+
+        match tokio::time::timeout(remaining, rx).await {
+            Ok(Ok(Ok(ext_id))) => ext_id,
+            Ok(Ok(Err(()))) | Ok(Err(_)) => internal_id.to_string(),
+            Err(_elapsed) => {
+                self.chat_map.record_fetch_timeout(internal_id, Instant::now());
+                tracing::debug!(
+                    chat_id = %internal_id,
+                    "realtime chats.get exceeded enrichment budget; falling back to internal id while background fetch continues"
+                );
+                internal_id.to_string()
+            }
         }
     }
 
@@ -3260,5 +3433,245 @@ fn sniff_raster_avatar_mime(bytes: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else {
         None
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+struct FeederStageTimings {
+    space_lookup_ms: u64,
+    sender_lookup_ms: u64,
+    content_map_ms: u64,
+    queue_push_ms: u64,
+}
+
+impl FeederStageTimings {
+    fn slowest_stage(&self, upstream_before_feeder_ms: i64) -> &'static str {
+        let upstream_ms = u64::try_from(upstream_before_feeder_ms.max(0)).unwrap_or(u64::MAX);
+        let candidates = [
+            ("upstream_before_feeder", upstream_ms),
+            ("space_lookup", self.space_lookup_ms),
+            ("sender_lookup", self.sender_lookup_ms),
+            ("content_map", self.content_map_ms),
+            ("queue_push", self.queue_push_ms),
+        ];
+        candidates.into_iter().max_by_key(|(_, ms)| *ms).map_or("upstream_before_feeder", |(name, _)| name)
+    }
+}
+
+fn locator_msg_id(loc: &MessageLocator) -> &str {
+    loc.source_id
+        .as_ref()
+        .map(MessageSourceId::as_str)
+        .or_else(|| loc.platform_id.as_ref().map(PlatformMessageId::as_str))
+        .unwrap_or("-")
+}
+
+fn inbound_event_log_meta(event: &InboundEvent) -> Option<(&'static str, String, String)> {
+    match event {
+        InboundEvent::MessageCreated(m) => {
+            Some(("message_created", m.locator.space_id.as_str().to_string(), locator_msg_id(&m.locator).to_string()))
+        }
+        InboundEvent::MessageEdited(e) => {
+            Some(("message_edited", e.target.space_id.as_str().to_string(), locator_msg_id(&e.target).to_string()))
+        }
+        InboundEvent::MessageDeleted(d) => {
+            Some(("message_deleted", d.target.space_id.as_str().to_string(), locator_msg_id(&d.target).to_string()))
+        }
+        InboundEvent::ReactionChanged(r) => {
+            Some(("reaction_changed", r.target.space_id.as_str().to_string(), locator_msg_id(&r.target).to_string()))
+        }
+        InboundEvent::ReadUpdated(r) => Some(("read_updated", r.space_id.as_str().to_string(), "-".to_string())),
+        InboundEvent::PinChanged(p) => {
+            Some(("pin_changed", p.target.space_id.as_str().to_string(), locator_msg_id(&p.target).to_string()))
+        }
+        InboundEvent::SpaceUpdated(s) => Some(("space_updated", s.space_id.as_str().to_string(), "-".to_string())),
+        InboundEvent::MembershipChanged(m) => {
+            Some(("membership_changed", m.space_id.as_str().to_string(), "-".to_string()))
+        }
+        InboundEvent::ThreadUpdated(t) => Some(("thread_updated", t.space_id.as_str().to_string(), "-".to_string())),
+        InboundEvent::SystemNotice(n) => Some(("system_notice", n.space_id.as_str().to_string(), "-".to_string())),
+        InboundEvent::InteractionTriggered(i) => {
+            Some(("interaction_triggered", i.space_id.as_str().to_string(), locator_msg_id(&i.target).to_string()))
+        }
+        InboundEvent::CommandInvoked(c) => Some(("command_invoked", c.space_id.as_str().to_string(), "-".to_string())),
+        InboundEvent::Typing(t) => Some(("typing", t.space_id.as_str().to_string(), "-".to_string())),
+        InboundEvent::StreamGap(_) | InboundEvent::AuthStateChanged(_) | InboundEvent::CapabilitiesChanged(_) => None,
+    }
+}
+
+async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|&stopped| stopped).await;
+}
+
+struct BgChatFetchGuard {
+    chat_map: Arc<ChatMapStore>,
+    internal_id: String,
+}
+
+impl Drop for BgChatFetchGuard {
+    fn drop(&mut self) {
+        self.chat_map.finish_bg_fetch(&self.internal_id);
+    }
+}
+
+async fn cache_space_meta_into(
+    space_cache: &Mutex<HashMap<String, SpaceCacheEntry>>,
+    chat_map: &ChatMapStore,
+    internal_id: &str,
+    chat: &Chat,
+    ext_id: &str,
+    now: Instant,
+) -> SpaceMetadata {
+    let meta = map::space_metadata_with_id(chat, ext_id);
+    let ttl = if map::is_direct_chat(chat) || map::is_open_chat_id(ext_id) {
+        SPACE_CACHE_TTL
+    } else {
+        chat_map.oc_miss_retry_ttl()
+    };
+    let mut cache = space_cache.lock().await;
+    if cache.len() >= SPACE_CACHE_MAX_ENTRIES && !cache.contains_key(internal_id) {
+        cache.retain(|_, v| now < v.expires_at);
+        if cache.len() >= SPACE_CACHE_MAX_ENTRIES
+            && let Some(earliest_key) = cache.iter().min_by_key(|(_, v)| v.expires_at).map(|(k, _)| k.clone())
+        {
+            cache.remove(&earliest_key);
+        }
+    }
+    cache.insert(internal_id.to_string(), SpaceCacheEntry { meta: meta.clone(), expires_at: now + ttl });
+    meta
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_bg_sender_name_tiers(
+    link: &Link,
+    name_book: &Mutex<NameBook>,
+    space_id: &str,
+    sender_id: &str,
+    created_ms: i64,
+    try_directory: bool,
+    try_members: bool,
+    try_mentions: bool,
+) -> bool {
+    if try_directory
+        && let Ok(people) = link.call::<People>("people.batch", json!({ "users": [sender_id] })).await
+        && let Some(person) = people.people.into_iter().find(|p| p.user.id == sender_id)
+        && let Some(name) = map::display(&person.user)
+    {
+        name_book.lock().await.record(sender_id, &name, NameResolutionSource::Directory);
+        return true;
+    }
+
+    if try_members {
+        for _ in 0..MEMBER_SCAN_MAX_PAGES_PER_ROUND {
+            let prog = name_book.lock().await.member_scan_progress(space_id);
+            if prog.exhausted {
+                break;
+            }
+            let mut params = Map::new();
+            params.insert("chat".to_string(), json!(space_id));
+            params.insert("limit".to_string(), json!(NAME_SCAN_PAGE_LIMIT));
+            if let Some(cur) = prog.next_cursor {
+                params.insert("cursor".to_string(), json!(cur));
+            }
+            let Ok(page) = link.call::<ChatMembersPage>("chats.members", Value::Object(params)).await else {
+                break;
+            };
+            let mut found = false;
+            {
+                let mut book = name_book.lock().await;
+                for m in &page.items {
+                    if let Some(name) = map::display(&m.user) {
+                        book.record(&m.user.id, &name, NameResolutionSource::MemberScan);
+                        if m.user.id == sender_id {
+                            found = true;
+                        }
+                    }
+                }
+                book.record_member_scan_page(space_id, page.next_cursor, page.complete.unwrap_or(false));
+            }
+            if found {
+                return true;
+            }
+        }
+    }
+
+    if try_mentions {
+        let mut cursor: Option<String> = None;
+        let from_ms = created_ms.saturating_sub(MENTION_SCAN_LOOKBACK_MS).max(0);
+        let to_ms = created_ms.saturating_add(MENTION_SCAN_LOOKAHEAD_MS);
+        for _ in 0..MENTION_SCAN_WINDOW_PAGES {
+            let mut params = Map::new();
+            params.insert("chat".to_string(), json!(space_id));
+            params.insert("limit".to_string(), json!(NAME_SCAN_PAGE_LIMIT));
+            if let Some(cur) = cursor.take() {
+                params.insert("after".to_string(), json!(cur));
+            } else {
+                params.insert("at_ms".to_string(), json!(from_ms));
+                params.insert("at_direction".to_string(), json!("after"));
+            }
+            let Ok(page) = link.call::<GwHistoryPage>("messages.history", Value::Object(params)).await else {
+                break;
+            };
+            let mut found = false;
+            let mut passed_window = false;
+            {
+                let mut book = name_book.lock().await;
+                for item in &page.items {
+                    if item.created_ms > to_ms {
+                        passed_window = true;
+                        continue;
+                    }
+                    if let Some(name) = map::display(&item.sender) {
+                        book.record(&item.sender.id, &name, NameResolutionSource::MessageInline);
+                        if item.sender.id == sender_id {
+                            found = true;
+                        }
+                    }
+                    for mention in &item.mentions {
+                        if let Some(name) = mention.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                            && !mention.user.is_empty()
+                            && !mention.user.eq_ignore_ascii_case("all")
+                            && !mention.user.eq_ignore_ascii_case("here")
+                        {
+                            book.record(&mention.user, name, NameResolutionSource::MentionWindow);
+                            if mention.user == sender_id {
+                                found = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if found {
+                return true;
+            }
+            if passed_window {
+                break;
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feeder_stage_timings_picks_slowest_stage() {
+        let mut t = FeederStageTimings::default();
+        assert_eq!(t.slowest_stage(40_000), "upstream_before_feeder");
+        t.space_lookup_ms = 2_000;
+        assert_eq!(t.slowest_stage(100), "space_lookup");
+        t.sender_lookup_ms = 2_100;
+        assert_eq!(t.slowest_stage(100), "sender_lookup");
+        t.content_map_ms = 3_000;
+        assert_eq!(t.slowest_stage(100), "content_map");
+        t.queue_push_ms = 4_000;
+        assert_eq!(t.slowest_stage(100), "queue_push");
     }
 }

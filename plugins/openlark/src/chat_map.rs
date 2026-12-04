@@ -5,7 +5,7 @@
 //! whose `oc_` ID is temporarily unavailable stay in bounded in-memory TTL caches so a missing `oc`
 //! is never permanently pinned to a numeric ID on disk.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,8 +29,15 @@ pub const DIRECT_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 /// In-memory retry TTL when a non-DM chat temporarily lacks `oc_` (matches `openlark-gateway` 60 s miss cache).
 pub const OC_MISS_RETRY_TTL: Duration = Duration::from_secs(60);
 
-/// Maximum entries in each transient in-memory cache (`direct_chats`, `oc_misses`).
+/// Maximum entries in each transient in-memory cache (`direct_chats`, `oc_misses`, `fetch_timeouts`).
 pub const TRANSIENT_MEM_CACHE_MAX_ENTRIES: usize = 2_048;
+
+/// In-memory cooldown after a realtime `chats.get` exceeds the feeder budget so subsequent events
+/// in the same chat fall back immediately instead of stalling sequentially behind gateway timeouts.
+pub const SPACE_TIMEOUT_RETRY_TTL: Duration = Duration::from_secs(30);
+
+/// Hard upper bound on concurrent in-flight background `chats.get` warming tasks.
+pub const BG_CHAT_FETCH_INFLIGHT_MAX: usize = 256;
 
 /// Result of looking up an internal gateway chat ID's external `RemoteSpaceId`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +84,10 @@ struct ChatMapState {
     direct_chats: HashMap<String, Instant>,
     /// In-memory negative cache (`internal_id -> recorded_at`) for groups temporarily missing `oc`. Never persisted.
     oc_misses: HashMap<String, Instant>,
+    /// In-memory cooldown (`internal_id -> recorded_at`) after `chats.get` timed out on the realtime path. Never persisted.
+    fetch_timeouts: HashMap<String, Instant>,
+    /// In-flight background `chats.get` tasks warming space metadata off the feeder path.
+    bg_fetches: HashSet<String>,
 }
 
 /// Thread-safe, bounded store for `gateway_chat_id <-> oc_...` translation and persistence.
@@ -137,6 +148,47 @@ impl ChatMapStore {
             saves_ok: self.metrics.saves_ok.load(Ordering::Relaxed),
             saves_err: self.metrics.saves_err.load(Ordering::Relaxed),
         }
+    }
+
+    /// Returns `true` if `internal_id` is in the short-lived `chats.get` timeout cooldown.
+    pub fn is_fetch_timed_out(&self, internal_id: &str, now: Instant) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&recorded_at) = st.fetch_timeouts.get(internal_id) else {
+            return false;
+        };
+        if now.saturating_duration_since(recorded_at) < SPACE_TIMEOUT_RETRY_TTL {
+            return true;
+        }
+        st.fetch_timeouts.remove(internal_id);
+        false
+    }
+
+    /// Records a realtime `chats.get` timeout cooldown (purely in-memory, bounded).
+    pub fn record_fetch_timeout(&self, internal_id: &str, now: Instant) {
+        if !is_valid_opaque_id(internal_id) {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        insert_transient(&mut st.fetch_timeouts, internal_id.to_string(), now, SPACE_TIMEOUT_RETRY_TTL);
+    }
+
+    /// Reserves a single-flight background `chats.get` slot if not already running and under cap.
+    pub fn try_begin_bg_fetch(&self, internal_id: &str) -> bool {
+        if !is_valid_opaque_id(internal_id) {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.bg_fetches.contains(internal_id) || st.bg_fetches.len() >= BG_CHAT_FETCH_INFLIGHT_MAX {
+            return false;
+        }
+        st.bg_fetches.insert(internal_id.to_string());
+        true
+    }
+
+    /// Releases the background `chats.get` slot for `internal_id`.
+    pub fn finish_bg_fetch(&self, internal_id: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.bg_fetches.remove(internal_id);
     }
 
     /// Looks up the external `RemoteSpaceId` for an internal gateway chat ID.
@@ -202,6 +254,7 @@ impl ChatMapStore {
         if !is_valid_opaque_id(&chat.id) || chat.id.starts_with(map::OPEN_CHAT_ID_PREFIX) {
             return (map::canonical_space_id(chat).to_string(), false);
         }
+        st.fetch_timeouts.remove(&chat.id);
 
         if map::is_direct_chat(chat) {
             let changed = remove_forward_mapping(st, &chat.id);
@@ -409,5 +462,35 @@ mod tests {
         assert!(changed, "stale chats.json entry for a p2p chat must be removed");
         assert_eq!(store.lookup_internal(GRP_OC), None);
         assert_eq!(store.lookup_external(DM_INT, now), InternalLookup::Hit(DM_INT.into()));
+    }
+
+    #[test]
+    fn fetch_timeout_cooldown_expires_and_clears_on_record_chat_without_persisting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatMapStore::open(dir.path());
+        let t0 = Instant::now();
+
+        assert!(!store.is_fetch_timed_out(GRP_INT, t0));
+        store.record_fetch_timeout(GRP_INT, t0);
+        assert!(store.is_fetch_timed_out(GRP_INT, t0 + Duration::from_secs(5)));
+        assert!(!dir.path().join(CHAT_MAP_FILE).exists());
+
+        // `record_chat` clears timeout immediately even before TTL elapses.
+        let chat = Chat { id: GRP_INT.into(), oc: Some(GRP_OC.into()), kind: "group".into(), ..Default::default() };
+        let (ext, changed) = store.record_chat(&chat, t0 + Duration::from_secs(6));
+        assert_eq!(ext, GRP_OC);
+        assert!(changed);
+        assert!(!store.is_fetch_timed_out(GRP_INT, t0 + Duration::from_secs(6)));
+
+        // Expiry removes the cooldown automatically.
+        store.record_fetch_timeout(TOP_INT, t0);
+        assert!(store.is_fetch_timed_out(TOP_INT, t0 + SPACE_TIMEOUT_RETRY_TTL - Duration::from_millis(1)));
+        assert!(!store.is_fetch_timed_out(TOP_INT, t0 + SPACE_TIMEOUT_RETRY_TTL));
+
+        // Background fetch dedup.
+        assert!(store.try_begin_bg_fetch(TOP_INT));
+        assert!(!store.try_begin_bg_fetch(TOP_INT));
+        store.finish_bg_fetch(TOP_INT);
+        assert!(store.try_begin_bg_fetch(TOP_INT));
     }
 }

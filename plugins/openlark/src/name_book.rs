@@ -10,9 +10,9 @@
 //!   while flushing immediately when new or upgraded display names are learned.
 //! - Bounded per-space lazy member-scan pagination state capped at [`MEMBER_SCAN_TOTAL_PAGES_CAP`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use steve_channel_api::{
@@ -23,6 +23,18 @@ use crate::store;
 
 /// Filename inside `STEVE_PLUGIN_DATA` storing the bounded display-name cache.
 pub const NAME_BOOK_FILE: &str = "name-book.json";
+
+/// In-memory negative-cache TTL for senders that could not be resolved or timed out (prevents retry storms on DM bots).
+pub const DEFAULT_SENDER_MISS_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// Hard upper bound on in-memory negative-cache entries in [`NameBook`].
+pub const SENDER_MISS_CACHE_MAX_ENTRIES: usize = 2_048;
+
+/// Hard upper bound on tracked in-flight background sender-name lookups.
+pub const BG_NAME_INFLIGHT_MAX: usize = 256;
+
+/// Maximum concurrent background sender-name lookup tasks.
+pub const BG_NAME_CONCURRENCY_MAX: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct NameEntry {
@@ -45,24 +57,41 @@ pub struct MemberScanProgress {
     pub exhausted: bool,
 }
 
-/// Bounded persistent name roster + Tier 4a scan progress tracker.
+/// Bounded persistent name roster + Tier 4a scan progress tracker + pure-memory negative/inflight caches.
 pub struct NameBook {
     path: PathBuf,
     entries: HashMap<String, NameEntry>,
     last_flush_secs: u64,
     dirty: bool,
     member_scans: HashMap<String, MemberScanProgress>,
+    miss_ttl: Duration,
+    negative_cache: HashMap<String, Instant>,
+    bg_inflight: HashSet<String>,
 }
 
 impl NameBook {
-    /// Opens (or initializes) `name-book.json` inside `data_dir`.
+    /// Opens (or initializes) `name-book.json` inside `data_dir` with [`DEFAULT_SENDER_MISS_TTL`].
     pub fn open(data_dir: &Path) -> Self {
+        Self::open_with_miss_ttl(data_dir, DEFAULT_SENDER_MISS_TTL)
+    }
+
+    /// Opens (or initializes) `name-book.json` inside `data_dir` with an explicit negative-cache TTL.
+    pub fn open_with_miss_ttl(data_dir: &Path, miss_ttl: Duration) -> Self {
         let path = data_dir.join(NAME_BOOK_FILE);
         let mut entries = store::read_json::<NameBookDisk>(&path).map(|d| d.entries).unwrap_or_default();
         if entries.len() > NAME_BOOK_MAX_ENTRIES {
             evict_lru(&mut entries, NAME_BOOK_MAX_ENTRIES);
         }
-        Self { path, entries, last_flush_secs: now_secs(), dirty: false, member_scans: HashMap::new() }
+        Self {
+            path,
+            entries,
+            last_flush_secs: now_secs(),
+            dirty: false,
+            member_scans: HashMap::new(),
+            miss_ttl,
+            negative_cache: HashMap::new(),
+            bg_inflight: HashSet::new(),
+        }
     }
 
     /// Looks up a cached display name (Tier 3 `CachedRoster`), updating its LRU timestamp.
@@ -88,6 +117,7 @@ impl NameBook {
         if id.is_empty() || name.is_empty() || source == NameResolutionSource::Unresolved {
             return false;
         }
+        self.negative_cache.remove(id);
         let now = now_secs();
         let mut changed = false;
         match self.entries.get_mut(id) {
@@ -118,6 +148,65 @@ impl NameBook {
         }
         self.maybe_flush(now, changed);
         changed
+    }
+
+    /// Returns `true` if `principal_id` is currently suppressed by the pure-memory negative cache.
+    pub fn is_negatively_cached(&mut self, principal_id: &str, now: Instant) -> bool {
+        let id = principal_id.trim();
+        let Some(&recorded_at) = self.negative_cache.get(id) else {
+            return false;
+        };
+        if now.saturating_duration_since(recorded_at) < self.miss_ttl {
+            return true;
+        }
+        self.negative_cache.remove(id);
+        false
+    }
+
+    /// Records a transient lookup failure/timeout so subsequent realtime messages skip repeating expensive scans.
+    pub fn record_miss(&mut self, principal_id: &str, now: Instant) {
+        let id = principal_id.trim();
+        if id.is_empty() || id == "unknown" || self.entries.contains_key(id) {
+            return;
+        }
+        if self.negative_cache.len() >= SENDER_MISS_CACHE_MAX_ENTRIES && !self.negative_cache.contains_key(id) {
+            let miss_ttl = self.miss_ttl;
+            self.negative_cache.retain(|_, &mut at| now.saturating_duration_since(at) < miss_ttl);
+            if self.negative_cache.len() >= SENDER_MISS_CACHE_MAX_ENTRIES
+                && let Some(oldest_key) = self
+                    .negative_cache
+                    .iter()
+                    .min_by(|(ka, ta), (kb, tb)| ta.cmp(tb).then_with(|| ka.cmp(kb)))
+                    .map(|(k, _)| k.clone())
+            {
+                self.negative_cache.remove(&oldest_key);
+            }
+        }
+        self.negative_cache.insert(id.to_string(), now);
+    }
+
+    /// Returns `true` if a background sender-name lookup for `principal_id` is already queued or running.
+    pub fn is_bg_lookup_inflight(&self, principal_id: &str) -> bool {
+        self.bg_inflight.contains(principal_id.trim())
+    }
+
+    /// Attempts to reserve a background lookup slot for `principal_id`, enforcing capacity and single-flight dedup.
+    pub fn try_begin_bg_lookup(&mut self, principal_id: &str) -> bool {
+        let id = principal_id.trim();
+        if id.is_empty()
+            || id == "unknown"
+            || self.bg_inflight.contains(id)
+            || self.bg_inflight.len() >= BG_NAME_INFLIGHT_MAX
+        {
+            return false;
+        }
+        self.bg_inflight.insert(id.to_string());
+        true
+    }
+
+    /// Releases the background lookup slot for `principal_id`.
+    pub fn finish_bg_lookup(&mut self, principal_id: &str) {
+        self.bg_inflight.remove(principal_id.trim());
     }
 
     /// Returns current Tier 4a scan progress for `space_id`.
@@ -246,5 +335,71 @@ mod tests {
         assert!(prog.next_cursor.is_none());
         assert_eq!(prog.pages_fetched, MEMBER_SCAN_TOTAL_PAGES_CAP);
         assert_eq!(book.len(), 0);
+    }
+
+    #[test]
+    fn negative_cache_respects_ttl_and_clears_on_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let ttl = Duration::from_millis(80);
+        let mut book = NameBook::open_with_miss_ttl(dir.path(), ttl);
+        let t0 = Instant::now();
+
+        book.record_miss("u_bot", t0);
+        assert!(book.is_negatively_cached("u_bot", t0 + Duration::from_millis(20)));
+        assert!(!book.is_negatively_cached("u_bot", t0 + Duration::from_millis(100)));
+
+        // A positive observation immediately clears the negative miss without waiting for TTL.
+        book.record_miss("u_bot", t0 + Duration::from_millis(110));
+        assert!(book.is_negatively_cached("u_bot", t0 + Duration::from_millis(120)));
+        assert!(book.record("u_bot", "Alert Bot", NameResolutionSource::MessageInline));
+        assert!(!book.is_negatively_cached("u_bot", t0 + Duration::from_millis(120)));
+
+        // Positive entries ignore `record_miss`.
+        book.record_miss("u_bot", t0 + Duration::from_millis(130));
+        assert!(!book.is_negatively_cached("u_bot", t0 + Duration::from_millis(130)));
+
+        // Restarting re-opens clean in-memory negative cache.
+        let mut reopened = NameBook::open_with_miss_ttl(dir.path(), ttl);
+        assert!(!reopened.is_negatively_cached("u_miss_only", t0));
+        reopened.record_miss("unknown", t0);
+        assert!(!reopened.is_negatively_cached("unknown", t0));
+    }
+
+    #[test]
+    fn negative_cache_enforces_hard_cap_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = NameBook::open_with_miss_ttl(dir.path(), Duration::from_secs(300));
+        let t0 = Instant::now();
+
+        for i in 0..=SENDER_MISS_CACHE_MAX_ENTRIES {
+            book.record_miss(&format!("u_{i:04}"), t0 + Duration::from_micros(i as u64));
+        }
+        assert_eq!(book.negative_cache.len(), SENDER_MISS_CACHE_MAX_ENTRIES);
+        assert!(!book.is_negatively_cached("u_0000", t0 + Duration::from_secs(1)));
+        assert!(
+            book.is_negatively_cached(&format!("u_{SENDER_MISS_CACHE_MAX_ENTRIES:04}"), t0 + Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn bg_inflight_deduplicates_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = NameBook::open(dir.path());
+
+        assert!(book.try_begin_bg_lookup("u_1"));
+        assert!(book.is_bg_lookup_inflight("u_1"));
+        assert!(!book.try_begin_bg_lookup("u_1"));
+        assert!(!book.try_begin_bg_lookup(""));
+        assert!(!book.try_begin_bg_lookup("unknown"));
+
+        book.finish_bg_lookup("u_1");
+        assert!(!book.is_bg_lookup_inflight("u_1"));
+
+        for i in 0..BG_NAME_INFLIGHT_MAX {
+            assert!(book.try_begin_bg_lookup(&format!("bg_{i}")));
+        }
+        assert!(!book.try_begin_bg_lookup("bg_overflow"));
+        book.finish_bg_lookup("bg_0");
+        assert!(book.try_begin_bg_lookup("bg_overflow"));
     }
 }
