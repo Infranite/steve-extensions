@@ -278,7 +278,11 @@ pub struct Message {
     pub om: Option<String>,
     /// The gateway's id of the chat.
     pub chat: String,
-    /// Thread root message id when the message belongs to a thread.
+    /// Root message id of a reply quote chain or native thread, when present.
+    #[serde(default)]
+    pub root: Option<String>,
+    /// Native thread id when the message belongs to a native thread
+    /// (omitted for plain main-timeline quote replies).
     #[serde(default)]
     pub thread: Option<String>,
     /// The message this one quotes / answers.
