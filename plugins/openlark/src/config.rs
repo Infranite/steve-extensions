@@ -137,6 +137,8 @@ pub struct Timing {
     pub hello_wait: Duration,
     /// A gateway silent for this long is treated as gone (it pings every 20 s).
     pub gateway_idle: Duration,
+    /// Negative-cache retry window when a non-DM gateway chat temporarily lacks an `oc_` ID.
+    pub oc_miss_retry: Duration,
 }
 
 impl Default for Timing {
@@ -148,6 +150,7 @@ impl Default for Timing {
             reconnect_max: Duration::from_secs(30),
             hello_wait: Duration::from_secs(5),
             gateway_idle: Duration::from_secs(70),
+            oc_miss_retry: crate::chat_map::OC_MISS_RETRY_TTL,
         }
     }
 }

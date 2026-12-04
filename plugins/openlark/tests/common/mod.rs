@@ -40,7 +40,10 @@ pub const PEER: &str = "u_peer_200";
 pub const MANAGER: &str = "u_mgr_050";
 pub const TENANT_ID: &str = "acme";
 pub const TENANT_NAME: &str = "Acme Labs";
+/// Gateway internal id of the default mock Engineering group chat.
 pub const SPACE_ID: &str = "chat_eng_1";
+/// Shared open chat id (`oc_...`) of the default mock Engineering group chat.
+pub const SPACE_OC_ID: &str = "oc_eng_shared_1";
 
 #[derive(Clone)]
 pub struct StoredMedia {
@@ -106,6 +109,11 @@ pub struct GatewayState {
     pub rpc_calls: Vec<(String, Value)>,
     pub send_faults: VecDeque<GatewayFault>,
     pub people_batch_faults: VecDeque<GatewayFault>,
+    pub chats_get_faults: VecDeque<GatewayFault>,
+    pub chats_get_delay: Option<Duration>,
+    pub chats_resolve_delay: Option<Duration>,
+    /// When true, reject non-decimal `chat` parameters on gateway RPCs (`openlark-gateway::lark_id`).
+    pub strict_decimal_chat_ids: bool,
     pub revoked_self: bool,
     pub subscribers: Vec<mpsc::UnboundedSender<Value>>,
     next_msg: u64,
@@ -288,6 +296,10 @@ impl GatewayState {
             rpc_calls: Vec::new(),
             send_faults: VecDeque::new(),
             people_batch_faults: VecDeque::new(),
+            chats_get_faults: VecDeque::new(),
+            chats_get_delay: None,
+            chats_resolve_delay: None,
+            strict_decimal_chat_ids: false,
             revoked_self: false,
             subscribers: Vec::new(),
             next_msg: 1,
@@ -429,6 +441,7 @@ impl MockGateway {
                 reconnect_max: Duration::from_millis(20),
                 hello_wait: Duration::from_secs(5),
                 gateway_idle: Duration::from_secs(60),
+                oc_miss_retry: steve_plugin_openlark::chat_map::OC_MISS_RETRY_TTL,
             },
             enabled_capabilities: None,
         }
@@ -612,6 +625,12 @@ pub struct StrictChangesSubscribe {
 #[serde(deny_unknown_fields)]
 pub struct StrictChatsGet {
     pub chat: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrictChatsResolve {
+    pub oc: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -920,12 +939,43 @@ fn kind_permitted(st: &GatewayState, kind: StrictChangeKind) -> bool {
     }
 }
 
+fn resolve_gateway_chat_id(st: &GatewayState, space_id: &str) -> String {
+    if st.chats.contains_key(space_id) {
+        return space_id.to_string();
+    }
+    st.chats
+        .values()
+        .find(|c| c.get("oc").and_then(Value::as_str) == Some(space_id))
+        .and_then(|c| c.get("id").and_then(Value::as_str))
+        .map(str::to_string)
+        .unwrap_or_else(|| space_id.to_string())
+}
+
+fn check_decimal_chat_id(st: &GatewayState, chat: &str) -> Result<(), Value> {
+    if st.strict_decimal_chat_ids && (chat.is_empty() || !chat.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(gw_rpc_err("invalid", None, None, Some("chat")));
+    }
+    Ok(())
+}
+
 async fn handle_rpc(
     state: &Arc<Mutex<GatewayState>>,
     method: &str,
     params: Value,
     out_tx: &mpsc::UnboundedSender<Value>,
 ) -> Result<Value, Value> {
+    let pre_delay = {
+        let st = state.lock().await;
+        match method {
+            "chats.get" => st.chats_get_delay,
+            "chats.resolve" => st.chats_resolve_delay,
+            _ => None,
+        }
+    };
+    if let Some(delay) = pre_delay {
+        tokio::time::sleep(delay).await;
+    }
+
     let mut st = state.lock().await;
     st.rpc_calls.push((method.to_string(), params.clone()));
 
@@ -1009,8 +1059,31 @@ async fn handle_rpc(
             Ok(json!({ "after": head, "head": head, "earliest": 1 }))
         }
         "chats.get" => {
+            if let Some(fault) = st.chats_get_faults.pop_front() {
+                return Err(fault_to_rpc_err(&fault));
+            }
             let p: StrictChatsGet = parse_strict(params)?;
+            check_decimal_chat_id(&st, &p.chat)?;
             st.chats.get(&p.chat).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None, None))
+        }
+        "chats.resolve" => {
+            let p: StrictChatsResolve = parse_strict(params)?;
+            if !st.has_scope("chats.read") {
+                return Err(gw_rpc_err("scope", None, None, None));
+            }
+            let oc = p.oc.trim();
+            if !oc.starts_with("oc_")
+                || oc.len() <= 3
+                || oc.len() > 128
+                || !oc.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(gw_rpc_err("invalid", None, None, Some("oc")));
+            }
+            st.chats
+                .values()
+                .find(|c| c.get("oc").and_then(Value::as_str) == Some(oc))
+                .cloned()
+                .ok_or_else(|| gw_rpc_err("not_found", None, None, None))
         }
         "chats.list" => {
             let p: StrictChatsList = parse_strict(params)?;
@@ -1038,6 +1111,7 @@ async fn handle_rpc(
         }
         "chats.members" => {
             let p: StrictChatsMembers = parse_strict(params)?;
+            check_decimal_chat_id(&st, &p.chat)?;
             if p.limit.is_some_and(|l| l == 0 || l > 200) {
                 return Err(gw_rpc_err("invalid", None, None, Some("limit")));
             }
@@ -1239,6 +1313,7 @@ async fn handle_rpc(
         }
         "messages.history" => {
             let p: StrictMessagesHistory = parse_strict(params)?;
+            check_decimal_chat_id(&st, &p.chat)?;
             if p.limit.is_some_and(|l| l == 0 || l > 100) {
                 return Err(gw_rpc_err("invalid", None, None, Some("limit")));
             }
@@ -1309,6 +1384,9 @@ async fn handle_rpc(
         "search.messages" => {
             let q = params.get("query").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
             let chat = params.get("chat").and_then(Value::as_str);
+            if let Some(chat_id) = chat {
+                check_decimal_chat_id(&st, chat_id)?;
+            }
             let items: Vec<Value> = st
                 .messages
                 .values()
@@ -1336,6 +1414,7 @@ async fn handle_rpc(
                 return Err(fault_to_rpc_err(&fault));
             }
             let p: StrictMessagesSend = parse_strict(params)?;
+            check_decimal_chat_id(&st, &p.chat)?;
             if !st.has_feature("outbound_rich.v1") && (p.thread.is_some() || p.reply_to.is_some()) {
                 return Err(gw_rpc_err("invalid", None, None, Some("thread")));
             }
@@ -1694,13 +1773,14 @@ impl ConformanceHarness for GatewayHarness {
         reply_to: Option<MessageLocator>,
     ) -> MessageLocator {
         let mut st = self.gw.state.lock().await;
+        let gw_chat = resolve_gateway_chat_id(&st, space_id.as_str());
         let id = st.alloc_msg_id();
         let ts = st.alloc_ts();
         let (gw_content, mentions) = content_to_gw_payload(&content);
         let parent = reply_to.and_then(|l| l.source_id.map(|s| s.as_str().to_string()));
         let msg = json!({
             "id": id,
-            "chat": space_id.as_str(),
+            "chat": gw_chat,
             "thread": thread_id.map(|t| t.as_str().to_string()),
             "parent": parent,
             "sender": { "id": PEER, "name": "Bob", "kind": "user" },
@@ -1712,7 +1792,7 @@ impl ConformanceHarness for GatewayHarness {
         st.broadcast_change(json!({
             "kind": "message",
             "op": "upsert",
-            "chat": space_id.as_str(),
+            "chat": gw_chat,
             "mine": false,
             "at_ms": ts,
             "message": msg,
@@ -1722,12 +1802,13 @@ impl ConformanceHarness for GatewayHarness {
 
     async fn inject_self_manual_message(&self, space_id: &RemoteSpaceId, content: MessageContent) -> MessageLocator {
         let mut st = self.gw.state.lock().await;
+        let gw_chat = resolve_gateway_chat_id(&st, space_id.as_str());
         let id = st.alloc_msg_id();
         let ts = st.alloc_ts();
         let (gw_content, mentions) = content_to_gw_payload(&content);
         let msg = json!({
             "id": id,
-            "chat": space_id.as_str(),
+            "chat": gw_chat,
             "sender": { "id": ME, "name": "Ada", "kind": "user" },
             "created_ms": ts,
             "content": gw_content,
@@ -1737,7 +1818,7 @@ impl ConformanceHarness for GatewayHarness {
         st.broadcast_change(json!({
             "kind": "message",
             "op": "upsert",
-            "chat": space_id.as_str(),
+            "chat": gw_chat,
             "mine": true,
             "at_ms": ts,
             "message": msg,
@@ -1747,11 +1828,12 @@ impl ConformanceHarness for GatewayHarness {
 
     async fn inject_peer_edit(&self, target: MessageLocator, new_content: MessageContent) {
         let mut st = self.gw.state.lock().await;
+        let gw_chat = resolve_gateway_chat_id(&st, target.space_id.as_str());
         let ts = st.alloc_ts();
         let id = target.source_id.as_ref().map(|s| s.as_str().to_string()).unwrap_or_default();
         let msg = json!({
             "id": id,
-            "chat": target.space_id.as_str(),
+            "chat": gw_chat,
             "sender": { "id": PEER, "name": "Bob", "kind": "user" },
             "created_ms": ts - 10,
             "edited_ms": ts,
@@ -1761,7 +1843,7 @@ impl ConformanceHarness for GatewayHarness {
         st.broadcast_change(json!({
             "kind": "message",
             "op": "update",
-            "chat": target.space_id.as_str(),
+            "chat": gw_chat,
             "mine": false,
             "at_ms": ts,
             "edited_ms": ts,
@@ -1771,12 +1853,13 @@ impl ConformanceHarness for GatewayHarness {
 
     async fn inject_peer_delete(&self, target: MessageLocator, _reason: DeleteReason) {
         let mut st = self.gw.state.lock().await;
+        let gw_chat = resolve_gateway_chat_id(&st, target.space_id.as_str());
         let ts = st.alloc_ts();
         let id = target.source_id.as_ref().map(|s| s.as_str().to_string()).unwrap_or_default();
         st.broadcast_change(json!({
             "kind": "message",
             "op": "recall",
-            "chat": target.space_id.as_str(),
+            "chat": gw_chat,
             "message_id": id,
             "mine": false,
             "at_ms": ts,
@@ -1785,6 +1868,7 @@ impl ConformanceHarness for GatewayHarness {
 
     async fn inject_system_notice(&self, event: SystemNoticeEvent) -> bool {
         let mut st = self.gw.state.lock().await;
+        let gw_chat = resolve_gateway_chat_id(&st, event.space_id.as_str());
         let id = st.alloc_msg_id();
         let ts = st.alloc_ts();
         let system_type: Option<i32> = match event.notice_kind {
@@ -1799,7 +1883,7 @@ impl ConformanceHarness for GatewayHarness {
         }
         let msg = json!({
             "id": id,
-            "chat": event.space_id.as_str(),
+            "chat": gw_chat,
             "sender": { "id": "0", "kind": "system" },
             "created_ms": ts,
             "content": content,
@@ -1807,7 +1891,7 @@ impl ConformanceHarness for GatewayHarness {
         st.broadcast_change(json!({
             "kind": "message",
             "op": "upsert",
-            "chat": event.space_id.as_str(),
+            "chat": gw_chat,
             "at_ms": ts,
             "message": msg,
         }));
@@ -1827,6 +1911,7 @@ impl ConformanceHarness for GatewayHarness {
             })
             .unwrap_or_else(|_| "OnIt".to_string());
         let mut st = self.gw.state.lock().await;
+        let gw_chat = resolve_gateway_chat_id(&st, target.space_id.as_str());
         let ts = st.alloc_ts();
         let actor = if self_manual {
             json!({ "id": ME, "name": "Ada", "kind": "user" })
@@ -1836,7 +1921,7 @@ impl ConformanceHarness for GatewayHarness {
         st.broadcast_change(json!({
             "kind": "reaction",
             "op": if op == ReactionOp::Add { "upsert" } else { "delete" },
-            "chat": target.space_id.as_str(),
+            "chat": gw_chat,
             "message_id": target.source_id.as_ref().map(|s| s.as_str()).unwrap_or(""),
             "mine": self_manual,
             "at_ms": ts,
@@ -1867,7 +1952,7 @@ impl ConformanceHarness for GatewayHarness {
         let mut st = self.gw.state.lock().await;
         let chats: Vec<String> = match affected_spaces {
             GapScope::All => Vec::new(),
-            GapScope::List { spaces } => spaces.into_iter().map(|s| s.as_str().to_string()).collect(),
+            GapScope::List { spaces } => spaces.into_iter().map(|s| resolve_gateway_chat_id(&st, s.as_str())).collect(),
         };
         st.broadcast_change(json!({
             "kind": "gap",

@@ -62,6 +62,18 @@ const MAX_AVATAR_URL_BYTES: usize = 2048;
 /// Strict public cookie-free Feishu / Lark static-resource CDN host suffixes (`im_avatars.v1`).
 const TRUSTED_LARK_AVATAR_CDN_SUFFIXES: &[&str] = &[".feishucdn.com", ".larksuitecdn.com", ".larkcdn.com"];
 
+/// Protocol prefix identifying Feishu / Lark shared open chat IDs (`oc_...`).
+pub const OPEN_CHAT_ID_PREFIX: &str = "oc_";
+
+/// Maximum accepted byte length of an open chat ID (`oc_...`), matching `openlark-gateway`.
+pub const MAX_OPEN_CHAT_ID_BYTES: usize = 128;
+
+/// Gateway `Chat.kind` value for 1:1 direct-message spaces (always stay on gateway IDs).
+const CHAT_KIND_DIRECT: &str = "p2p";
+
+/// Gateway `Chat.kind` value for topic-group / forum spaces.
+const CHAT_KIND_TOPIC: &str = "topic";
+
 fn is_valid_dns_subdomain_prefix(prefix: &str) -> bool {
     if prefix.is_empty() {
         return false;
@@ -366,22 +378,46 @@ pub fn org_person_record_from_user(
     Some(rec)
 }
 
-/// Maps a Feishu [`Chat`] into `channel.v2` [`SpaceMetadata`], preserving `openlark-protocol`
-/// member-count semantics (`Chat.member_count` = human members excluding bots; `Chat.bot_count` =
-/// bots; total `member_count = humans + bots`).
-pub fn space_metadata(chat: &Chat) -> SpaceMetadata {
+/// True when `id` is a valid Feishu / Lark shared open chat ID (`oc_...`, 4..=128 ASCII `[A-Za-z0-9_]`).
+pub fn is_open_chat_id(id: &str) -> bool {
+    id.starts_with(OPEN_CHAT_ID_PREFIX)
+        && id.len() > OPEN_CHAT_ID_PREFIX.len()
+        && id.len() <= MAX_OPEN_CHAT_ID_BYTES
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// True when `chat` represents a 1:1 direct-message space (`kind == "p2p"`).
+pub fn is_direct_chat(chat: &Chat) -> bool {
+    chat.kind.trim().eq_ignore_ascii_case(CHAT_KIND_DIRECT)
+}
+
+/// Returns the shared open chat ID (`oc_...`) when `chat` is a non-DM space with a valid `oc`,
+/// or `None` for 1:1 DMs and chats whose `oc` is absent or invalid.
+pub fn shared_open_chat_id(chat: &Chat) -> Option<&str> {
+    if is_direct_chat(chat) {
+        return None;
+    }
+    chat.oc.as_deref().map(str::trim).filter(|oc| is_open_chat_id(oc))
+}
+
+/// Canonical external `RemoteSpaceId` string for a gateway [`Chat`]: `oc_...` for groups and
+/// topic groups when known, otherwise `chat.id`.
+pub fn canonical_space_id(chat: &Chat) -> &str {
+    shared_open_chat_id(chat).unwrap_or(chat.id.as_str())
+}
+
+/// Maps a Feishu [`Chat`] into `channel.v2` [`SpaceMetadata`] using `space_id` as the canonical
+/// remote ID, preserving `openlark-protocol` member-count semantics (`Chat.member_count` = human
+/// members excluding bots; `Chat.bot_count` = bots; total `member_count = humans + bots`).
+///
+/// Missing or blank `Chat.name` maps to `""` rather than falling back to the numeric gateway ID.
+pub fn space_metadata_with_id(chat: &Chat, space_id: &str) -> SpaceMetadata {
     let kind = match chat.kind.trim().to_ascii_lowercase().as_str() {
-        "p2p" => SpaceKind::Direct,
-        "topic" => SpaceKind::Forum,
+        CHAT_KIND_DIRECT => SpaceKind::Direct,
+        CHAT_KIND_TOPIC => SpaceKind::Forum,
         _ => SpaceKind::Group,
     };
-    let name = chat
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| chat.id.clone());
+    let name = chat.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_default();
     let human_member_count = chat.member_count;
     let bot_member_count = chat.bot_count;
     let member_count = match (human_member_count, bot_member_count) {
@@ -395,8 +431,15 @@ pub fn space_metadata(chat: &Chat) -> SpaceMetadata {
         Some(false) => ExternalBoundary::InternalOnly,
         None => ExternalBoundary::Unknown,
     };
+    let shared_space_key = if is_direct_chat(chat) {
+        None
+    } else if is_open_chat_id(space_id) {
+        Some(space_id.to_string())
+    } else {
+        shared_open_chat_id(chat).map(str::to_string)
+    };
     SpaceMetadata {
-        space_id: RemoteSpaceId::from(chat.id.clone()),
+        space_id: RemoteSpaceId::from(space_id.to_string()),
         kind,
         name,
         topic: None,
@@ -406,10 +449,15 @@ pub fn space_metadata(chat: &Chat) -> SpaceMetadata {
         human_member_count,
         bot_member_count,
         external_boundary,
-        shared_space_key: chat.oc.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        shared_space_key,
         archived: false,
         native_url: None,
     }
+}
+
+/// Maps a Feishu [`Chat`] into `channel.v2` [`SpaceMetadata`] using [`canonical_space_id`].
+pub fn space_metadata(chat: &Chat) -> SpaceMetadata {
+    space_metadata_with_id(chat, canonical_space_id(chat))
 }
 
 /// Maps a Feishu [`ChatMember`] into a `channel.v2` [`SpaceMember`].
@@ -443,8 +491,9 @@ pub fn classify_system_notice(system_type: Option<i32>) -> SystemNoticeKind {
     }
 }
 
-/// Builds a [`SystemNoticeEvent`] from a Feishu system message (`system_messages.v1`).
-pub fn system_notice_from_message(msg: &Message, self_id: &str) -> SystemNoticeEvent {
+/// Builds a [`SystemNoticeEvent`] from a Feishu system message (`system_messages.v1`) using the
+/// caller-resolved canonical `space_id`.
+pub fn system_notice_from_message(msg: &Message, self_id: &str, space_id: RemoteSpaceId) -> SystemNoticeEvent {
     let fallback_text = if msg.content.unknown {
         msg.content
             .summary
@@ -486,7 +535,7 @@ pub fn system_notice_from_message(msg: &Message, self_id: &str) -> SystemNoticeE
         None
     };
     SystemNoticeEvent {
-        space_id: RemoteSpaceId::from(msg.chat.clone()),
+        space_id,
         thread_id: msg.thread.as_deref().filter(|s| !s.is_empty()).map(ThreadId::from),
         notice_kind,
         content,
@@ -494,14 +543,15 @@ pub fn system_notice_from_message(msg: &Message, self_id: &str) -> SystemNoticeE
     }
 }
 
-/// Maps a Feishu gateway [`Message`] into `channel.v2` [`MessageCreatedEvent`].
+/// Maps a Feishu gateway [`Message`] into `channel.v2` [`MessageCreatedEvent`] using the
+/// caller-resolved canonical `space_id`.
 pub fn message_created(
     msg: &Message,
     self_id: &str,
     actor_origin: ActorOrigin,
     is_backfill: bool,
+    space_id: RemoteSpaceId,
 ) -> MessageCreatedEvent {
-    let space_id = RemoteSpaceId::from(msg.chat.clone());
     let locator = MessageLocator {
         space_id: space_id.clone(),
         source_id: Some(MessageSourceId::from(msg.id.clone())),
@@ -1732,6 +1782,7 @@ mod tests {
             ..Default::default()
         };
         let meta = space_metadata(&chat);
+        assert_eq!(meta.space_id.as_str(), "oc_1");
         assert_eq!(meta.kind, SpaceKind::Group);
         assert_eq!(meta.member_count, Some(5));
         assert_eq!(meta.human_member_count, Some(3));
@@ -1740,11 +1791,65 @@ mod tests {
         assert_eq!(meta.shared_space_key.as_deref(), Some("oc_1"));
 
         // When bot_count is omitted, human_member_count and total still reflect Chat.member_count.
+        // Missing Chat.name MUST produce empty string "", never numeric gateway id.
         let humans_only = Chat { id: "c_2".into(), kind: "group".into(), member_count: Some(4), ..Default::default() };
         let hmeta = space_metadata(&humans_only);
+        assert_eq!(hmeta.space_id.as_str(), "c_2");
+        assert_eq!(hmeta.name, "");
         assert_eq!(hmeta.member_count, Some(4));
         assert_eq!(hmeta.human_member_count, Some(4));
         assert_eq!(hmeta.bot_member_count, None);
+    }
+
+    #[test]
+    fn canonical_space_id_uses_oc_for_groups_and_topics_keeps_numeric_for_dms_and_leaves_blank_names_empty() {
+        let valid_group_oc = "oc_a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let valid_topic_oc = "oc_0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        assert!(is_open_chat_id(valid_group_oc));
+        assert!(is_open_chat_id(valid_topic_oc));
+        for invalid in ["", "oc_", "oc_bad-dash", "7312345678901234567", &format!("oc_{}", "a".repeat(126))] {
+            assert!(!is_open_chat_id(invalid), "must reject invalid oc id {invalid:?}");
+        }
+
+        let group = Chat {
+            id: "7312345678901234567".into(),
+            oc: Some(valid_group_oc.into()),
+            kind: "group".into(),
+            name: None,
+            ..Default::default()
+        };
+        let gmeta = space_metadata(&group);
+        assert_eq!(gmeta.space_id.as_str(), valid_group_oc);
+        assert_eq!(gmeta.shared_space_key.as_deref(), Some(valid_group_oc));
+        assert_eq!(gmeta.kind, SpaceKind::Group);
+        assert_eq!(gmeta.name, "");
+
+        let topic = Chat {
+            id: "7323456789012345678".into(),
+            oc: Some(valid_topic_oc.into()),
+            kind: "topic".into(),
+            name: Some("   ".into()),
+            ..Default::default()
+        };
+        let tmeta = space_metadata(&topic);
+        assert_eq!(tmeta.space_id.as_str(), valid_topic_oc);
+        assert_eq!(tmeta.shared_space_key.as_deref(), Some(valid_topic_oc));
+        assert_eq!(tmeta.kind, SpaceKind::Forum);
+        assert_eq!(tmeta.name, "");
+
+        // 1:1 DMs (`p2p`) ALWAYS keep their numeric gateway id even if `oc` is unexpectedly set.
+        let dm = Chat {
+            id: "7334567890123456789".into(),
+            oc: Some(valid_group_oc.into()),
+            kind: "p2p".into(),
+            name: Some("Bob".into()),
+            ..Default::default()
+        };
+        let dmeta = space_metadata(&dm);
+        assert_eq!(dmeta.space_id.as_str(), "7334567890123456789");
+        assert!(dmeta.shared_space_key.is_none());
+        assert_eq!(dmeta.kind, SpaceKind::Direct);
+        assert_eq!(dmeta.name, "Bob");
     }
 
     #[test]
@@ -1903,7 +2008,8 @@ mod tests {
             ..Default::default()
         };
         assert!(is_system_message(&renamed));
-        let notice = system_notice_from_message(&renamed, "u_self");
+        let notice = system_notice_from_message(&renamed, "u_self", RemoteSpaceId::from("oc_c1"));
+        assert_eq!(notice.space_id.as_str(), "oc_c1");
         assert_eq!(notice.notice_kind, SystemNoticeKind::SpaceRenamed);
         assert_eq!(notice.content.plain_fallback, "Ada changed group title");
 
@@ -1924,7 +2030,10 @@ mod tests {
             },
             ..Default::default()
         };
-        assert_eq!(system_notice_from_message(&keyword_bait, "u_self").notice_kind, SystemNoticeKind::Other);
+        assert_eq!(
+            system_notice_from_message(&keyword_bait, "u_self", RemoteSpaceId::from("oc_c1")).notice_kind,
+            SystemNoticeKind::Other
+        );
         assert_eq!(classify_system_notice(None), SystemNoticeKind::Other);
     }
 

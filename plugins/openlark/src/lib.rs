@@ -5,6 +5,7 @@
 //! (`workspace_ops.v1`) in one process over either Unix Domain Socket (`NDJSON` + `SMV2` binary
 //! media) or loopback WebSocket (`/ws` + `/v2/media`).
 
+pub mod chat_map;
 pub mod cli;
 pub mod config;
 pub mod connector;
