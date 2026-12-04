@@ -1268,13 +1268,21 @@ impl OpenLarkDriver {
             {
                 Ok(Ok(people)) => {
                     tried_directory = true;
-                    if let Some(person) = people.people.into_iter().find(|p| p.user.id == sender_id)
-                        && let Some(name) = map::display(&person.user)
-                    {
-                        sender.display_name = Some(name.clone());
-                        sender.name_source = Some(NameResolutionSource::Directory);
-                        self.name_book.lock().await.record(&sender_id, &name, NameResolutionSource::Directory);
-                        return;
+                    if let Some(person) = people.people.into_iter().find(|p| p.user.id == sender_id) {
+                        let resolved =
+                            map::principal_ref_with_source(&person.user, None, NameResolutionSource::Directory);
+                        if sender.avatar_url.is_none() {
+                            sender.avatar_url = resolved.avatar_url;
+                        }
+                        if sender.avatar_asset_id.is_none() {
+                            sender.avatar_asset_id = resolved.avatar_asset_id;
+                        }
+                        if let Some(name) = resolved.display_name {
+                            sender.display_name = Some(name.clone());
+                            sender.name_source = Some(NameResolutionSource::Directory);
+                            self.name_book.lock().await.record(&sender_id, &name, NameResolutionSource::Directory);
+                            return;
+                        }
                     }
                 }
                 Ok(Err(_)) => {
@@ -1821,7 +1829,31 @@ impl OpenLarkDriver {
             self.name_book.lock().await.record(rx.user.id.trim(), &name, NameResolutionSource::MessageInline);
         }
         self.reaction_snapshots.lock().await.apply_delta(msg_id, emoji_raw, op, &rx.user, rx.at_ms, is_mine);
-        let actor = map::principal_ref(&rx.user, None);
+        let mut actor = map::principal_ref(&rx.user, None);
+        if is_mine && let Some(identity) = self.link.state().identity.as_ref() {
+            let self_ref = map::principal_ref(&identity.user, None);
+            if actor.display_name.is_none()
+                && let Some(name) = self_ref.display_name
+            {
+                actor.display_name = Some(name);
+                actor.name_source = Some(NameResolutionSource::MessageInline);
+            }
+            if actor.avatar_url.is_none() {
+                actor.avatar_url = self_ref.avatar_url;
+            }
+            if actor.avatar_asset_id.is_none() {
+                actor.avatar_asset_id = self_ref.avatar_asset_id;
+            }
+        }
+        if actor.display_name.is_none() {
+            let uid = rx.user.id.trim();
+            if is_valid_opaque_id(uid)
+                && let Some(name) = self.name_book.lock().await.lookup(uid)
+            {
+                actor.display_name = Some(name);
+                actor.name_source = Some(NameResolutionSource::CachedRoster);
+            }
+        }
         // Consume any matching outbound echo token whenever `is_mine`, even if `rx.auto` is true,
         // so a stale token never misclassifies a later manual click within `PLUGIN_REACTION_ECHO_TTL`.
         let plugin_echo = is_mine && self.consume_recent_plugin_reaction(msg_id, emoji_raw, is_add).await;

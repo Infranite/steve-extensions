@@ -1141,6 +1141,16 @@ pub(crate) fn parse_inlines_with_mentions(text: &str, mentions: &[Mention], self
             continue;
         }
 
+        // 4b. Feishu inline emoji tokens `[Key]` / `[名称]` (including gateway `emotion` elements).
+        if bytes[i] == b'['
+            && let Some((consumed, emoji)) = crate::emoji::parse_inline_lark_emoji(&text[i..])
+        {
+            flush_buf(&mut buf, &mut out);
+            out.push(InlineNode::Emoji { emoji });
+            i += consumed;
+            continue;
+        }
+
         // 5. Inline Markdown styles: `***bold+italic***`, `**bold**`, `~~strike~~`, `` `code` ``, `*italic*`.
         if let Some((consumed, flags, inner)) = parse_inline_style(&text[i..]) {
             flush_buf(&mut buf, &mut out);
@@ -2284,5 +2294,39 @@ mod tests {
         );
         assert!(matches!(blocks[1], ContentBlock::Divider));
         assert!(matches!(&blocks[2], ContentBlock::List { ordered: false, items, .. } if items.len() == 2));
+    }
+
+    #[test]
+    fn inline_emoji_tokens_map_to_unicode_without_breaking_code_links_or_tags() {
+        let single = parse_inlines_with_mentions("[FullMoonFace]", &[], "u_self");
+        assert_eq!(single, vec![InlineNode::Emoji { emoji: steve_channel_api::EmojiRef::unicode("🌝") }]);
+
+        let mixed = parse_markdown_blocks(
+            "Nice work [FullMoonFace] [赞] `[FullMoonFace]` [card] [LGTM] [OK] [FullMoonFace](https://example.invalid/moon)\n```\n[FullMoonFace]\n```",
+            &[],
+            "u_self",
+        );
+        assert_eq!(mixed.len(), 2);
+        let ContentBlock::Paragraph { inlines } = &mixed[0] else { panic!("expected paragraph") };
+        assert!(inlines.contains(&InlineNode::Emoji { emoji: steve_channel_api::EmojiRef::unicode("🌝") }));
+        assert!(inlines.contains(&InlineNode::Emoji { emoji: steve_channel_api::EmojiRef::unicode("👍") }));
+        assert!(
+            inlines
+                .contains(&InlineNode::styled(TextStyleFlags::NONE.code(), vec![InlineNode::text("[FullMoonFace]")]))
+        );
+        assert!(
+            inlines.iter().any(|n| matches!(n, InlineNode::Link { url, .. } if url == "https://example.invalid/moon"))
+        );
+        let rendered_plain = MessageContent::from_blocks(
+            vec![ContentBlock::Paragraph { inlines: inlines.clone() }],
+            ContentProvenance { fidelity: ContentFidelity::Full, native_url: None, platform_type: None },
+        )
+        .plain_fallback;
+        assert!(rendered_plain.contains("🌝"));
+        assert!(rendered_plain.contains("👍"));
+        assert!(rendered_plain.contains("[card]"));
+        assert!(rendered_plain.contains("[LGTM]"));
+        assert!(rendered_plain.contains("[OK]"));
+        assert!(matches!(&mixed[1], ContentBlock::CodeBlock { code, .. } if code == "[FullMoonFace]"));
     }
 }

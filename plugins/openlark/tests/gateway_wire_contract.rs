@@ -520,6 +520,86 @@ async fn reactions_events_v1_feature_name_and_nested_reaction_change_origins() {
 }
 
 #[tokio::test]
+async fn realtime_structured_reaction_without_inline_name_resolves_name_book_and_self_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::full()).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let hello = driver.hello().await.unwrap();
+    let expected_self_name = hello.self_principal.display_name.clone();
+    assert!(expected_self_name.is_some(), "MockGateway self identity must carry display_name");
+
+    let (_sub, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+    {
+        let mut st = gw.state.lock().await;
+        // First seed PEER display name into `name_book` via a named reaction.
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": "upsert",
+            "message_id": "7200000000000000401",
+            "chat": SPACE_ID,
+            "mine": false,
+            "at_ms": 1_730_000_060_000_i64,
+            "reaction": {
+                "action": "add",
+                "emoji": "THUMBSUP",
+                "user": { "id": PEER, "name": "Bob", "kind": "user" },
+                "at_ms": 1_730_000_060_000_i64,
+                "mine": false,
+                "auto": false
+            }
+        }));
+        // Then emit a PEER structured reaction WITHOUT inline name -> resolves from `name_book`.
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": "upsert",
+            "message_id": "7200000000000000402",
+            "chat": SPACE_ID,
+            "mine": false,
+            "at_ms": 1_730_000_061_000_i64,
+            "reaction": {
+                "action": "add",
+                "emoji": "SMILE",
+                "user": { "id": PEER, "kind": "user" },
+                "at_ms": 1_730_000_061_000_i64,
+                "mine": false,
+                "auto": false
+            }
+        }));
+        // And emit a self structured reaction WITHOUT inline name -> resolves from gateway `identity`.
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": "upsert",
+            "message_id": "7200000000000000403",
+            "chat": SPACE_ID,
+            "mine": true,
+            "at_ms": 1_730_000_062_000_i64,
+            "reaction": {
+                "action": "add",
+                "emoji": "FullMoonFace",
+                "user": { "id": ME, "kind": "user" },
+                "at_ms": 1_730_000_062_000_i64,
+                "mine": true,
+                "auto": false
+            }
+        }));
+    }
+
+    let _seed = next_event(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let e_peer = next_event(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let InboundEvent::ReactionChanged(r_peer) = e_peer else { unreachable!() };
+    assert_eq!(r_peer.actor.display_name.as_deref(), Some("Bob"));
+    assert_eq!(r_peer.actor.name_source, Some(steve_channel_api::NameResolutionSource::CachedRoster));
+
+    let e_self = next_event(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let InboundEvent::ReactionChanged(r_self) = e_self else { unreachable!() };
+    assert_eq!(r_self.actor.display_name, expected_self_name);
+    assert_eq!(r_self.emoji, EmojiRef::unicode("🌝"));
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
 async fn outbound_send_reply_edit_recall_reactions_and_upload_match_deny_unknown_fields() {
     let dir = tempfile::tempdir().unwrap();
     let gw = MockGateway::start(GatewayState::full()).await;
