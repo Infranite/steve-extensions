@@ -17,10 +17,10 @@ use steve_channel_wire::{UnixChannelServer, WireChannelDriver, WireTiming, WsCha
 use steve_plugin_openlark::driver::OpenLarkDriver;
 use tokio::sync::watch;
 
-use common::{GatewayState, HUB_TOKEN, MockGateway, PEER, SPACE_ID, TENANT_NAME, unique_socket_path};
+use common::{GatewayState, HUB_TOKEN, MockGateway, PEER, SPACE_ID, SPACE_OC_ID, TENANT_NAME, unique_socket_path};
 
 fn conformance_cfg() -> ConformanceConfig {
-    let mut cfg = ConformanceConfig::new(SPACE_ID, PrincipalRef::human(PEER, "Bob"));
+    let mut cfg = ConformanceConfig::new(SPACE_OC_ID, PrincipalRef::human(PEER, "Bob"));
     cfg.event_timeout = Duration::from_secs(3);
     cfg.quiet_window = Duration::from_millis(80);
     cfg

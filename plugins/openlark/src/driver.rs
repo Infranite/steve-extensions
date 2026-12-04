@@ -42,6 +42,7 @@ use steve_channel_api::{
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 
+use crate::chat_map::{ChatMapStore, InternalLookup};
 use crate::config::Settings;
 use crate::connector;
 use crate::dedup::{AccountPacer, InboundDedupStore, gateway_idempotency_key};
@@ -146,7 +147,36 @@ struct SubAckState {
 
 struct SpaceCacheEntry {
     meta: SpaceMetadata,
-    fetched_at: Instant,
+    expires_at: Instant,
+}
+
+type InflightMap<T> = std::sync::Mutex<HashMap<String, watch::Receiver<Option<Result<T, ChannelError>>>>>;
+
+struct InflightGuard<'a, T> {
+    map: &'a InflightMap<T>,
+    key: String,
+}
+
+impl<T> Drop for InflightGuard<'_, T> {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.key);
+    }
+}
+
+enum FlightSlot<'a, T> {
+    Leader { tx: watch::Sender<Option<Result<T, ChannelError>>>, guard: InflightGuard<'a, T> },
+    Waiter(watch::Receiver<Option<Result<T, ChannelError>>>),
+}
+
+fn acquire_flight_slot<'a, T: Clone>(map: &'a InflightMap<T>, key: &str) -> FlightSlot<'a, T> {
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rx) = guard.get(key) {
+        return FlightSlot::Waiter(rx.clone());
+    }
+    let (tx, rx) = watch::channel(None);
+    guard.insert(key.to_string(), rx);
+    FlightSlot::Leader { tx, guard: InflightGuard { map, key: key.to_string() } }
 }
 
 /// Lookback window (7 days in ms) used by Tier 4b `@mention` sender-name scan.
@@ -183,8 +213,10 @@ pub struct OpenLarkDriver {
     subs: Arc<Mutex<HashMap<SubscriptionId, Arc<Mutex<SubAckState>>>>>,
     sub_seq: AtomicU64,
     enabled_caps: Arc<Mutex<Option<HashSet<CapabilityKey>>>>,
+    chat_map: Arc<ChatMapStore>,
     space_cache: Arc<Mutex<HashMap<String, SpaceCacheEntry>>>,
-    inflight_spaces: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    inflight_chats: InflightMap<SpaceMetadata>,
+    inflight_resolves: InflightMap<String>,
     started_at_ms: TimestampMs,
 }
 
@@ -206,6 +238,11 @@ impl OpenLarkDriver {
         let inbound_dedup = Arc::new(Mutex::new(InboundDedupStore::open(&settings.data)));
         let pacer = Arc::new(Mutex::new(AccountPacer::default()));
         let name_book = Arc::new(Mutex::new(NameBook::open(&settings.data)));
+        let chat_map = Arc::new(ChatMapStore::open_with_ttls(
+            &settings.data,
+            crate::chat_map::DIRECT_CACHE_TTL,
+            settings.timing.oc_miss_retry,
+        ));
         let driver = Arc::new(Self {
             settings,
             link,
@@ -221,8 +258,10 @@ impl OpenLarkDriver {
             subs: Arc::new(Mutex::new(HashMap::new())),
             sub_seq: AtomicU64::new(1),
             enabled_caps: Arc::new(Mutex::new(initial_enabled)),
+            chat_map,
             space_cache: Arc::new(Mutex::new(HashMap::new())),
-            inflight_spaces: Arc::new(Mutex::new(HashMap::new())),
+            inflight_chats: std::sync::Mutex::new(HashMap::new()),
+            inflight_resolves: std::sync::Mutex::new(HashMap::new()),
             started_at_ms: TimestampMs::now_utc(),
         });
 
@@ -770,7 +809,8 @@ impl OpenLarkDriver {
                     self.ingest_message_change(ch, &self_id, occurred_at).await;
                 }
                 "reaction" => {
-                    let Some(space_id) = ch.chat.as_ref().map(|c| c.id().to_string()).filter(|s| is_valid_opaque_id(s))
+                    let Some(internal_chat) =
+                        ch.chat.as_ref().map(|c| c.id().to_string()).filter(|s| is_valid_opaque_id(s))
                     else {
                         continue;
                     };
@@ -797,6 +837,7 @@ impl OpenLarkDriver {
                         ActorOrigin::Peer
                     };
                     let rx_occurred_at = rx.at_ms.map(TimestampMs::new).unwrap_or(occurred_at);
+                    let space_id = self.resolve_external_space_id(&internal_chat).await;
                     let event = InboundEvent::ReactionChanged(ReactionChangedEvent {
                         target: MessageLocator::from_source(space_id, msg_id),
                         actor,
@@ -811,7 +852,16 @@ impl OpenLarkDriver {
                     let affected_spaces = if ch.chats.is_empty() {
                         GapScope::All
                     } else {
-                        GapScope::List { spaces: ch.chats.into_iter().map(RemoteSpaceId::from).collect() }
+                        let mut spaces = Vec::with_capacity(ch.chats.len());
+                        for chat_id in ch.chats {
+                            let resolved = if is_valid_opaque_id(&chat_id) {
+                                self.resolve_external_space_id(&chat_id).await
+                            } else {
+                                chat_id
+                            };
+                            spaces.push(RemoteSpaceId::from(resolved));
+                        }
+                        GapScope::List { spaces }
                     };
                     let to_ms = occurred_at;
                     let from_ms = TimestampMs::new(to_ms.as_i64().saturating_sub(DEFAULT_GAP_LOOKBACK_MS));
@@ -834,7 +884,7 @@ impl OpenLarkDriver {
     async fn ingest_message_change(&self, ch: Change, self_id: &str, occurred_at: TimestampMs) {
         let op = ch.op.as_deref().unwrap_or("upsert");
         if matches!(op, "recall" | "delete") {
-            let space_id = ch
+            let internal_chat = ch
                 .chat
                 .as_ref()
                 .map(|c| c.id().to_string())
@@ -845,9 +895,10 @@ impl OpenLarkDriver {
                 .clone()
                 .or_else(|| ch.message.as_ref().and_then(|m| m.get("id")).and_then(Value::as_str).map(str::to_string))
                 .unwrap_or_default();
-            if !is_valid_opaque_id(&space_id) || !is_valid_opaque_id(&msg_id) {
+            if !is_valid_opaque_id(&internal_chat) || !is_valid_opaque_id(&msg_id) {
                 return;
             }
+            let space_id = self.resolve_external_space_id(&internal_chat).await;
             let actor_origin = if ch.mine { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
             let reason = if op == "recall" {
                 steve_channel_api::DeleteReason::RecalledBySender
@@ -873,7 +924,8 @@ impl OpenLarkDriver {
             return;
         }
         if map::is_system_message(&msg) {
-            let notice = map::system_notice_from_message(&msg, self_id);
+            let space_id = RemoteSpaceId::from(self.resolve_external_space_id(&msg.chat).await);
+            let notice = map::system_notice_from_message(&msg, self_id, space_id);
             self.push_inbound_event(InboundEvent::SystemNotice(notice), TimestampMs::new(msg.created_ms)).await;
             return;
         }
@@ -884,8 +936,9 @@ impl OpenLarkDriver {
             let editor = map::principal_ref(&msg.sender, None);
             let actor_origin =
                 if ch.mine || msg.sender.id == self_id { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
+            let space_id = RemoteSpaceId::from(self.resolve_external_space_id(&msg.chat).await);
             let target = MessageLocator {
-                space_id: RemoteSpaceId::from(msg.chat.clone()),
+                space_id,
                 source_id: Some(MessageSourceId::from(msg.id.clone())),
                 platform_id: msg.om.as_deref().filter(|s| is_valid_opaque_id(s)).map(PlatformMessageId::from),
             };
@@ -902,8 +955,8 @@ impl OpenLarkDriver {
         }
 
         // Standard new message (`upsert`): suppress WebSocket redeliveries via 1,024-entry
-        // persistent SHA-256 receipt window, then resolve G4 echo attribution via IdemStore
-        // + 4-tier sender name fallback.
+        // persistent SHA-256 receipt window (keyed by immutable internal gateway chat id),
+        // then resolve G4 echo attribution via IdemStore + 4-tier sender name fallback.
         let dedup_key = format!("{}\0{}", msg.chat, msg.id);
         if self.inbound_dedup.lock().await.begin_or_is_duplicate("msg", &dedup_key) {
             return;
@@ -923,25 +976,192 @@ impl OpenLarkDriver {
         };
         let actor_origin =
             map::resolve_actor_origin(if is_self { self_id } else { &msg.sender.id }, self_id, plugin_idem, false);
-        let mut created = map::message_created(&msg, self_id, actor_origin, false);
+        let mut created = self.build_message_created_event(&msg, self_id, actor_origin, false).await;
         self.resolve_sender_name(&msg.chat, &mut created.sender, &msg.mentions, msg.created_ms).await;
         self.push_inbound_event(InboundEvent::MessageCreated(created), TimestampMs::new(msg.created_ms)).await;
         self.inbound_dedup.lock().await.complete("msg", &dedup_key);
     }
 
-    async fn fetch_space_uncached(&self, space_id: &RemoteSpaceId) -> Result<SpaceMetadata, ChannelError> {
+    async fn build_message_created_event(
+        &self,
+        msg: &GwMessage,
+        self_id: &str,
+        actor_origin: ActorOrigin,
+        is_backfill: bool,
+    ) -> MessageCreatedEvent {
+        let space_id = RemoteSpaceId::from(self.resolve_external_space_id(&msg.chat).await);
+        map::message_created(msg, self_id, actor_origin, is_backfill, space_id)
+    }
+
+    async fn cache_space_meta(&self, internal_id: &str, chat: &Chat, ext_id: &str, now: Instant) -> SpaceMetadata {
+        let meta = map::space_metadata_with_id(chat, ext_id);
+        let ttl = if map::is_direct_chat(chat) || map::is_open_chat_id(ext_id) {
+            SPACE_CACHE_TTL
+        } else {
+            self.chat_map.oc_miss_retry_ttl()
+        };
+        let mut cache = self.space_cache.lock().await;
+        if cache.len() >= SPACE_CACHE_MAX_ENTRIES && !cache.contains_key(internal_id) {
+            cache.retain(|_, v| now < v.expires_at);
+            if cache.len() >= SPACE_CACHE_MAX_ENTRIES
+                && let Some(earliest_key) = cache.iter().min_by_key(|(_, v)| v.expires_at).map(|(k, _)| k.clone())
+            {
+                cache.remove(&earliest_key);
+            }
+        }
+        cache.insert(internal_id.to_string(), SpaceCacheEntry { meta: meta.clone(), expires_at: now + ttl });
+        meta
+    }
+
+    async fn fetch_chat_by_internal(&self, internal_id: &str) -> Result<SpaceMetadata, ChannelError> {
+        loop {
+            let now = Instant::now();
+            if let Some(entry) = self.space_cache.lock().await.get(internal_id)
+                && now < entry.expires_at
+            {
+                return Ok(entry.meta.clone());
+            }
+            let st = self.link.state();
+            if !st.has_feature("im.v1") || !st.has_scope("chats.read") {
+                let reason = if !st.has_feature("im.v1") {
+                    CapabilityGapReason::PlatformUnsupported
+                } else {
+                    CapabilityGapReason::MissingPermission { scope_code: "chats.read".to_string() }
+                };
+                return Err(ChannelError::capability_unsupported(CapabilityKey::Audience, reason));
+            }
+            let (tx, guard) = match acquire_flight_slot(&self.inflight_chats, internal_id) {
+                FlightSlot::Waiter(mut rx) => {
+                    if let Ok(done) = rx.wait_for(Option::is_some).await {
+                        return done.as_ref().expect("wait_for guarantees Some").clone();
+                    }
+                    continue;
+                }
+                FlightSlot::Leader { tx, guard } => (tx, guard),
+            };
+            let started = Instant::now();
+            let res = match self.link.call::<Chat>("chats.get", json!({ "chat": internal_id })).await {
+                Ok(chat) => {
+                    let recorded_at = Instant::now();
+                    let (ext_id, changed) = self.chat_map.record_chat(&chat, recorded_at);
+                    if changed {
+                        self.chat_map.persist().await;
+                    }
+                    let meta = self.cache_space_meta(internal_id, &chat, &ext_id, recorded_at).await;
+                    tracing::debug!(
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        kind = %chat.kind,
+                        resolved_oc = map::is_open_chat_id(&ext_id),
+                        "fetched chat metadata via single-flight chats.get"
+                    );
+                    Ok(meta)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %e,
+                        "chats.get failed; leaving chat mapping retryable"
+                    );
+                    Err(self.gw_err_with(e, NotFoundKind::Space, Some("chats.read")).await)
+                }
+            };
+            drop(guard);
+            let _ = tx.send(Some(res.clone()));
+            return res;
+        }
+    }
+
+    async fn resolve_external_space_id(&self, internal_id: &str) -> String {
+        if map::is_open_chat_id(internal_id) || !is_valid_opaque_id(internal_id) {
+            return internal_id.to_string();
+        }
+        if let InternalLookup::Hit(ext) = self.chat_map.lookup_external(internal_id, Instant::now()) {
+            return ext;
+        }
         let st = self.link.state();
         if !st.has_feature("im.v1") || !st.has_scope("chats.read") {
-            let reason = if !st.has_feature("im.v1") {
-                CapabilityGapReason::PlatformUnsupported
-            } else {
-                CapabilityGapReason::MissingPermission { scope_code: "chats.read".to_string() }
-            };
-            return Err(ChannelError::capability_unsupported(CapabilityKey::Audience, reason));
+            return internal_id.to_string();
         }
-        match self.link.call::<Chat>("chats.get", json!({ "chat": space_id.as_str() })).await {
-            Ok(chat) => Ok(map::space_metadata(&chat)),
-            Err(e) => Err(self.gw_err_with(e, NotFoundKind::Space, Some("chats.read")).await),
+        match self.fetch_chat_by_internal(internal_id).await {
+            Ok(meta) => meta.space_id.as_str().to_string(),
+            Err(_) => internal_id.to_string(),
+        }
+    }
+
+    async fn resolve_internal_space_id(
+        &self,
+        space_id: &RemoteSpaceId,
+        field_name: &'static str,
+    ) -> Result<String, ChannelError> {
+        let raw = space_id.as_str();
+        if !is_valid_opaque_id(raw) {
+            return Err(ChannelError::invalid_field(field_name, "invalid_opaque_id"));
+        }
+        if !raw.starts_with(map::OPEN_CHAT_ID_PREFIX) {
+            return Ok(raw.to_string());
+        }
+        if !map::is_open_chat_id(raw) {
+            return Err(ChannelError::invalid_field(field_name, "invalid_open_chat_id"));
+        }
+        loop {
+            if let Some(internal) = self.chat_map.lookup_internal(raw) {
+                return Ok(internal);
+            }
+            let st = self.link.state();
+            if !st.has_feature("im.v1") {
+                return Err(ChannelError::capability_unsupported(
+                    CapabilityKey::Audience,
+                    CapabilityGapReason::PlatformUnsupported,
+                ));
+            }
+            if !st.has_scope("chats.read") {
+                return Err(ChannelError::missing_permission("chats.read"));
+            }
+            let (tx, guard) = match acquire_flight_slot(&self.inflight_resolves, raw) {
+                FlightSlot::Waiter(mut rx) => {
+                    if let Ok(done) = rx.wait_for(Option::is_some).await {
+                        return done.as_ref().expect("wait_for guarantees Some").clone();
+                    }
+                    continue;
+                }
+                FlightSlot::Leader { tx, guard } => (tx, guard),
+            };
+            let started = Instant::now();
+            let res = match self.link.call::<Chat>("chats.resolve", json!({ "oc": raw })).await {
+                Ok(chat) => {
+                    let valid_mapping = is_valid_opaque_id(&chat.id)
+                        && !chat.id.starts_with(map::OPEN_CHAT_ID_PREFIX)
+                        && map::shared_open_chat_id(&chat) == Some(raw);
+                    if !valid_mapping {
+                        tracing::warn!(kind = %chat.kind, "chats.resolve returned non-matching chat mapping");
+                        Err(ChannelError::simple(
+                            ChannelErrorCode::SpaceNotFound,
+                            RetryDirective::Never,
+                            ErrorScope::TargetSpace,
+                        ))
+                    } else {
+                        let recorded_at = Instant::now();
+                        let (ext_id, changed) = self.chat_map.record_chat(&chat, recorded_at);
+                        if changed {
+                            self.chat_map.persist().await;
+                        }
+                        self.cache_space_meta(&chat.id, &chat, &ext_id, recorded_at).await;
+                        tracing::debug!(
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            kind = %chat.kind,
+                            "resolved open chat id via single-flight chats.resolve"
+                        );
+                        Ok(chat.id)
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(elapsed_ms = started.elapsed().as_millis() as u64, error = %e, "chats.resolve failed");
+                    Err(self.gw_err_with(e, NotFoundKind::Space, Some("chats.read")).await)
+                }
+            };
+            drop(guard);
+            let _ = tx.send(Some(res.clone()));
+            return res;
         }
     }
 }
@@ -1193,39 +1413,17 @@ impl ChannelDriver for OpenLarkDriver {
         if !is_valid_opaque_id(space_id.as_str()) {
             return Err(ChannelError::invalid_field("space_id", "invalid_opaque_id"));
         }
-        let key = space_id.as_str().to_string();
-        loop {
-            if let Some(entry) = self.space_cache.lock().await.get(&key)
-                && entry.fetched_at.elapsed() < SPACE_CACHE_TTL
-            {
-                return Ok(entry.meta.clone());
-            }
-            let waiter = {
-                let mut inflight = self.inflight_spaces.lock().await;
-                if let Some(existing) = inflight.get(&key) {
-                    Some(existing.clone())
-                } else {
-                    inflight.insert(key.clone(), Arc::new(Notify::new()));
-                    None
-                }
+        let st = self.link.state();
+        if !st.has_feature("im.v1") || !st.has_scope("chats.read") {
+            let reason = if !st.has_feature("im.v1") {
+                CapabilityGapReason::PlatformUnsupported
+            } else {
+                CapabilityGapReason::MissingPermission { scope_code: "chats.read".to_string() }
             };
-            if let Some(notify) = waiter {
-                notify.notified().await;
-                continue;
-            }
-            let res = self.fetch_space_uncached(space_id).await;
-            if let Ok(ref meta) = res {
-                let mut cache = self.space_cache.lock().await;
-                if cache.len() >= SPACE_CACHE_MAX_ENTRIES {
-                    cache.retain(|_, v| v.fetched_at.elapsed() < SPACE_CACHE_TTL);
-                }
-                cache.insert(key.clone(), SpaceCacheEntry { meta: meta.clone(), fetched_at: Instant::now() });
-            }
-            if let Some(notify) = self.inflight_spaces.lock().await.remove(&key) {
-                notify.notify_waiters();
-            }
-            return res;
+            return Err(ChannelError::capability_unsupported(CapabilityKey::Audience, reason));
         }
+        let internal_id = self.resolve_internal_space_id(space_id, "space_id").await?;
+        self.fetch_chat_by_internal(&internal_id).await
     }
 
     async fn list_spaces(&self, req: SpaceListReq) -> Result<SpaceListPage, ChannelError> {
@@ -1246,10 +1444,17 @@ impl ChannelDriver for OpenLarkDriver {
             params.insert("limit".to_string(), json!(lim.clamp(1, GATEWAY_CHATS_LIST_MAX)));
         }
         let page: ChatListPage = self.gw_scoped("chats.list", Value::Object(params), Some("chats.read")).await?;
-        Ok(SpaceListPage {
-            spaces: page.items.iter().map(map::space_metadata).collect(),
-            next_page_token: page.next_cursor,
-        })
+        let (ext_ids, changed) = self.chat_map.record_chats(&page.items, Instant::now());
+        if changed {
+            self.chat_map.persist().await;
+        }
+        let spaces = page
+            .items
+            .iter()
+            .zip(ext_ids.iter())
+            .map(|(chat, ext_id)| map::space_metadata_with_id(chat, ext_id))
+            .collect();
+        Ok(SpaceListPage { spaces, next_page_token: page.next_cursor })
     }
 
     async fn list_members(&self, req: MemberListReq) -> Result<MemberListPage, ChannelError> {
@@ -1262,8 +1467,9 @@ impl ChannelDriver for OpenLarkDriver {
                 caps.audience.gap_reason().cloned().unwrap_or(CapabilityGapReason::PlatformUnsupported),
             ));
         }
+        let internal_chat = self.resolve_internal_space_id(&req.space_id, "space_id").await?;
         let mut params = Map::new();
-        params.insert("chat".to_string(), json!(req.space_id.as_str()));
+        params.insert("chat".to_string(), json!(internal_chat));
         if let Some(tok) = req.page_token {
             params.insert("cursor".to_string(), json!(tok));
         }
@@ -1397,7 +1603,7 @@ impl ChannelDriver for OpenLarkDriver {
                     };
                     let origin =
                         map::resolve_actor_origin(&m.sender.id, &self_id, plugin_idem, map::is_system_message(&m));
-                    out.push(Some(map::message_created(&m, &self_id, origin, true)));
+                    out.push(Some(self.build_message_created_event(&m, &self_id, origin, true).await));
                 }
                 Err(GwError::Rpc { code, lark_code, .. })
                     if code.as_str() == "not_found" || lark_code == Some(map::LARK_CODE_MESSAGE_WITHDRAWN) =>
@@ -1420,13 +1626,11 @@ impl ChannelDriver for OpenLarkDriver {
                 caps.history.gap_reason().cloned().unwrap_or(CapabilityGapReason::PlatformUnsupported),
             ));
         }
-        if !is_valid_opaque_id(req.space_id.as_str()) {
-            return Err(ChannelError::invalid_field("space_id", "invalid_opaque_id"));
-        }
+        let internal_chat = self.resolve_internal_space_id(&req.space_id, "space_id").await?;
         let max_lim = self.build_limits().clamped_to_ceiling().history_max_limit as u32;
         let limit = req.limit.clamp(1, max_lim.min(GATEWAY_HISTORY_MAX));
         let mut params = Map::new();
-        params.insert("chat".to_string(), json!(req.space_id.as_str()));
+        params.insert("chat".to_string(), json!(internal_chat));
         params.insert("limit".to_string(), json!(limit));
         if let Some(tok) = req.page_token {
             match req.order {
@@ -1458,17 +1662,14 @@ impl ChannelDriver for OpenLarkDriver {
             HistoryOrder::Desc => page.items.iter().any(|m| m.created_ms < req.from_ms.as_i64()),
         };
         let self_id = st.identity.map(|i| i.user.id).unwrap_or_default();
-        let mut messages: Vec<MessageCreatedEvent> = page
-            .items
-            .into_iter()
-            .filter(|m| {
-                !map::is_system_message(m) && m.created_ms >= req.from_ms.as_i64() && m.created_ms < req.to_ms.as_i64()
-            })
-            .map(|m| {
+        let mut messages = Vec::new();
+        for m in page.items {
+            if !map::is_system_message(&m) && m.created_ms >= req.from_ms.as_i64() && m.created_ms < req.to_ms.as_i64()
+            {
                 let origin = if m.sender.id == self_id { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
-                map::message_created(&m, &self_id, origin, true)
-            })
-            .collect();
+                messages.push(self.build_message_created_event(&m, &self_id, origin, true).await);
+            }
+        }
         match req.order {
             HistoryOrder::Asc => messages.sort_by_key(|m| m.created_at),
             HistoryOrder::Desc => messages.sort_by_key(|m| std::cmp::Reverse(m.created_at)),
@@ -1494,10 +1695,11 @@ impl ChannelDriver for OpenLarkDriver {
                 caps.threads.gap_reason().cloned().unwrap_or(CapabilityGapReason::PlatformUnsupported),
             ));
         }
+        let internal_chat = self.resolve_internal_space_id(&req.space_id, "space_id").await?;
         let max_lim = self.build_limits().clamped_to_ceiling().history_max_limit as u32;
         let limit = req.limit.clamp(1, max_lim.min(GATEWAY_HISTORY_MAX));
         let mut params = Map::new();
-        params.insert("chat".to_string(), json!(req.space_id.as_str()));
+        params.insert("chat".to_string(), json!(internal_chat));
         params.insert("thread".to_string(), json!(req.thread_id.as_str()));
         params.insert("limit".to_string(), json!(limit));
         if let Some(tok) = req.page_token {
@@ -1518,15 +1720,13 @@ impl ChannelDriver for OpenLarkDriver {
             Err(e) => return Err(self.gw_err_with(e, NotFoundKind::Thread, Some("messages.read")).await),
         };
         let self_id = st.identity.map(|i| i.user.id).unwrap_or_default();
-        let mut messages: Vec<MessageCreatedEvent> = page
-            .items
-            .into_iter()
-            .filter(|m| !map::is_system_message(m))
-            .map(|m| {
+        let mut messages = Vec::new();
+        for m in page.items {
+            if !map::is_system_message(&m) {
                 let origin = if m.sender.id == self_id { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
-                map::message_created(&m, &self_id, origin, true)
-            })
-            .collect();
+                messages.push(self.build_message_created_event(&m, &self_id, origin, true).await);
+            }
+        }
         match req.order {
             HistoryOrder::Asc => messages.sort_by_key(|m| m.created_at),
             HistoryOrder::Desc => messages.sort_by_key(|m| std::cmp::Reverse(m.created_at)),
@@ -1552,10 +1752,14 @@ impl ChannelDriver for OpenLarkDriver {
                 caps.history.gap_reason().cloned().unwrap_or(CapabilityGapReason::PlatformUnsupported),
             ));
         }
+        let resolved_filter_space = match &req.space_id {
+            Some(sp) => Some(self.resolve_internal_space_id(sp, "space_id").await?),
+            None => None,
+        };
         let mut params = Map::new();
         params.insert("query".to_string(), json!(req.query));
-        if let Some(sp) = &req.space_id {
-            params.insert("chat".to_string(), json!(sp.as_str()));
+        if let Some(internal_chat) = resolved_filter_space.as_deref() {
+            params.insert("chat".to_string(), json!(internal_chat));
         }
         if let Some(sender) = &req.sender {
             params.insert("senders".to_string(), json!([sender.as_str()]));
@@ -1599,18 +1803,20 @@ impl ChannelDriver for OpenLarkDriver {
             if !is_valid_opaque_id(&hit.message) {
                 continue;
             }
-            let space_id = if is_valid_opaque_id(&hit.chat) {
-                hit.chat
-            } else if let Some(sp) = req.space_id.as_ref() {
-                sp.as_str().to_string()
+            let raw_chat = if is_valid_opaque_id(&hit.chat) {
+                Some(hit.chat.as_str())
             } else {
+                req.space_id.as_ref().map(RemoteSpaceId::as_str)
+            };
+            let Some(raw_chat) = raw_chat else {
                 continue;
             };
             // Prefer hydrating full message via `messages.get` when available; fall back to search hit.
             if let Ok(full) = self.link.call::<GwMessage>("messages.get", json!({ "message": &hit.message })).await {
                 let origin = if full.sender.id == self_id { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
-                messages.push(map::message_created(&full, &self_id, origin, true));
+                messages.push(self.build_message_created_event(&full, &self_id, origin, true).await);
             } else {
+                let space_id = self.resolve_external_space_id(raw_chat).await;
                 let sender_id = hit.sender.unwrap_or_else(|| "unknown".to_string());
                 let origin = if sender_id == self_id { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
                 let sender = PrincipalRef::human(sender_id, hit.sender_name.unwrap_or_else(|| "User".to_string()));
@@ -1686,8 +1892,9 @@ impl ChannelDriver for OpenLarkDriver {
             return Ok(receipt);
         }
 
+        let internal_chat = self.resolve_internal_space_id(&req.target.space_id, "target.space_id").await?;
         let outbound_rich = st.has_feature("outbound_rich.v1");
-        let (method, mut params) = build_send_rpc(&req.target, outbound_rich)?;
+        let (method, mut params) = build_send_rpc(&req.target, &internal_chat, outbound_rich)?;
         map::attach_outbound_body(&mut params, &rendered, true);
         params.insert("idempotency_key".to_string(), json!(gateway_idempotency_key(req.idempotency_key.as_str())));
         params.insert("expected_sender".to_string(), json!(req.expected_sender.as_str()));
@@ -1703,10 +1910,10 @@ impl ChannelDriver for OpenLarkDriver {
             created_ms: Option<i64>,
         }
 
-        let space_str = req.target.space_id.as_str().to_string();
         let plain_sig = req.content.plain_fallback.clone();
         self.pacer.lock().await.check_ready(Instant::now())?;
-        self.idem.lock().await.begin_inflight_send(&space_str, &plain_sig, req.idempotency_key.clone());
+        // Key in-flight echo matching by internal gateway chat id so inbound gateway changes match directly.
+        self.idem.lock().await.begin_inflight_send(&internal_chat, &plain_sig, req.idempotency_key.clone());
 
         let gw_res = self.link.call::<GwSendRes>(method, Value::Object(params)).await;
         let res = match gw_res {
@@ -1715,7 +1922,7 @@ impl ChannelDriver for OpenLarkDriver {
                 v
             }
             Err(e) => {
-                self.idem.lock().await.end_inflight_send(&space_str, &plain_sig, &req.idempotency_key);
+                self.idem.lock().await.end_inflight_send(&internal_chat, &plain_sig, &req.idempotency_key);
                 let mapped = self.gw_err_with(e, NotFoundKind::Space, Some("messages.send")).await;
                 self.pacer.lock().await.record_error(&mapped, Instant::now());
                 return Err(mapped);
@@ -1750,7 +1957,7 @@ impl ChannelDriver for OpenLarkDriver {
         {
             let mut idem = self.idem.lock().await;
             idem.record(&req.idempotency_key, "send", payload_hash, StoredReceipt::Send(receipt.clone()));
-            idem.end_inflight_send(&space_str, &plain_sig, &req.idempotency_key);
+            idem.end_inflight_send(&internal_chat, &plain_sig, &req.idempotency_key);
         }
         Ok(receipt)
     }
@@ -2945,6 +3152,7 @@ fn locator_primary_id(loc: &MessageLocator) -> Option<&str> {
 
 fn build_send_rpc(
     target: &OutboundTarget,
+    internal_chat_id: &str,
     outbound_rich: bool,
 ) -> Result<(&'static str, Map<String, Value>), ChannelError> {
     let mut params = Map::new();
@@ -2958,7 +3166,7 @@ fn build_send_rpc(
                 params.insert("in_thread".to_string(), json!(false));
                 Ok(("messages.reply", params))
             } else {
-                params.insert("chat".to_string(), json!(target.space_id.as_str()));
+                params.insert("chat".to_string(), json!(internal_chat_id));
                 Ok(("messages.send", params))
             }
         }

@@ -19,7 +19,7 @@ use steve_channel_wire::{UnixChannelServer, WireChannelDriver, WireTiming};
 use steve_plugin_openlark::driver::OpenLarkDriver;
 use tokio::sync::watch;
 
-use common::{GW_TOKEN, GatewayState, HUB_TOKEN, MockGateway, PEER, SPACE_ID, TENANT_NAME, unique_socket_path};
+use common::{GW_TOKEN, GatewayState, HUB_TOKEN, MockGateway, PEER, SPACE_OC_ID, TENANT_NAME, unique_socket_path};
 
 fn raw_json(v: Value) -> RawJson {
     RawJson::from_str(&v.to_string()).unwrap()
@@ -270,8 +270,9 @@ async fn single_connection_serves_im_calendar_and_workspace_ops_including_pr10_f
         assert_eq!(err.code, ChannelErrorCode::InvalidRequest, "expected rejection for {bad_meta}");
     }
 
-    // Space metadata reports human/bot member split.
-    let space = client.get_space(&SPACE_ID.into()).await.unwrap();
+    // Space metadata reports human/bot member split and canonical oc_ space id.
+    let space = client.get_space(&SPACE_OC_ID.into()).await.unwrap();
+    assert_eq!(space.space_id.as_str(), SPACE_OC_ID);
     assert_eq!(space.member_count, Some(3));
     assert_eq!(space.human_member_count, Some(2));
     assert_eq!(space.bot_member_count, Some(1));
@@ -321,7 +322,7 @@ async fn real_binary_startup_bootstrap_unix_socket_runs_conformance_smoke_and_ex
         assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
-    let cfg = ConformanceConfig::new(SPACE_ID, PrincipalRef::human(PEER, "Bob"));
+    let cfg = ConformanceConfig::new(SPACE_OC_ID, PrincipalRef::human(PEER, "Bob"));
     let report = ConformanceSuite::run_unix(&sock, WireTiming::default(), None, &cfg).await.unwrap();
     eprintln!("{report}");
     report.assert_smoke_passed();
@@ -332,7 +333,7 @@ async fn real_binary_startup_bootstrap_unix_socket_runs_conformance_smoke_and_ex
         let sock_str = sock.display().to_string();
         let output = tokio::task::spawn_blocking(move || {
             Command::new(&cli_bin)
-                .args(["--unix", &sock_str, "--space", SPACE_ID, "--peer", PEER, "--mode", "smoke"])
+                .args(["--unix", &sock_str, "--space", SPACE_OC_ID, "--peer", PEER, "--mode", "smoke"])
                 .output()
         })
         .await
@@ -399,7 +400,7 @@ async fn real_binary_loopback_ws_runs_conformance_smoke() {
     wait_for_stderr_ready(stderr, "listening on ws://").await;
 
     let ws_url = format!("ws://127.0.0.1:{port}/ws");
-    let cfg = ConformanceConfig::new(SPACE_ID, PrincipalRef::human(PEER, "Bob"));
+    let cfg = ConformanceConfig::new(SPACE_OC_ID, PrincipalRef::human(PEER, "Bob"));
     let report = ConformanceSuite::run_ws(&ws_url, HUB_TOKEN, None, WireTiming::default(), None, &cfg)
         .await
         .expect("WS conformance must connect immediately once server reports listening");
@@ -410,7 +411,18 @@ async fn real_binary_loopback_ws_runs_conformance_smoke() {
         let ws_clone = ws_url.clone();
         let output = tokio::task::spawn_blocking(move || {
             Command::new(&cli_bin)
-                .args(["--ws", &ws_clone, "--token", HUB_TOKEN, "--space", SPACE_ID, "--peer", PEER, "--mode", "smoke"])
+                .args([
+                    "--ws",
+                    &ws_clone,
+                    "--token",
+                    HUB_TOKEN,
+                    "--space",
+                    SPACE_OC_ID,
+                    "--peer",
+                    PEER,
+                    "--mode",
+                    "smoke",
+                ])
                 .output()
         })
         .await
