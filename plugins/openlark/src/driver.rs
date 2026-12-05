@@ -4126,7 +4126,7 @@ impl OpenLarkDriver {
         }
     }
 
-    async fn resolve_internal_space_id(
+    pub(crate) async fn resolve_internal_space_id(
         &self,
         space_id: &RemoteSpaceId,
         field_name: &'static str,
