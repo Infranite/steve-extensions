@@ -689,37 +689,52 @@ pub fn message_content(msg: &Message, self_id: &str) -> (MessageContent, bool) {
         }
         "card" => crate::card::map_card_content(c, &msg.mentions, self_id, native_url, platform_type),
         other => {
+            const STICKER_PLACEHOLDER: &str = "[表情包]";
             let ptype = c
                 .lark_type
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| (!other.is_empty() && other != "other").then_some(other))
                 .unwrap_or("feishu_other");
-            let category = match ptype {
-                "hongbao" | "red_packet" | "transfer" => UnsupportedCategory::Financial,
-                "interactive" | "card" => UnsupportedCategory::Card,
-                "system" => UnsupportedCategory::System,
-                "media" | "sticker" | "video" | "audio" => UnsupportedCategory::Media,
-                _ => UnsupportedCategory::AppObject,
-            };
-            let title = c.title.as_deref().map(str::trim).filter(|s| !s.is_empty() && !is_forbidden_placeholder(s));
-            let summary = c
-                .summary
-                .as_deref()
-                .or(c.text.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !is_forbidden_placeholder(s));
-            let (final_title, final_summary) = match (title, summary) {
-                (Some(t), s) => (Some(t.to_string()), s.map(str::to_string)),
-                (None, Some(s)) => {
-                    match s.split_once(": ").filter(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty()) {
-                        Some((t, rest)) => (Some(t.trim().to_string()), Some(rest.trim().to_string())),
-                        None => (Some(s.to_string()), None),
+            if ptype.eq_ignore_ascii_case("sticker") {
+                // Feishu's OpenAPI (`im/v1/message-resource/get` & `message_content`) explicitly
+                // disallows downloading sticker resources, and `openlark-gateway` only forwards a
+                // `[sticker]` summary; emit a clean plain-text placeholder instead of an action card.
+                MessageContent::from_blocks(
+                    vec![ContentBlock::Paragraph { inlines: vec![InlineNode::text(STICKER_PLACEHOLDER)] }],
+                    ContentProvenance {
+                        fidelity: ContentFidelity::SummaryOnly,
+                        native_url,
+                        platform_type: Some("sticker".to_string()),
+                    },
+                )
+            } else {
+                let category = match ptype {
+                    "hongbao" | "red_packet" | "transfer" => UnsupportedCategory::Financial,
+                    "interactive" | "card" => UnsupportedCategory::Card,
+                    "system" => UnsupportedCategory::System,
+                    "media" | "video" | "audio" => UnsupportedCategory::Media,
+                    _ => UnsupportedCategory::AppObject,
+                };
+                let title = c.title.as_deref().map(str::trim).filter(|s| !s.is_empty() && !is_forbidden_placeholder(s));
+                let summary = c
+                    .summary
+                    .as_deref()
+                    .or(c.text.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_forbidden_placeholder(s));
+                let (final_title, final_summary) = match (title, summary) {
+                    (Some(t), s) => (Some(t.to_string()), s.map(str::to_string)),
+                    (None, Some(s)) => {
+                        match s.split_once(": ").filter(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty()) {
+                            Some((t, rest)) => (Some(t.trim().to_string()), Some(rest.trim().to_string())),
+                            None => (Some(s.to_string()), None),
+                        }
                     }
-                }
-                (None, None) => (None, None),
-            };
-            unsupported_content(ptype, category, final_title, final_summary, native_url)
+                    (None, None) => (None, None),
+                };
+                unsupported_content(ptype, category, final_title, final_summary, native_url)
+            }
         }
     };
 
