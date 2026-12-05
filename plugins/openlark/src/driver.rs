@@ -892,6 +892,37 @@ const PENDING_CHAT_GAP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 /// Lag threshold (ms from `occurred_at` to feeder emission) above which a warning is logged with per-stage breakdown.
 const FEEDER_LAG_WARN_THRESHOLD_MS: i64 = 30_000;
 
+/// Maximum tolerated clock skew / gateway-to-feeder transit offset (5 s, matching
+/// Hub's `INBOUND_LAG_CLOCK_SKEW_MS`) accepted on a non-edit `message` `update`
+/// change's `at_ms` before clamping up to `feeder_entered_ms`.
+const NON_EDIT_UPDATE_CLOCK_SKEW_MS: i64 = 5_000;
+
+/// Resolves `edited_at` (and `InboundEnvelope.occurred_at`) for a gateway `message`
+/// `update` change.
+///
+/// Real user edits carry `ch.edited_ms` from the gateway journal (`im.md`), which is
+/// preserved verbatim. Non-edit content snapshot updates (e.g. card refreshes or
+/// streaming chunks) omit `ch.edited_ms`; because `channel.v2` has no separate
+/// `MessageContentUpdated` event, the plugin still emits `MessageEdited` to keep
+/// stored content fresh, but never falls back to `msg.edited_ms` (which may belong to
+/// an unrelated earlier edit on the hydrated snapshot) or to a stale /
+/// `created_ms`-echoed `ch.at_ms`. Returns `(timestamp, clamped_stale_at_ms)`.
+fn resolve_message_update_timestamp(
+    ch_edited_ms: Option<i64>,
+    ch_at_ms: Option<i64>,
+    msg_created_ms: i64,
+    feeder_entered_ms: i64,
+) -> (TimestampMs, bool) {
+    if let Some(edited_ms) = ch_edited_ms.filter(|&t| t > 0) {
+        return (TimestampMs::new(edited_ms), false);
+    }
+    let min_valid_ms = feeder_entered_ms.saturating_sub(NON_EDIT_UPDATE_CLOCK_SKEW_MS);
+    match ch_at_ms.filter(|&t| t > 0 && t >= min_valid_ms && (msg_created_ms <= 0 || t != msg_created_ms)) {
+        Some(observed_ms) => (TimestampMs::new(observed_ms), false),
+        None => (TimestampMs::new(feeder_entered_ms), ch_at_ms.is_some()),
+    }
+}
+
 /// Prefix for deterministic offset cursors emitted by `org.root` local pagination.
 const DIR_OFFSET_PREFIX: &str = "off:";
 
@@ -1995,7 +2026,21 @@ impl OpenLarkDriver {
         if op == "update" || ch.edited_ms.is_some() {
             let map_started = Instant::now();
             let (new_content, _) = map::message_content(&msg, self_id);
-            let edited_at = ch.edited_ms.or(msg.edited_ms).map(TimestampMs::new).unwrap_or(occurred_at);
+            // `channel.v2` has no separate content-refresh event, so non-edit `op = "update"`
+            // changes still emit `MessageEdited` to update stored card/streaming content, using
+            // a reliable observation timestamp rather than `msg.edited_ms` or `created_ms`.
+            let (edited_at, clamped_stale_at_ms) =
+                resolve_message_update_timestamp(ch.edited_ms, ch.at_ms, msg.created_ms, feeder_entered_ms);
+            if clamped_stale_at_ms {
+                tracing::debug!(
+                    msg_id = %msg.id,
+                    chat_id = %msg.chat,
+                    raw_at_ms = ?ch.at_ms,
+                    created_ms = msg.created_ms,
+                    feeder_entered_ms,
+                    "clamped stale non-edit message update at_ms to feeder_entered_ms"
+                );
+            }
             let editor = map::principal_ref(&msg.sender, None);
             let actor_origin =
                 if ch.mine || msg.sender.id == self_id { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
