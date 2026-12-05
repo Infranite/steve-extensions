@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{Map, Value};
 use steve_channel_api::{
     ActionId, AssetId, AttachmentRef, CardAction, CardActionStyle, CardField, CardHeader, CardSelectOption, CardTone,
-    ContentBlock, ContentFidelity, ContentProvenance, EmojiRef, InlineNode, MAX_ATTACHMENTS_PER_MESSAGE, MediaKind,
+    ContentBlock, ContentFidelity, ContentProvenance, InlineNode, MAX_ATTACHMENTS_PER_MESSAGE, MediaKind,
     MentionTarget, MessageContent, PrincipalRef, SemanticCard, TextStyleFlags, UnsupportedCategory, is_valid_opaque_id,
 };
 
@@ -2408,7 +2408,7 @@ impl<'a> CardBuilder<'a> {
                     return Vec::new();
                 };
                 if is_valid_opaque_id(k) {
-                    vec![InlineNode::Emoji { emoji: EmojiRef::custom(k, k) }]
+                    vec![InlineNode::Emoji { emoji: crate::emoji::lark_key_to_emoji_ref(k) }]
                 } else {
                     vec![InlineNode::text(format!(":{k}:"))]
                 }
