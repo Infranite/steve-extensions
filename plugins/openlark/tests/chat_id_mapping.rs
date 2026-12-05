@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use steve_channel_api::{
-    AccountMode, AckBatchReq, ActorOrigin, ChannelDriver, ChannelErrorCode, DeleteReason, EmojiRef, GapScope,
-    GetMessagesReq, HistoryOrder, HistoryReq, IdempotencyKey, InboundEvent, MemberListReq, MessageContent,
-    MessageLocator, OutboundTarget, ReactionOp, RemoteSpaceId, SearchReq, SendMessageReq, SpaceListReq, SpaceMetadata,
-    StreamGapReason, SubscribeFrom, SubscribeReq, SystemNoticeEvent, SystemNoticeKind, ThreadHistoryReq, ThreadId,
-    ThreadTarget, TimestampMs,
+    AccountMode, AckBatchReq, ActorOrigin, ChannelDriver, ChannelError, ChannelErrorCode, DeleteReason, EmojiRef,
+    GapScope, GetMessagesReq, HistoryOrder, HistoryReq, IdempotencyKey, InboundEvent, MemberListReq, MessageContent,
+    MessageLocator, OutboundTarget, ProfileCallReq, RawJson, ReactionOp, RemoteSpaceId, SearchReq, SendMessageReq,
+    SpaceListReq, SpaceMetadata, StreamGapReason, SubscribeFrom, SubscribeReq, SystemNoticeEvent, SystemNoticeKind,
+    ThreadHistoryReq, ThreadId, ThreadTarget, TimestampMs,
 };
 use steve_channel_conformance::ConformanceHarness;
 use steve_plugin_openlark::chat_map::CHAT_MAP_FILE;
@@ -741,4 +741,228 @@ async fn unnamed_spaces_return_empty_name_and_malformed_or_unknown_oc_fail_hones
     assert_eq!(missing_err.code, ChannelErrorCode::SpaceNotFound);
 
     let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn workspace_ops_resolves_group_and_topic_oc_ids_and_keeps_dm_numeric() {
+    fn raw_json(v: Value) -> RawJson {
+        RawJson::from_str(&v.to_string()).unwrap()
+    }
+
+    async fn call_op(driver: &OpenLarkDriver, name: &str, arguments: Value) -> Result<Value, ChannelError> {
+        let res = driver
+            .profile_call(ProfileCallReq {
+                profile: "workspace_ops.v1".into(),
+                method: "ops.call".into(),
+                arguments: raw_json(json!({ "name": name, "arguments": arguments })),
+            })
+            .await?;
+        Ok(serde_json::to_value(&res.result).unwrap())
+    }
+
+    async fn call_op_direct(driver: &OpenLarkDriver, method: &str, arguments: Value) -> Result<Value, ChannelError> {
+        let res = driver
+            .profile_call(ProfileCallReq {
+                profile: "workspace_ops.v1".into(),
+                method: method.into(),
+                arguments: raw_json(arguments),
+            })
+            .await?;
+        Ok(serde_json::to_value(&res.result).unwrap())
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = strict_state_with_prod_shapes();
+    let dm2_oc = "oc_99999999999999999999999999999999";
+    let cold_extra_int = "7367890123456789012";
+    let cold_extra_oc = "oc_22222222222222222222222222222222";
+    state.chats.insert(
+        cold_extra_int.to_string(),
+        json!({
+            "id": cold_extra_int,
+            "oc": cold_extra_oc,
+            "kind": "group",
+            "name": "Cold Extra",
+            "external": false,
+            "member_count": 2,
+            "bot_count": 0,
+        }),
+    );
+    for (idx, chat_int) in [GRP_INT, TOP_INT, DM1_INT].into_iter().enumerate() {
+        let msg_id = format!("740000000000000000{idx}");
+        state.messages.insert(
+            msg_id.clone(),
+            json!({
+                "id": msg_id,
+                "chat": chat_int,
+                "sender": { "id": PEER, "name": "Bob", "kind": "user" },
+                "content": { "text": "ping roadmap" },
+                "created_ms": 1_700_000_000_000_i64 + idx as i64,
+            }),
+        );
+    }
+
+    let gw = MockGateway::start(state).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let _ = driver.hello().await.unwrap();
+
+    async fn resolve_count(gw: &MockGateway) -> usize {
+        gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "chats.resolve").count()
+    }
+
+    // 1. Group `oc_` cold path via `search_messages`: resolves via `chats.resolve` (once), sends decimal ID.
+    let sm_grp = call_op(&driver, "search_messages", json!({ "query": "ping", "chat": GRP_OC }))
+        .await
+        .expect("search_messages group oc_");
+    assert_eq!(sm_grp["items"].as_array().unwrap().len(), 1);
+    assert_eq!(resolve_count(&gw).await, 1);
+    {
+        let calls = &gw.state.lock().await.rpc_calls;
+        let last_sm = calls.iter().rfind(|(m, _)| m == "search.messages").unwrap();
+        assert_eq!(last_sm.1["chat"], GRP_INT);
+    }
+
+    // 2. Group `oc_` warm cache hits for `people_get` and `search_docs`: ZERO additional `chats.resolve`.
+    let pg_grp = call_op(&driver, "people_get", json!({ "reference": format!("person:{PEER}"), "chat": GRP_OC }))
+        .await
+        .expect("people_get warm group oc_");
+    assert_eq!(pg_grp["person"]["id"], PEER);
+    assert_eq!(resolve_count(&gw).await, 1);
+    {
+        let calls = &gw.state.lock().await.rpc_calls;
+        let last_pg = calls.iter().rfind(|(m, _)| m == "people.get").unwrap();
+        assert_eq!(last_pg.1["chat"], GRP_INT);
+    }
+
+    call_op(&driver, "search_docs", json!({ "query": "plan", "chats": [GRP_OC] }))
+        .await
+        .expect("search_docs warm group oc_");
+    assert_eq!(resolve_count(&gw).await, 1);
+    {
+        let calls = &gw.state.lock().await.rpc_calls;
+        let last_sd = calls.iter().rfind(|(m, _)| m == "search.docs").unwrap();
+        assert_eq!(last_sd.1["chats"], json!([GRP_INT]));
+    }
+
+    // 3. Topic `oc_` (`kind: "topic"`) cold via `people_get` -> 1 `chats.resolve`, warm via `search_messages` -> 0 more.
+    call_op(&driver, "people_get", json!({ "reference": format!("person:{PEER}"), "chat": TOP_OC }))
+        .await
+        .expect("people_get cold topic oc_");
+    assert_eq!(resolve_count(&gw).await, 2);
+    {
+        let calls = &gw.state.lock().await.rpc_calls;
+        let last_pg = calls.iter().rfind(|(m, _)| m == "people.get").unwrap();
+        assert_eq!(last_pg.1["chat"], TOP_INT);
+    }
+
+    let sm_top = call_op_direct(&driver, "search_messages", json!({ "query": "ping", "chat": TOP_OC }))
+        .await
+        .expect("search_messages warm topic oc_");
+    assert_eq!(sm_top["items"].as_array().unwrap().len(), 1);
+    assert_eq!(resolve_count(&gw).await, 2);
+    {
+        let calls = &gw.state.lock().await.rpc_calls;
+        let last_sm = calls.iter().rfind(|(m, _)| m == "search.messages").unwrap();
+        assert_eq!(last_sm.1["chat"], TOP_INT);
+    }
+
+    // 4. DM numeric ID (`kind: "p2p"`) passes through unchanged across all 3 tools with 0 `chats.resolve`.
+    let sm_dm = call_op(&driver, "search_messages", json!({ "query": "ping", "chat": DM1_INT }))
+        .await
+        .expect("search_messages DM numeric");
+    assert_eq!(sm_dm["items"].as_array().unwrap().len(), 1);
+    call_op(&driver, "search_docs", json!({ "query": "plan", "chats": [DM1_INT] }))
+        .await
+        .expect("search_docs DM numeric");
+    call_op(&driver, "people_get", json!({ "reference": format!("person:{PEER}"), "chat": DM1_INT }))
+        .await
+        .expect("people_get DM numeric");
+    assert_eq!(resolve_count(&gw).await, 2);
+    {
+        let calls = &gw.state.lock().await.rpc_calls;
+        assert_eq!(calls.iter().rfind(|(m, _)| m == "search.messages").unwrap().1["chat"], DM1_INT);
+        assert_eq!(calls.iter().rfind(|(m, _)| m == "search.docs").unwrap().1["chats"], json!([DM1_INT]));
+        assert_eq!(calls.iter().rfind(|(m, _)| m == "people.get").unwrap().1["chat"], DM1_INT);
+    }
+
+    // 5. `search_docs` mixed `[group_oc, dm_numeric, topic_oc]`, Wiki `spaces` untouched, and empty `chats: []`.
+    call_op(
+        &driver,
+        "search_docs",
+        json!({
+            "query": "roadmap",
+            "chats": [GRP_OC, DM1_INT, TOP_OC],
+            "spaces": ["7001112223334445556", "wikspc_token_1"],
+        }),
+    )
+    .await
+    .expect("search_docs mixed array");
+    {
+        let calls = &gw.state.lock().await.rpc_calls;
+        let last_sd = calls.iter().rfind(|(m, _)| m == "search.docs").unwrap();
+        assert_eq!(last_sd.1["chats"], json!([GRP_INT, DM1_INT, TOP_INT]));
+        assert_eq!(last_sd.1["spaces"], json!(["7001112223334445556", "wikspc_token_1"]));
+    }
+
+    call_op(&driver, "search_docs", json!({ "query": "empty", "chats": [] })).await.expect("search_docs empty chats");
+    {
+        let calls = &gw.state.lock().await.rpc_calls;
+        assert_eq!(calls.iter().rfind(|(m, _)| m == "search.docs").unwrap().1["chats"], json!([]));
+    }
+    assert_eq!(resolve_count(&gw).await, 2);
+
+    // 6. Malformed/empty chat IDs fail locally (0 gateway calls); unknown & DM `oc_` fail with SpaceNotFound.
+    let rpc_before_invalid = gw.state.lock().await.rpc_calls.len();
+    for bad in ["oc_bad-id", ""] {
+        let e1 = call_op(&driver, "search_messages", json!({ "query": "x", "chat": bad })).await.unwrap_err();
+        assert_eq!(e1.code, ChannelErrorCode::InvalidRequest, "search_messages {bad:?}");
+        let e2 = call_op(&driver, "search_docs", json!({ "query": "x", "chats": [bad] })).await.unwrap_err();
+        assert_eq!(e2.code, ChannelErrorCode::InvalidRequest, "search_docs {bad:?}");
+        let e3 = call_op(&driver, "people_get", json!({ "reference": format!("person:{PEER}"), "chat": bad }))
+            .await
+            .unwrap_err();
+        assert_eq!(e3.code, ChannelErrorCode::InvalidRequest, "people_get {bad:?}");
+    }
+    assert_eq!(gw.state.lock().await.rpc_calls.len(), rpc_before_invalid);
+
+    let unknown_err =
+        call_op(&driver, "search_messages", json!({ "query": "x", "chat": "oc_ffffffffffffffffffffffffffffffff" }))
+            .await
+            .unwrap_err();
+    assert_eq!(unknown_err.code, ChannelErrorCode::SpaceNotFound);
+
+    let dm_oc_err = call_op(&driver, "people_get", json!({ "reference": format!("person:{PEER}"), "chat": dm2_oc }))
+        .await
+        .unwrap_err();
+    assert_eq!(dm_oc_err.code, ChannelErrorCode::SpaceNotFound);
+
+    // 7. Without `chats.read` scope: warm cached `GRP_OC` still works; cold `oc_` fails MissingPermission.
+    let _ = stop_tx.send(true);
+    let sub_before_restart = gw.current_subscribe_gen();
+    {
+        let mut st = gw.state.lock().await;
+        st.scopes.retain(|s| s != "chats.read");
+        st.rpc_calls.clear();
+    }
+    let (stop2_tx, stop2_rx) = watch::channel(false);
+    let driver2 = OpenLarkDriver::start(gw.settings(dir.path()), stop2_rx);
+    gw.wait_for_subscribe_gen(sub_before_restart).await;
+    let _ = driver2.hello().await.unwrap();
+
+    call_op(&driver2, "search_messages", json!({ "query": "ping", "chat": GRP_OC }))
+        .await
+        .expect("warm cached GRP_OC works even without chats.read");
+    assert_eq!(resolve_count(&gw).await, 0);
+
+    let missing_scope_err =
+        call_op(&driver2, "search_docs", json!({ "query": "plan", "chats": [cold_extra_oc] })).await.unwrap_err();
+    assert_eq!(
+        missing_scope_err,
+        ChannelError::missing_permission("chats.read"),
+        "cold oc_ without chats.read must fail with missing_permission"
+    );
+    assert_eq!(resolve_count(&gw).await, 0);
+
+    let _ = stop2_tx.send(true);
 }

@@ -6,7 +6,7 @@ pub mod refs;
 use serde_json::{Map, Value};
 use steve_channel_api::{
     CapabilityGapReason, CapabilityKey, ChannelError, ChannelErrorCode, ErrorScope, MAX_FRAME_BYTES_CEILING,
-    RetryDirective,
+    RemoteSpaceId, RetryDirective,
 };
 
 use crate::driver::OpenLarkDriver;
@@ -76,7 +76,8 @@ impl OpenLarkDriver {
             return Err(ChannelError::capability_unsupported(CapabilityKey::Signals, reason));
         }
 
-        let gw_params = build_gateway_params(spec.name, arguments)?;
+        let mut gw_params = build_gateway_params(spec.name, arguments)?;
+        self.resolve_workspace_op_chat_ids(spec.name, &mut gw_params).await?;
         let mut result = match self.link.call::<Value>(spec.gw_method, gw_params).await {
             Ok(v) => v,
             Err(GwError::Rpc { code, .. }) if code == "forbidden" => {
@@ -103,6 +104,47 @@ impl OpenLarkDriver {
         let extracted = refs::extract_references(spec.name, &result, me.as_ref());
         attach_references(&mut result, extracted);
         Ok(result)
+    }
+
+    async fn resolve_workspace_op_chat_ids(&self, op_name: &str, gw_params: &mut Value) -> OpResult<()> {
+        let Some(obj) = gw_params.as_object_mut() else {
+            return Ok(());
+        };
+        match op_name {
+            "search_messages" | "people_get" => {
+                if let Some(Value::String(raw)) = obj.get_mut("chat") {
+                    let resolved = self.resolve_internal_space_id(&RemoteSpaceId::from(raw.as_str()), "chat").await?;
+                    if resolved != *raw {
+                        tracing::debug!(
+                            op = op_name,
+                            field = "chat",
+                            "resolved workspace_ops open chat id to internal id"
+                        );
+                        *raw = resolved;
+                    }
+                }
+            }
+            "search_docs" => {
+                if let Some(Value::Array(items)) = obj.get_mut("chats") {
+                    for item in items {
+                        if let Some(raw) = item.as_str().map(str::to_owned) {
+                            let resolved =
+                                self.resolve_internal_space_id(&RemoteSpaceId::from(raw.as_str()), "chats").await?;
+                            if resolved != raw {
+                                tracing::debug!(
+                                    op = op_name,
+                                    field = "chats",
+                                    "resolved workspace_ops open chat id to internal id"
+                                );
+                                *item = Value::String(resolved);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
