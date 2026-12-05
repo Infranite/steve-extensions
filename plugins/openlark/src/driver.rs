@@ -1407,18 +1407,35 @@ impl OpenLarkDriver {
         expected_mode: AccountMode,
     ) -> Result<(Identity, LinkState, WritePolicy), ChannelError> {
         let st = self.link.state();
-        let (auth_state, write_policy, _, _) = self.compute_runtime_state(&st).await;
-        if write_policy == WritePolicy::Forbidden {
-            return Err(ChannelError::write_forbidden());
+        if st.status == LinkStatus::Refused {
+            return Err(ChannelError::simple(
+                ChannelErrorCode::AuthRevoked,
+                RetryDirective::Never,
+                ErrorScope::Connection,
+            )
+            .with_platform_raw_code("gateway_credential_refused"));
         }
+        if !st.has_live_hello() {
+            tracing::debug!(
+                status = ?st.status,
+                has_conn = st.conn.is_some(),
+                "openlark write guard deferred write before live gateway hello"
+            );
+            return Err(ChannelError::simple(
+                ChannelErrorCode::UpstreamUnavailable,
+                RetryDirective::Backoff,
+                ErrorScope::Connection,
+            )
+            .with_platform_raw_code("gateway_disconnected"));
+        }
+        let (auth_state, write_policy, _, _) = self.compute_runtime_state(&st).await;
         match auth_state {
             AuthState::AuthRequired => {
-                let code = if st.status == LinkStatus::Refused {
-                    ChannelErrorCode::AuthRevoked
-                } else {
-                    ChannelErrorCode::AuthExpired
-                };
-                return Err(ChannelError::simple(code, RetryDirective::Never, ErrorScope::Connection));
+                return Err(ChannelError::simple(
+                    ChannelErrorCode::AuthExpired,
+                    RetryDirective::Never,
+                    ErrorScope::Connection,
+                ));
             }
             AuthState::Locked => {
                 return Err(ChannelError::simple(
@@ -1429,7 +1446,12 @@ impl OpenLarkDriver {
             }
             AuthState::Ready | AuthState::Degraded => {}
         }
-        let id = self.identity()?;
+        if write_policy == WritePolicy::Forbidden {
+            return Err(ChannelError::write_forbidden());
+        }
+        let id = st.identity.clone().ok_or_else(|| {
+            ChannelError::simple(ChannelErrorCode::NotReady, RetryDirective::Backoff, ErrorScope::Connection)
+        })?;
         let actual_mode = Self::account_mode_of(&id);
         if expected_mode != actual_mode || expected_sender.as_str() != id.user.id {
             return Err(ChannelError::account_changed(expected_mode, actual_mode));
@@ -5838,6 +5860,12 @@ fn subscribe_change_kinds(st: &LinkState) -> Vec<&'static str> {
 }
 
 fn base_write_policy(st: &LinkState) -> WritePolicy {
+    if !st.has_live_hello() {
+        // `WritePolicy` has no `Unknown` variant; avoid advertising `Forbidden` before a live
+        // gateway `hello` arrives so Hub never persists a transient startup/disconnect as
+        // read-only. Capability flags (`can_send`/`can_recall`/`can_react`) still check scopes.
+        return WritePolicy::Restricted;
+    }
     let any_write = (st.has_feature("im.v1") && st.has_scope("messages.send"))
         || (st.has_feature("recall.v1") && st.has_scope("messages.recall"))
         || (st.has_feature("im.v1") && st.has_scope("reactions.write"));
@@ -7751,5 +7779,387 @@ mod tests {
 
         drop(guard2);
         assert!(!inflight.lock().unwrap().contains_key("7200999"));
+    }
+
+    fn empty_link_state() -> LinkState {
+        LinkState {
+            status: LinkStatus::Connecting,
+            session: Session::Ok,
+            push_connected: None,
+            upstream: None,
+            identity: None,
+            features: Vec::new(),
+            scopes: Vec::new(),
+            conn: None,
+        }
+    }
+
+    fn driver_with_link_state(dir: &std::path::Path, st: LinkState) -> OpenLarkDriver {
+        let settings = Settings {
+            gateway: crate::config::endpoints("ws://127.0.0.1:1").unwrap(),
+            gateway_token: zeroize::Zeroizing::new("test-gateway-token-1234567890".to_string()),
+            data: dir.to_path_buf(),
+            timing: crate::config::Timing::default(),
+            enabled_capabilities: None,
+        };
+        let link = Link::from_state_for_test(&settings, st);
+        let (_, stop_rx) = watch::channel(false);
+        let (barrier_tx, _) = mpsc::channel(1);
+        let (reaction_flush_tx, _) = mpsc::channel(1);
+        let idem = Arc::new(Mutex::new(IdemStore::open(&settings.data)));
+        let inbound_dedup = Arc::new(Mutex::new(InboundDedupStore::open(&settings.data)));
+        let name_book =
+            Arc::new(Mutex::new(NameBook::open_with_miss_ttl(&settings.data, settings.timing.sender_miss_ttl)));
+        let chat_map = Arc::new(ChatMapStore::open_with_ttls(
+            &settings.data,
+            crate::chat_map::DIRECT_CACHE_TTL,
+            settings.timing.oc_miss_retry,
+        ));
+        OpenLarkDriver {
+            settings,
+            link,
+            http: reqwest::Client::new(),
+            idem,
+            inbound_dedup,
+            pacer: Arc::new(Mutex::new(AccountPacer::default())),
+            name_book,
+            bg_name_sem: Arc::new(Semaphore::new(crate::name_book::BG_NAME_CONCURRENCY_MAX)),
+            bg_chat_sem: Arc::new(Semaphore::new(BG_CHAT_FETCH_CONCURRENCY_MAX)),
+            stop_rx,
+            self_org_cache: Arc::new(Mutex::new(None)),
+            stream_hub: Arc::new(Mutex::new(StreamHub::default())),
+            stream_notify: Arc::new(Notify::new()),
+            chat_ready_notify: Arc::new(Notify::new()),
+            barrier_tx,
+            reaction_flush_tx,
+            subs: Arc::new(Mutex::new(HashMap::new())),
+            sub_seq: AtomicU64::new(1),
+            enabled_caps: Arc::new(Mutex::new(None)),
+            chat_map,
+            space_cache: Arc::new(Mutex::new(HashMap::new())),
+            reaction_snapshots: Arc::new(Mutex::new(ReactionSnapshotCache::default())),
+            recent_plugin_reactions: Arc::new(Mutex::new(VecDeque::new())),
+            reaction_worker_state: Arc::new(std::sync::Mutex::new(ReactionWorkerState::default())),
+            reaction_worker_notify: Arc::new(Notify::new()),
+            inflight_chats: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            inflight_resolves: std::sync::Mutex::new(HashMap::new()),
+            started_at_ms: TimestampMs::now_utc(),
+        }
+    }
+
+    fn test_identity(id: &str) -> Identity {
+        Identity {
+            user: GwUser { id: id.to_string(), name: Some("Tester".to_string()), ..Default::default() },
+            tenant_id: "acme".to_string(),
+            tenant_name: Some("Acme".to_string()),
+        }
+    }
+
+    fn test_gw_conn(write_mode: Option<&str>) -> Arc<crate::gateway::client::GwConn> {
+        let hello = crate::gateway::wire::HelloResult {
+            protocol: crate::gateway::wire::PROTOCOL.to_string(),
+            write_mode: write_mode.map(str::to_string),
+            ..Default::default()
+        };
+        crate::gateway::client::GwConn::dummy_for_test(hello)
+    }
+
+    #[tokio::test]
+    async fn check_write_guard_returns_retryable_on_empty_link_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver_with_link_state(dir.path(), empty_link_state());
+        let Err(err) = driver.check_write_guard(&PrincipalId::from("u_self"), AccountMode::DelegatedUser).await else {
+            panic!("expected check_write_guard to return Err on empty LinkState");
+        };
+        assert_eq!(err.code, ChannelErrorCode::UpstreamUnavailable);
+        assert_eq!(err.retry, RetryDirective::Backoff);
+        assert_eq!(err.scope, ErrorScope::Connection);
+        assert_eq!(err.platform_raw_code.as_deref(), Some("gateway_disconnected"));
+    }
+
+    #[tokio::test]
+    async fn check_write_guard_returns_retryable_when_disconnected_or_before_hello() {
+        let dir = tempfile::tempdir().unwrap();
+        let sender = PrincipalId::from("u_self");
+
+        let cases = [
+            ("connecting empty", empty_link_state()),
+            (
+                "connecting with cached read-only scopes",
+                LinkState {
+                    status: LinkStatus::Connecting,
+                    session: Session::Ok,
+                    push_connected: None,
+                    upstream: None,
+                    identity: Some(test_identity("u_self")),
+                    features: vec!["im.v1".to_string()],
+                    scopes: vec!["chats.read".to_string(), "messages.read".to_string()],
+                    conn: None,
+                },
+            ),
+            (
+                "connecting with cached write scopes",
+                LinkState {
+                    status: LinkStatus::Connecting,
+                    session: Session::Ok,
+                    push_connected: None,
+                    upstream: None,
+                    identity: Some(test_identity("u_self")),
+                    features: vec!["im.v1".to_string()],
+                    scopes: vec!["messages.send".to_string()],
+                    conn: None,
+                },
+            ),
+            ("down empty", LinkState { status: LinkStatus::Down, ..empty_link_state() }),
+            (
+                "down with cached read-only scopes",
+                LinkState {
+                    status: LinkStatus::Down,
+                    session: Session::Ok,
+                    push_connected: None,
+                    upstream: None,
+                    identity: Some(test_identity("u_self")),
+                    features: vec!["im.v1".to_string()],
+                    scopes: vec!["chats.read".to_string(), "messages.read".to_string()],
+                    conn: None,
+                },
+            ),
+            (
+                "down with cached write scopes",
+                LinkState {
+                    status: LinkStatus::Down,
+                    session: Session::Ok,
+                    push_connected: None,
+                    upstream: None,
+                    identity: Some(test_identity("u_self")),
+                    features: vec!["im.v1".to_string()],
+                    scopes: vec!["messages.send".to_string()],
+                    conn: None,
+                },
+            ),
+            (
+                "up without live hello conn",
+                LinkState {
+                    status: LinkStatus::Up,
+                    session: Session::Ok,
+                    push_connected: None,
+                    upstream: None,
+                    identity: Some(test_identity("u_self")),
+                    features: vec!["im.v1".to_string()],
+                    scopes: vec!["chats.read".to_string()],
+                    conn: None,
+                },
+            ),
+        ];
+
+        for (label, st) in cases {
+            assert_eq!(base_write_policy(&st), WritePolicy::Restricted, "{label}: base_write_policy");
+            let driver = driver_with_link_state(dir.path(), st);
+            let Err(err) = driver.check_write_guard(&sender, AccountMode::DelegatedUser).await else {
+                panic!("{label}: expected UpstreamUnavailable error");
+            };
+            assert_eq!(err.code, ChannelErrorCode::UpstreamUnavailable, "{label}: code");
+            assert_eq!(err.retry, RetryDirective::Backoff, "{label}: retry");
+            assert_eq!(err.scope, ErrorScope::Connection, "{label}: scope");
+            assert_eq!(err.platform_raw_code.as_deref(), Some("gateway_disconnected"), "{label}: raw_code");
+        }
+
+        // `send_message` against an empty `LinkState` must likewise return a retryable error rather than `-32006`.
+        let driver = driver_with_link_state(dir.path(), empty_link_state());
+        let Err(send_err) = driver
+            .send_message(SendMessageReq {
+                idempotency_key: steve_channel_api::IdempotencyKey::new("idem-pre-hello-send"),
+                expected_sender: sender.clone(),
+                expected_mode: AccountMode::DelegatedUser,
+                target: OutboundTarget::main_timeline("chat_1"),
+                content: MessageContent::plain("hello"),
+                silent: false,
+                suppress_link_previews: false,
+            })
+            .await
+        else {
+            panic!("expected send_message to reject pre-hello state with UpstreamUnavailable");
+        };
+        assert_eq!(send_err.code, ChannelErrorCode::UpstreamUnavailable);
+        assert_eq!(send_err.retry, RetryDirective::Backoff);
+
+        // `Refused` credential state must report `AuthRevoked` (not `WriteForbidden`) even with empty scopes.
+        let refused_driver =
+            driver_with_link_state(dir.path(), LinkState { status: LinkStatus::Refused, ..empty_link_state() });
+        let Err(refused_err) = refused_driver.check_write_guard(&sender, AccountMode::DelegatedUser).await else {
+            panic!("expected AuthRevoked on Refused link state");
+        };
+        assert_eq!(refused_err.code, ChannelErrorCode::AuthRevoked);
+        assert_eq!(refused_err.retry, RetryDirective::Never);
+        assert_eq!(refused_err.platform_raw_code.as_deref(), Some("gateway_credential_refused"));
+    }
+
+    #[tokio::test]
+    async fn check_write_guard_post_hello_enforces_read_only_auth_and_allowed_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sender = PrincipalId::from("u_self");
+
+        // 1. Live hello received, read-only scopes (missing `messages.send` and other write scopes) -> WriteForbidden.
+        let read_only = LinkState {
+            status: LinkStatus::Up,
+            session: Session::Ok,
+            push_connected: Some(true),
+            upstream: None,
+            identity: Some(test_identity("u_self")),
+            features: vec!["im.v1".to_string()],
+            scopes: vec!["chats.read".to_string(), "messages.read".to_string()],
+            conn: Some(test_gw_conn(None)),
+        };
+        assert_eq!(base_write_policy(&read_only), WritePolicy::Forbidden);
+        let ro_driver = driver_with_link_state(dir.path(), read_only);
+        let Err(ro_err) = ro_driver.check_write_guard(&sender, AccountMode::DelegatedUser).await else {
+            panic!("expected WriteForbidden post-hello without write scopes");
+        };
+        assert_eq!(ro_err.code, ChannelErrorCode::WriteForbidden);
+        assert_eq!(ro_err.code.json_rpc_code(), -32006);
+        assert_eq!(ro_err.retry, RetryDirective::Never);
+
+        let Err(ro_send_err) = ro_driver
+            .send_message(SendMessageReq {
+                idempotency_key: steve_channel_api::IdempotencyKey::new("idem-post-hello-ro"),
+                expected_sender: sender.clone(),
+                expected_mode: AccountMode::DelegatedUser,
+                target: OutboundTarget::main_timeline("chat_1"),
+                content: MessageContent::plain("blocked read-only"),
+                silent: false,
+                suppress_link_previews: false,
+            })
+            .await
+        else {
+            panic!("expected send_message to return WriteForbidden on post-hello read-only state");
+        };
+        assert_eq!(ro_send_err.code, ChannelErrorCode::WriteForbidden);
+
+        // 1b. Post-hello with `messages.recall` (so overall policy is Restricted) but missing `messages.send`
+        //     -> passes write guard and fails honestly on missing `messages.send` permission (not WriteForbidden).
+        let missing_send_only = LinkState {
+            status: LinkStatus::Up,
+            session: Session::Ok,
+            push_connected: Some(true),
+            upstream: None,
+            identity: Some(test_identity("u_self")),
+            features: vec!["im.v1".to_string(), "recall.v1".to_string()],
+            scopes: vec!["chats.read".to_string(), "messages.read".to_string(), "messages.recall".to_string()],
+            conn: Some(test_gw_conn(Some("open"))),
+        };
+        assert_eq!(base_write_policy(&missing_send_only), WritePolicy::Allowed);
+        let missing_send_driver = driver_with_link_state(dir.path(), missing_send_only);
+        let Err(miss_err) = missing_send_driver
+            .send_message(SendMessageReq {
+                idempotency_key: steve_channel_api::IdempotencyKey::new("idem-post-hello-miss-send"),
+                expected_sender: sender.clone(),
+                expected_mode: AccountMode::DelegatedUser,
+                target: OutboundTarget::main_timeline("chat_1"),
+                content: MessageContent::plain("missing messages.send"),
+                silent: false,
+                suppress_link_previews: false,
+            })
+            .await
+        else {
+            panic!("expected CapabilityUnsupported when messages.send is missing");
+        };
+        assert_eq!(miss_err.code, ChannelErrorCode::CapabilityUnsupported);
+
+        // 1c. Post-hello read-only even with degraded upstream -> still WriteForbidden (not Transient).
+        let read_only_degraded = LinkState {
+            status: LinkStatus::Up,
+            session: Session::Ok,
+            push_connected: Some(false),
+            upstream: Some(crate::gateway::wire::GwUpstreamStatus {
+                status: "degraded".to_string(),
+                reason: Some("push_down".to_string()),
+                ..Default::default()
+            }),
+            identity: Some(test_identity("u_self")),
+            features: vec!["im.v1".to_string()],
+            scopes: vec!["chats.read".to_string(), "messages.read".to_string()],
+            conn: Some(test_gw_conn(None)),
+        };
+        let ro_deg_driver = driver_with_link_state(dir.path(), read_only_degraded);
+        let Err(ro_deg_err) = ro_deg_driver.check_write_guard(&sender, AccountMode::DelegatedUser).await else {
+            panic!("expected WriteForbidden on post-hello read-only state even when upstream degraded");
+        };
+        assert_eq!(ro_deg_err.code, ChannelErrorCode::WriteForbidden);
+
+        // 2. Post-hello expired or locked session (even with empty scopes) -> AuthExpired / SessionLocked, not WriteForbidden.
+        let expired_driver = driver_with_link_state(
+            dir.path(),
+            LinkState {
+                status: LinkStatus::Up,
+                session: Session::Expired,
+                conn: Some(test_gw_conn(None)),
+                identity: Some(test_identity("u_self")),
+                ..empty_link_state()
+            },
+        );
+        let Err(exp_err) = expired_driver.check_write_guard(&sender, AccountMode::DelegatedUser).await else {
+            panic!("expected AuthExpired");
+        };
+        assert_eq!(exp_err.code, ChannelErrorCode::AuthExpired);
+
+        let locked_driver = driver_with_link_state(
+            dir.path(),
+            LinkState {
+                status: LinkStatus::Up,
+                session: Session::Locked,
+                conn: Some(test_gw_conn(None)),
+                identity: Some(test_identity("u_self")),
+                ..empty_link_state()
+            },
+        );
+        let Err(lock_err) = locked_driver.check_write_guard(&sender, AccountMode::DelegatedUser).await else {
+            panic!("expected SessionLocked");
+        };
+        assert_eq!(lock_err.code, ChannelErrorCode::SessionLocked);
+
+        // 3. Post-hello with full send capability and write_mode=open -> Allowed.
+        let writable = LinkState {
+            status: LinkStatus::Up,
+            session: Session::Ok,
+            push_connected: Some(true),
+            upstream: None,
+            identity: Some(test_identity("u_self")),
+            features: vec!["im.v1".to_string()],
+            scopes: vec!["chats.read".to_string(), "messages.read".to_string(), "messages.send".to_string()],
+            conn: Some(test_gw_conn(Some("open"))),
+        };
+        assert_eq!(base_write_policy(&writable), WritePolicy::Allowed);
+        let ok_driver = driver_with_link_state(dir.path(), writable);
+        let Ok((id, _, wp)) = ok_driver.check_write_guard(&sender, AccountMode::DelegatedUser).await else {
+            panic!("expected check_write_guard to allow post-hello writable state");
+        };
+        assert_eq!(id.user.id, "u_self");
+        assert_eq!(wp, WritePolicy::Allowed);
+
+        // 3b. Post-hello writable with write_mode="self" -> Restricted.
+        let writable_restricted = LinkState {
+            status: LinkStatus::Up,
+            session: Session::Ok,
+            push_connected: Some(true),
+            upstream: None,
+            identity: Some(test_identity("u_self")),
+            features: vec!["im.v1".to_string()],
+            scopes: vec!["chats.read".to_string(), "messages.read".to_string(), "messages.send".to_string()],
+            conn: Some(test_gw_conn(Some("self"))),
+        };
+        assert_eq!(base_write_policy(&writable_restricted), WritePolicy::Restricted);
+        let restr_driver = driver_with_link_state(dir.path(), writable_restricted);
+        let Ok((_, _, restr_wp)) = restr_driver.check_write_guard(&sender, AccountMode::DelegatedUser).await else {
+            panic!("expected check_write_guard to allow post-hello write_mode=self");
+        };
+        assert_eq!(restr_wp, WritePolicy::Restricted);
+
+        // 3c. Account mismatch fails closed with AccountChanged.
+        let Err(acct_err) =
+            ok_driver.check_write_guard(&PrincipalId::from("u_other"), AccountMode::DelegatedUser).await
+        else {
+            panic!("expected AccountChanged for mismatched sender");
+        };
+        assert_eq!(acct_err.code, ChannelErrorCode::AccountChanged);
     }
 }

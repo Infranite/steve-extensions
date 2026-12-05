@@ -107,6 +107,15 @@ pub async fn connect(
 }
 
 impl GwConn {
+    /// Constructs a disconnected [`GwConn`] handle with a synthetic `hello` for unit tests.
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test(hello: HelloResult) -> std::sync::Arc<Self> {
+        let (tx, _rx) = mpsc::channel(1);
+        let (_closed_tx, closed) = watch::channel(None);
+        let (_upstream_tx, upstream) = watch::channel(None);
+        std::sync::Arc::new(Self { tx, closed, upstream, call_timeout: Duration::from_secs(1), hello })
+    }
+
     /// One request and its typed result.
     pub async fn call<T: DeserializeOwned>(&self, method: &'static str, params: Value) -> Result<T, GwError> {
         let (reply, answer) = oneshot::channel();

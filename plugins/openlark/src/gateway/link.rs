@@ -82,6 +82,16 @@ impl LinkState {
         self.scopes.iter().any(|x| x == s)
     }
 
+    /// Returns `true` only when the standing gateway link is currently [`LinkStatus::Up`] and holds
+    /// a live post-`hello` [`GwConn`].
+    ///
+    /// When `false`, any `features` / `scopes` on [`LinkState`] are either empty (before first
+    /// `hello`) or cached from an earlier run / connection, so writeability is unknown rather than
+    /// forbidden.
+    pub fn has_live_hello(&self) -> bool {
+        self.status == LinkStatus::Up && self.conn.is_some()
+    }
+
     /// Only a live, usable connection can vouch for the gateway's current target policy.
     /// It belongs to that connection's hello, never to the cached features and scopes.
     pub fn write_mode(&self) -> Option<&str> {
@@ -142,6 +152,19 @@ impl Link {
         });
         tokio::spawn(link.clone().supervise(stop, changes));
         link
+    }
+
+    /// Builds a [`Link`] pinned to `initial` without spawning the background supervisor.
+    #[cfg(test)]
+    pub(crate) fn from_state_for_test(settings: &Settings, initial: LinkState) -> Arc<Self> {
+        let (state, _) = watch::channel(initial);
+        Arc::new(Link {
+            settings: settings.clone(),
+            state,
+            checking: Mutex::new(None),
+            saved_path: settings.data.join("state.json"),
+            saved_last: std::sync::Mutex::new(String::new()),
+        })
     }
 
     pub fn state(&self) -> LinkState {
