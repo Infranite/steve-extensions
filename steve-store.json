@@ -4,7 +4,7 @@
     "en": "Steve extensions",
     "zh-CN": "Steve 官方插件库"
   },
-  "updated_at": 1796409041740,
+  "updated_at": 1796517803503,
   "plugins": [
     {
       "id": "openlark",
@@ -65,8 +65,55 @@
       ],
       "homepage": "https://github.com/Infranite/steve-extensions/tree/main/plugins/openlark",
       "revoke_hint": "openlark-gateway cred revoke <id>",
-      "latest": "0.3.2",
+      "latest": "0.3.3",
       "versions": [
+        {
+          "version": "0.3.3",
+          "released_at": 1796517803503,
+          "protocol": 2,
+          "entry": "bin/steve-plugin-openlark",
+          "changelog": "### Fixes\n\n- **openlark:** release 0.3.3 (bounded chat updates, card JSON 2.0, emoji and stickers, actor names, write guard, group ids in tools) (#21)\n\n  - Bound gateway chat-change fetches with a pending-chat queue, monotonic cache-version gating, and canonical `oc_` space-id guards, so group avatar updates no longer stall the realtime feeder or create numeric-id spaces.\n  - Complete the Feishu Card JSON 2.0 / 1.0 mapping (headers, nested bracket links, image aliases, balanced code spans and fences) and degrade safely when the gateway does not send `aliases`.\n  - Map every official Feishu emoji key to Unicode, including resource-style inline keys such as `[Lark_Emoji_Glance_0]`; show Feishu-only emoji as readable text and stickers as a `[表情包]` placeholder (Feishu offers no sticker download); fill in display names and avatars for realtime reaction and directory actors.\n  - Before the gateway link has delivered its hello, a send now fails with a retryable error instead of `write_forbidden`, so a reconnecting plugin no longer looks read-only.\n  - The read-only workspace tools (message search and history reads) translate an `oc_` group id into the numeric chat id the gateway expects, so `/a` reads in groups no longer fail; direct-message ids and wiki spaces are passed through unchanged. Partly fixes #18 (item 2).",
+          "config": [
+            {
+              "key": "gateway_url",
+              "label": {
+                "en": "Gateway address",
+                "zh-CN": "网关地址"
+              },
+              "hint": {
+                "en": "wss://… or https://…; ws:// and http:// only for a gateway on this machine",
+                "zh-CN": "wss://… 或 https://…；ws:// 和 http:// 只用于本机上的网关"
+              },
+              "secret": false,
+              "required": true
+            },
+            {
+              "key": "gateway_token",
+              "label": {
+                "en": "Gateway credential",
+                "zh-CN": "网关凭据"
+              },
+              "hint": {
+                "en": "Create with `openlark-gateway cred create`. Grant IM (`messages.*`, `chats.read`, `reactions.write`), `calendar.read`, and optional read scopes. Steve Hub permissions are separate.",
+                "zh-CN": "用 `openlark-gateway cred create` 创建。授予 IM、calendar.read 及所需只读域权限；Steve Hub 权限单独管理。"
+              },
+              "secret": true,
+              "required": true
+            }
+          ],
+          "artifacts": {
+            "aarch64-apple-darwin": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.3.3/openlark-0.3.3-aarch64-apple-darwin.tar.gz",
+              "sha256": "b1d61745618ffac7dc5e7470dc38df54347e7ed47f0499f842ab1cb148231176",
+              "size_bytes": 5041018
+            },
+            "x86_64-unknown-linux-gnu": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.3.3/openlark-0.3.3-x86_64-unknown-linux-gnu.tar.gz",
+              "sha256": "a5864e8c5c69707d11dc9b517c6ea31a5f23f689678905dbd71ef2413abc605c",
+              "size_bytes": 5591484
+            }
+          }
+        },
         {
           "version": "0.3.2",
           "released_at": 1796409041740,
