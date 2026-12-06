@@ -913,6 +913,109 @@ const PENDING_CHAT_GAP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 /// Lag threshold (ms from `occurred_at` to feeder emission) above which a warning is logged with per-stage breakdown.
 const FEEDER_LAG_WARN_THRESHOLD_MS: i64 = 30_000;
 
+/// Reason a non-edit `message` `update` change's `at_ms` was replaced with `feeder_entered_ms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonEditUpdateTimestampClamp {
+    /// `ch.at_ms` was omitted (`None`).
+    Missing,
+    /// `ch.at_ms` was zero or negative (`<= 0`).
+    Invalid,
+    /// `ch.at_ms` matched `msg.created_ms` (unpatched gateway echo).
+    CreatedMsEcho,
+    /// `ch.at_ms` was ahead of `feeder_entered_ms` (future clock skew).
+    FutureSkew,
+}
+
+impl NonEditUpdateTimestampClamp {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Invalid => "invalid",
+            Self::CreatedMsEcho => "echo",
+            Self::FutureSkew => "future_skew",
+        }
+    }
+}
+
+/// Point-in-time counters for non-edit `message` `update` timestamp resolution in the realtime feeder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NonEditUpdateTimestampMetricsSnapshot {
+    pub accepted_at_ms: u64,
+    pub fallback_missing: u64,
+    pub clamped_invalid: u64,
+    pub clamped_echo: u64,
+    pub clamped_future_skew: u64,
+}
+
+#[derive(Default)]
+struct NonEditUpdateTimestampMetrics {
+    accepted_at_ms: AtomicU64,
+    fallback_missing: AtomicU64,
+    clamped_invalid: AtomicU64,
+    clamped_echo: AtomicU64,
+    clamped_future_skew: AtomicU64,
+}
+
+impl NonEditUpdateTimestampMetrics {
+    fn record_accepted(&self) -> u64 {
+        self.accepted_at_ms.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn record_clamp(&self, reason: NonEditUpdateTimestampClamp) -> u64 {
+        let ctr = match reason {
+            NonEditUpdateTimestampClamp::Missing => &self.fallback_missing,
+            NonEditUpdateTimestampClamp::Invalid => &self.clamped_invalid,
+            NonEditUpdateTimestampClamp::CreatedMsEcho => &self.clamped_echo,
+            NonEditUpdateTimestampClamp::FutureSkew => &self.clamped_future_skew,
+        };
+        ctr.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn snapshot(&self) -> NonEditUpdateTimestampMetricsSnapshot {
+        NonEditUpdateTimestampMetricsSnapshot {
+            accepted_at_ms: self.accepted_at_ms.load(Ordering::Relaxed),
+            fallback_missing: self.fallback_missing.load(Ordering::Relaxed),
+            clamped_invalid: self.clamped_invalid.load(Ordering::Relaxed),
+            clamped_echo: self.clamped_echo.load(Ordering::Relaxed),
+            clamped_future_skew: self.clamped_future_skew.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Resolves `edited_at` (and `InboundEnvelope.occurred_at`) for a gateway `message`
+/// `update` change.
+///
+/// Real user edits carry `ch.edited_ms` from the gateway journal (`im.md`), which is
+/// preserved verbatim. Non-edit content snapshot updates (e.g. card refreshes or
+/// streaming chunks) omit `ch.edited_ms`; because `channel.v2` has no separate
+/// `MessageContentUpdated` event, the plugin still emits `MessageEdited` to keep
+/// stored content fresh, but never falls back to `msg.edited_ms` (which may belong to
+/// an unrelated earlier edit on the hydrated snapshot) or to a `created_ms`-echoed /
+/// non-positive / future-skewed `ch.at_ms`. Past gateway observation timestamps from
+/// `ch.at_ms` (`0 < at_ms <= feeder_entered_ms`, distinct from `msg.created_ms`) are
+/// preserved verbatim so genuine catch-up and upstream transit lag reach Hub metrics.
+fn resolve_message_update_timestamp(
+    ch_edited_ms: Option<i64>,
+    ch_at_ms: Option<i64>,
+    msg_created_ms: i64,
+    feeder_entered_ms: i64,
+) -> (TimestampMs, Option<NonEditUpdateTimestampClamp>) {
+    if let Some(edited_ms) = ch_edited_ms.filter(|&t| t > 0) {
+        return (TimestampMs::new(edited_ms), None);
+    }
+    match ch_at_ms {
+        None => (TimestampMs::new(feeder_entered_ms), Some(NonEditUpdateTimestampClamp::Missing)),
+        Some(t) if t <= 0 => (TimestampMs::new(feeder_entered_ms), Some(NonEditUpdateTimestampClamp::Invalid)),
+        Some(t) if msg_created_ms > 0 && t == msg_created_ms => {
+            (TimestampMs::new(feeder_entered_ms), Some(NonEditUpdateTimestampClamp::CreatedMsEcho))
+        }
+        Some(t) if t > feeder_entered_ms => {
+            (TimestampMs::new(feeder_entered_ms), Some(NonEditUpdateTimestampClamp::FutureSkew))
+        }
+        Some(observed_ms) => (TimestampMs::new(observed_ms), None),
+    }
+}
+
 /// Prefix for deterministic offset cursors emitted by `org.root` local pagination.
 const DIR_OFFSET_PREFIX: &str = "off:";
 
@@ -949,6 +1052,7 @@ pub struct OpenLarkDriver {
     recent_plugin_reactions: Arc<Mutex<VecDeque<RecentPluginReaction>>>,
     reaction_worker_state: Arc<std::sync::Mutex<ReactionWorkerState>>,
     reaction_worker_notify: Arc<Notify>,
+    non_edit_update_timestamp_metrics: NonEditUpdateTimestampMetrics,
     inflight_chats: Arc<InflightMap<SpaceMetadata>>,
     inflight_resolves: InflightMap<String>,
     started_at_ms: TimestampMs,
@@ -1008,6 +1112,7 @@ impl OpenLarkDriver {
             recent_plugin_reactions: Arc::new(Mutex::new(VecDeque::new())),
             reaction_worker_state: Arc::new(std::sync::Mutex::new(ReactionWorkerState::default())),
             reaction_worker_notify: Arc::new(Notify::new()),
+            non_edit_update_timestamp_metrics: NonEditUpdateTimestampMetrics::default(),
             inflight_chats: Arc::new(std::sync::Mutex::new(HashMap::new())),
             inflight_resolves: std::sync::Mutex::new(HashMap::new()),
             started_at_ms: TimestampMs::now_utc(),
@@ -1020,6 +1125,10 @@ impl OpenLarkDriver {
 
     pub fn reaction_worker_metrics(&self) -> ReactionWorkerMetricsSnapshot {
         self.reaction_worker_state.lock().unwrap_or_else(|e| e.into_inner()).metrics
+    }
+
+    pub fn non_edit_update_timestamp_metrics(&self) -> NonEditUpdateTimestampMetricsSnapshot {
+        self.non_edit_update_timestamp_metrics.snapshot()
     }
 
     pub async fn flush_reaction_worker(&self) {
@@ -2070,7 +2179,58 @@ impl OpenLarkDriver {
         if op == "update" || ch.edited_ms.is_some() {
             let map_started = Instant::now();
             let (new_content, _) = map::message_content(&msg, self_id);
-            let edited_at = ch.edited_ms.or(msg.edited_ms).map(TimestampMs::new).unwrap_or(occurred_at);
+            // `channel.v2` has no separate content-refresh event, so non-edit `op = "update"`
+            // changes still emit `MessageEdited` to update stored card/streaming content, using
+            // a reliable observation timestamp rather than `msg.edited_ms` or `created_ms`.
+            let is_real_edit = ch.edited_ms.is_some_and(|t| t > 0);
+            let (edited_at, clamp_reason) =
+                resolve_message_update_timestamp(ch.edited_ms, ch.at_ms, msg.created_ms, feeder_entered_ms);
+            if let Some(reason) = clamp_reason {
+                let count = self.non_edit_update_timestamp_metrics.record_clamp(reason);
+                match reason {
+                    NonEditUpdateTimestampClamp::Missing => tracing::debug!(
+                        msg_id = %msg.id,
+                        chat_id = %msg.chat,
+                        reason = reason.as_str(),
+                        count,
+                        created_ms = msg.created_ms,
+                        feeder_entered_ms,
+                        "non-edit message update omitted at_ms; fell back to feeder_entered_ms"
+                    ),
+                    NonEditUpdateTimestampClamp::Invalid => tracing::debug!(
+                        msg_id = %msg.id,
+                        chat_id = %msg.chat,
+                        reason = reason.as_str(),
+                        count,
+                        raw_at_ms = ?ch.at_ms,
+                        created_ms = msg.created_ms,
+                        feeder_entered_ms,
+                        "clamped invalid non-edit message update at_ms to feeder_entered_ms"
+                    ),
+                    NonEditUpdateTimestampClamp::CreatedMsEcho => tracing::debug!(
+                        msg_id = %msg.id,
+                        chat_id = %msg.chat,
+                        reason = reason.as_str(),
+                        count,
+                        raw_at_ms = ?ch.at_ms,
+                        created_ms = msg.created_ms,
+                        feeder_entered_ms,
+                        "clamped created_ms-echoed non-edit message update at_ms to feeder_entered_ms"
+                    ),
+                    NonEditUpdateTimestampClamp::FutureSkew => tracing::debug!(
+                        msg_id = %msg.id,
+                        chat_id = %msg.chat,
+                        reason = reason.as_str(),
+                        count,
+                        raw_at_ms = ?ch.at_ms,
+                        created_ms = msg.created_ms,
+                        feeder_entered_ms,
+                        "clamped future-skewed non-edit message update at_ms to feeder_entered_ms"
+                    ),
+                }
+            } else if !is_real_edit {
+                self.non_edit_update_timestamp_metrics.record_accepted();
+            }
             let editor = map::principal_ref(&msg.sender, None);
             let actor_origin =
                 if ch.mine || msg.sender.id == self_id { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
