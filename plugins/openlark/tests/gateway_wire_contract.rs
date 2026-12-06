@@ -2710,11 +2710,14 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
 
     let start_wait_1 = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
+        let notified = rpc_notify_1.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if gw.state.lock().await.rpc_started.iter().any(|(m, _)| m == "reactions.list") {
             break;
         }
         let rem = start_wait_1.saturating_duration_since(tokio::time::Instant::now());
-        tokio::time::timeout(rem, rpc_notify_1.notified()).await.expect("reactions.list did not start");
+        tokio::time::timeout(rem, notified).await.expect("reactions.list did not start");
     }
     recv_msg_and_ack(&driver, &sub1.subscription, &mut rx, "7200000000000000803").await;
     let _ = gate1_tx.send(true);
@@ -2880,11 +2883,14 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
     };
     let start_wait_3b = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
+        let notified = rpc_notify_3b.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if gw.state.lock().await.rpc_started.iter().any(|(m, _)| m == "reactions.list") {
             break;
         }
         let rem = start_wait_3b.saturating_duration_since(tokio::time::Instant::now());
-        tokio::time::timeout(rem, rpc_notify_3b.notified()).await.expect("timed out waiting for reactions.list start");
+        tokio::time::timeout(rem, notified).await.expect("timed out waiting for reactions.list start");
     }
     clock1.advance(settings.timing.reaction_hydrate_timeout);
     let timeout_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
