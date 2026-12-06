@@ -161,6 +161,46 @@ fn baseline_render_no_adapter(content: &MessageContent, limits: &ChannelLimits) 
     }
 }
 
+struct ProbeCase {
+    name: &'static str,
+    expect_borrowed: bool,
+    raw_markdown: String,
+}
+
+fn build_unclosed_lt_probe(name: &'static str, lt_bytes: usize, closed_div: bool) -> ProbeCase {
+    let lt = "<".repeat(lt_bytes);
+    let raw_markdown = if closed_div { format!("<div>\n{lt}\n</div>") } else { format!("<div>\n{lt}") };
+    ProbeCase { name, expect_borrowed: !closed_div, raw_markdown }
+}
+
+fn build_many_html_tags_16kb() -> ProbeCase {
+    ProbeCase { name: "many_html_tags_16kb", expect_borrowed: false, raw_markdown: "<span>a</span>".repeat(1_150) }
+}
+
+fn build_header_amp_table_16kb() -> ProbeCase {
+    const COLS: usize = 20;
+    const ROWS: usize = 80;
+    let mut raw_markdown = String::new();
+    raw_markdown.push('|');
+    for c in 0..COLS {
+        raw_markdown.push_str(&format!(" col_{c:02}_{}|", "h".repeat(42)));
+    }
+    raw_markdown.push('\n');
+    raw_markdown.push('|');
+    for _ in 0..COLS {
+        raw_markdown.push_str("---|");
+    }
+    raw_markdown.push('\n');
+    for r in 0..ROWS {
+        raw_markdown.push('|');
+        for c in 0..COLS {
+            raw_markdown.push_str(&format!(" r{r}c{c} |"));
+        }
+        raw_markdown.push('\n');
+    }
+    ProbeCase { name: "header_amp_table_16kb", expect_borrowed: false, raw_markdown }
+}
+
 fn main() {
     let limits = ChannelLimits {
         max_text_chars: MAX_TEXT_CHARS_CEILING,
@@ -207,6 +247,44 @@ fn main() {
             full_p99,
             full_med - base_med,
             full_p99 - base_p99
+        );
+    }
+
+    let probes = [
+        build_unclosed_lt_probe("unclosed_lt_4kb", 4_000, false),
+        build_unclosed_lt_probe("unclosed_lt_8kb", 8_000, false),
+        build_unclosed_lt_probe("unclosed_lt_16kb", 16_000, false),
+        build_unclosed_lt_probe("unclosed_lt_closed_div_4kb", 4_000, true),
+        build_unclosed_lt_probe("unclosed_lt_closed_div_8kb", 8_000, true),
+        build_unclosed_lt_probe("unclosed_lt_closed_div_16kb", 16_000, true),
+        build_many_html_tags_16kb(),
+        build_header_amp_table_16kb(),
+    ];
+
+    println!("openlark post_markdown worst-case probes (warmup={}, samples={})", WARMUP_ITERS, SAMPLE_ITERS);
+    for probe in &probes {
+        let check = adapt_post_markdown(&probe.raw_markdown);
+        assert_eq!(
+            matches!(check, Cow::Borrowed(_)),
+            probe.expect_borrowed,
+            "unexpected Cow variant for {}",
+            probe.name
+        );
+        let out_bytes = check.len();
+        let (med, p99, min, max) = measure_us(|| {
+            let adapted = adapt_post_markdown(black_box(&probe.raw_markdown));
+            black_box(adapted);
+        });
+        println!(
+            "probe={}: raw_bytes={} adapted_bytes={} borrowed={} median={:.2}us  p99={:.2}us  min={:.2}us  max={:.2}us",
+            probe.name,
+            probe.raw_markdown.len(),
+            out_bytes,
+            probe.expect_borrowed,
+            med,
+            p99,
+            min,
+            max
         );
     }
 }

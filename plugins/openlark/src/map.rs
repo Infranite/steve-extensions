@@ -1413,13 +1413,16 @@ pub fn render_outbound_content(
 
     let raw_bytes = raw.text.len();
     let (final_text, was_rewritten) = match (apply_adapted, adapted) {
-        (true, std::borrow::Cow::Owned(s)) => (s, true),
+        (true, std::borrow::Cow::Owned(s)) if raw.text.trim().is_empty() || !s.trim().is_empty() => (s, true),
+        (true, std::borrow::Cow::Owned(_)) => {
+            // Non-empty input adapted down to whitespace/empty: fall back verbatim so valid
+            // messages like `<!-- note -->`, `<div></div>`, or `##   ` are never dropped or
+            // rejected as empty_content.
+            has_rich = raw.has_rich;
+            (raw.text, false)
+        }
         _ => (raw.text, false),
     };
-
-    if was_rewritten && raw.attachments.is_empty() && final_text.trim().is_empty() {
-        return Err(ChannelError::invalid_field("content", "empty_content"));
-    }
 
     if was_rewritten {
         tracing::debug!(
@@ -2547,13 +2550,53 @@ mod tests {
         let ok = render_outbound_content(&wide_dashes, &shrunk_limits).unwrap();
         assert_eq!(ok.markdown.as_deref(), Some("- A：1；B：2"));
 
-        // Standalone header-only table adapts to empty string and fails validation cleanly.
-        let header_only = MessageContent::plain("| H1 | H2 |\n|---|---|");
-        let empty_err = render_outbound_content(&header_only, &ChannelLimits::default()).unwrap_err();
-        assert_eq!(empty_err.code, ChannelErrorCode::InvalidRequest);
-        assert_eq!(
-            empty_err.detail,
-            ErrorDetail::InvalidField { field: "content".into(), reason_code: "empty_content".into() }
+        // Empty-cell table adapts to empty string and falls back to raw plain text verbatim.
+        let empty_cells_table = MessageContent::plain("|   |   |\n|---|---|");
+        let fallback = render_outbound_content(&empty_cells_table, &ChannelLimits::default()).unwrap();
+        assert_eq!(fallback.text, "|   |   |\n|---|---|");
+        assert_eq!(fallback.markdown, None);
+    }
+
+    #[test]
+    fn plain_email_and_task_rewrites_do_not_promote_plain_text_to_post() {
+        let email_plain = MessageContent::plain("联系 <ops@example.com> 看 foo_bar_baz");
+        let email_out = render_outbound_content(&email_plain, &ChannelLimits::default()).unwrap();
+        assert_eq!(email_out.text, "联系 <ops@example.com> 看 foo_bar_baz");
+        assert_eq!(email_out.markdown, None);
+
+        let task_plain = MessageContent::plain("- [ ] 检查 foo_bar_baz");
+        let task_out = render_outbound_content(&task_plain, &ChannelLimits::default()).unwrap();
+        assert_eq!(task_out.text, "- [ ] 检查 foo_bar_baz");
+        assert_eq!(task_out.markdown, None);
+    }
+
+    #[test]
+    fn non_empty_input_adapting_to_blank_falls_back_to_raw_text() {
+        for raw_case in ["|   |   |\n|---|---|\n", "##   ", "<!-- note -->", "<div></div>"] {
+            let content = MessageContent::plain(raw_case);
+            let rendered = render_outbound_content(&content, &ChannelLimits::default())
+                .unwrap_or_else(|e| panic!("non-empty {raw_case:?} must never fail with empty_content: {e:?}"));
+            assert_eq!(rendered.text, raw_case);
+            assert_eq!(rendered.markdown, None);
+        }
+
+        let blank_rich_heading = MessageContent::from_blocks(
+            vec![ContentBlock::Heading { level: 2, inlines: vec![InlineNode::text("   ")] }],
+            ContentProvenance::default(),
         );
+        let rich_rendered = render_outbound_content(&blank_rich_heading, &ChannelLimits::default())
+            .expect("rich blank heading must fall back without empty_content");
+        assert!(!rich_rendered.text.is_empty());
+        assert_eq!(rich_rendered.markdown.as_deref(), Some(rich_rendered.text.as_str()));
+
+        let standalone_header = MessageContent::plain("| H1 | H2 |\n|---|---|");
+        let ok_header = render_outbound_content(&standalone_header, &ChannelLimits::default()).unwrap();
+        assert_eq!(ok_header.text, "H1；H2");
+        assert_eq!(ok_header.markdown.as_deref(), Some("H1；H2"));
+
+        let standalone_img = MessageContent::plain("<img src=\"https://example.com/a.png\" alt=\"架构图\">");
+        let ok_img = render_outbound_content(&standalone_img, &ChannelLimits::default()).unwrap();
+        assert_eq!(ok_img.text, "[架构图](https://example.com/a.png)");
+        assert_eq!(ok_img.markdown.as_deref(), Some("[架构图](https://example.com/a.png)"));
     }
 }
