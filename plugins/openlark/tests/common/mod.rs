@@ -1206,6 +1206,9 @@ async fn handle_rpc(
         }
         "people.get" => {
             let p: StrictPeopleGet = parse_strict(params)?;
+            if let Some(chat) = p.chat.as_deref() {
+                check_decimal_chat_id(&st, chat)?;
+            }
             let person =
                 st.org_people.get(&p.user).cloned().ok_or_else(|| gw_rpc_err("not_found", None, None, None))?;
             let manager = st.org_managers.get(&p.user).cloned();
@@ -1462,6 +1465,15 @@ async fn handle_rpc(
                 })
                 .collect();
             Ok(json!({ "items": items }))
+        }
+        "search.docs" => {
+            if let Some(chats) = params.get("chats").and_then(Value::as_array) {
+                for item in chats {
+                    let chat = item.as_str().ok_or_else(|| gw_rpc_err("invalid", None, None, Some("chats")))?;
+                    check_decimal_chat_id(&st, chat)?;
+                }
+            }
+            Ok(json!({ "items": [] }))
         }
         "messages.send" => {
             if let Some(fault) = st.send_faults.pop_front() {
