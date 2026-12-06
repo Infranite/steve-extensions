@@ -1025,6 +1025,25 @@ const DIR_PAGE_PREFIX: &str = "pg:";
 /// Prefix for raw gateway cursor tokens emitted by `org.department` pagination.
 const DIR_GW_PREFIX: &str = "gw:";
 
+/// Pluggable monotonic clock for the background fallback reaction worker so tests can
+/// drive timeout, cooldown, and sliding-window caps deterministically without sleeping.
+pub trait ReactionClock: Send + Sync + 'static {
+    fn now(&self) -> Instant;
+    fn sleep_until(&self, deadline: Instant) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
+}
+
+struct SystemReactionClock;
+
+impl ReactionClock for SystemReactionClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)))
+    }
+}
+
 /// Unified `channel.v2` [`ChannelDriver`] for Feishu / Lark via `openlark-gateway`.
 pub struct OpenLarkDriver {
     pub(crate) settings: Settings,
@@ -1052,6 +1071,7 @@ pub struct OpenLarkDriver {
     recent_plugin_reactions: Arc<Mutex<VecDeque<RecentPluginReaction>>>,
     reaction_worker_state: Arc<std::sync::Mutex<ReactionWorkerState>>,
     reaction_worker_notify: Arc<Notify>,
+    reaction_clock: Arc<dyn ReactionClock>,
     non_edit_update_timestamp_metrics: NonEditUpdateTimestampMetrics,
     inflight_chats: Arc<InflightMap<SpaceMetadata>>,
     inflight_resolves: InflightMap<String>,
@@ -1061,6 +1081,15 @@ pub struct OpenLarkDriver {
 impl OpenLarkDriver {
     /// Starts the single shared gateway link and background change-stream feeder.
     pub fn start(settings: Settings, stop: watch::Receiver<bool>) -> Arc<Self> {
+        Self::start_with_reaction_clock(settings, stop, Arc::new(SystemReactionClock))
+    }
+
+    /// Starts [`OpenLarkDriver`] with an explicit [`ReactionClock`] for the background reaction worker.
+    pub fn start_with_reaction_clock(
+        settings: Settings,
+        stop: watch::Receiver<bool>,
+        reaction_clock: Arc<dyn ReactionClock>,
+    ) -> Arc<Self> {
         let (changes_tx, changes_rx) = mpsc::channel(GATEWAY_CHANGES_CHANNEL_CAP);
         let (barrier_tx, barrier_rx) = mpsc::channel(32);
         let (reaction_flush_tx, reaction_flush_rx) = mpsc::channel(FALLBACK_REACTION_FLUSH_CHANNEL_CAP);
@@ -1112,6 +1141,7 @@ impl OpenLarkDriver {
             recent_plugin_reactions: Arc::new(Mutex::new(VecDeque::new())),
             reaction_worker_state: Arc::new(std::sync::Mutex::new(ReactionWorkerState::default())),
             reaction_worker_notify: Arc::new(Notify::new()),
+            reaction_clock,
             non_edit_update_timestamp_metrics: NonEditUpdateTimestampMetrics::default(),
             inflight_chats: Arc::new(std::sync::Mutex::new(HashMap::new())),
             inflight_resolves: std::sync::Mutex::new(HashMap::new()),
@@ -3150,7 +3180,7 @@ impl OpenLarkDriver {
             let self_id = st.identity.as_ref().map(|i| i.user.id.as_str()).unwrap_or_default().to_string();
             let self_user = Self::self_gw_user(&st);
             let can_fallback = st.has_feature("im.v1") && st.has_scope("messages.read");
-            let now = Instant::now();
+            let now = self.reaction_clock.now();
             let window = self.settings.timing.fallback_reaction_window;
             let pick = {
                 let mut state = self.reaction_worker_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3183,13 +3213,12 @@ impl OpenLarkDriver {
                 }
                 WorkerPick::ResolveChat(msg_id) => {
                     let timeout = self.reaction_hydrate_timeout();
+                    let rpc_deadline = self.reaction_clock.now() + timeout;
                     let res = tokio::select! {
                         biased;
                         () = wait_for_stop(&mut stop) => break 'worker,
-                        timed = tokio::time::timeout(
-                            timeout,
-                            self.link.call::<GwMessage>("messages.get", json!({ "message": &msg_id })),
-                        ) => timed,
+                        r = self.link.call::<GwMessage>("messages.get", json!({ "message": &msg_id })) => Ok(r),
+                        () = self.reaction_clock.sleep_until(rpc_deadline) => Err(()),
                     };
                     let timed_out = res.is_err();
                     let cooldown = self.settings.timing.fallback_reaction_cooldown;
@@ -3209,7 +3238,7 @@ impl OpenLarkDriver {
                             if timed_out {
                                 state.metrics.chat_resolve_timeouts += 1;
                             }
-                            let next_cooldown = Instant::now() + cooldown;
+                            let next_cooldown = self.reaction_clock.now() + cooldown;
                             state.chat_cooldown_until = Some(next_cooldown);
                             if let Some(entry) = state.entries.get_mut(&msg_id)
                                 && entry.chat.is_none()
@@ -3246,13 +3275,12 @@ impl OpenLarkDriver {
                 WorkerPick::FetchFallbackBatch(items) => {
                     let msg_ids: Vec<&str> = items.iter().map(|(id, _, _)| id.as_str()).collect();
                     let timeout = self.reaction_hydrate_timeout();
+                    let rpc_deadline = self.reaction_clock.now() + timeout;
                     let res = tokio::select! {
                         biased;
                         () = wait_for_stop(&mut stop) => break 'worker,
-                        timed = tokio::time::timeout(
-                            timeout,
-                            self.link.call::<GwReactionsPage>("reactions.list", json!({ "messages": msg_ids })),
-                        ) => timed,
+                        r = self.link.call::<GwReactionsPage>("reactions.list", json!({ "messages": msg_ids })) => Ok(r),
+                        () = self.reaction_clock.sleep_until(rpc_deadline) => Err(()),
                     };
                     match res {
                         Ok(Ok(page)) => {
@@ -3291,7 +3319,7 @@ impl OpenLarkDriver {
                         }
                         Ok(Err(e)) => {
                             let cooldown = self.settings.timing.fallback_reaction_cooldown;
-                            let next_cooldown = Instant::now() + cooldown;
+                            let next_cooldown = self.reaction_clock.now() + cooldown;
                             let mut state = self.reaction_worker_state.lock().unwrap_or_else(|e| e.into_inner());
                             state.list_cooldown_until = Some(next_cooldown);
                             tracing::debug!(
@@ -3313,7 +3341,7 @@ impl OpenLarkDriver {
                         }
                         Err(_) => {
                             let cooldown = self.settings.timing.fallback_reaction_cooldown;
-                            let next_cooldown = Instant::now() + cooldown;
+                            let next_cooldown = self.reaction_clock.now() + cooldown;
                             let mut state = self.reaction_worker_state.lock().unwrap_or_else(|e| e.into_inner());
                             state.list_cooldown_until = Some(next_cooldown);
                             state.metrics.list_rpc_timeouts += 1;
@@ -3379,9 +3407,10 @@ impl OpenLarkDriver {
                             let _ = tx.send(());
                         }
                     }
+                    let clock = self.reaction_clock.clone();
                     let sleep_fut = async move {
                         if let Some(deadline) = next_wake {
-                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                            clock.sleep_until(deadline).await;
                         } else {
                             std::future::pending::<()>().await;
                         }
@@ -8002,6 +8031,7 @@ mod tests {
             recent_plugin_reactions: Arc::new(Mutex::new(VecDeque::new())),
             reaction_worker_state: Arc::new(std::sync::Mutex::new(ReactionWorkerState::default())),
             reaction_worker_notify: Arc::new(Notify::new()),
+            reaction_clock: Arc::new(SystemReactionClock),
             inflight_chats: Arc::new(std::sync::Mutex::new(HashMap::new())),
             inflight_resolves: std::sync::Mutex::new(HashMap::new()),
             started_at_ms: TimestampMs::now_utc(),
