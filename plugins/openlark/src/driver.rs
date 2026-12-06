@@ -7987,6 +7987,7 @@ mod tests {
             bg_chat_sem: Arc::new(Semaphore::new(BG_CHAT_FETCH_CONCURRENCY_MAX)),
             stop_rx,
             self_org_cache: Arc::new(Mutex::new(None)),
+            non_edit_update_timestamp_metrics: NonEditUpdateTimestampMetrics::default(),
             stream_hub: Arc::new(Mutex::new(StreamHub::default())),
             stream_notify: Arc::new(Notify::new()),
             chat_ready_notify: Arc::new(Notify::new()),
