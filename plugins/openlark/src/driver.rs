@@ -1025,8 +1025,10 @@ const DIR_PAGE_PREFIX: &str = "pg:";
 /// Prefix for raw gateway cursor tokens emitted by `org.department` pagination.
 const DIR_GW_PREFIX: &str = "gw:";
 
-/// Pluggable monotonic clock for the background fallback reaction worker so tests can
-/// drive timeout, cooldown, and sliding-window caps deterministically without sleeping.
+/// Test-only injection point: pluggable monotonic clock for the background fallback reaction
+/// worker so integration tests can drive timeout, cooldown, and sliding-window caps
+/// deterministically without sleeping. Not part of the supported public plugin API.
+#[doc(hidden)]
 pub trait ReactionClock: Send + Sync + 'static {
     fn now(&self) -> Instant;
     fn sleep_until(&self, deadline: Instant) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
@@ -1084,7 +1086,9 @@ impl OpenLarkDriver {
         Self::start_with_reaction_clock(settings, stop, Arc::new(SystemReactionClock))
     }
 
-    /// Starts [`OpenLarkDriver`] with an explicit [`ReactionClock`] for the background reaction worker.
+    /// Test-only injection point that starts [`OpenLarkDriver`] with an explicit
+    /// [`ReactionClock`] for the background reaction worker.
+    #[doc(hidden)]
     pub fn start_with_reaction_clock(
         settings: Settings,
         stop: watch::Receiver<bool>,
