@@ -1413,7 +1413,23 @@ pub fn render_outbound_content(
 
     let raw_bytes = raw.text.len();
     let (final_text, was_rewritten) = match (apply_adapted, adapted) {
-        (true, std::borrow::Cow::Owned(s)) if raw.text.trim().is_empty() || !s.trim().is_empty() => (s, true),
+        (true, std::borrow::Cow::Owned(s)) if raw.text.trim().is_empty() || !s.trim().is_empty() => {
+            if let Err(err) = check_outbound_limits(&s, limits) {
+                // Repeating long table headers on wide tables can push a sendable sub-limit
+                // message over max_text_chars / max_text_bytes. Fall back verbatim to raw text so
+                // adaptation never turns a sendable message into ContentTooLarge.
+                tracing::debug!(
+                    raw_bytes,
+                    adapted_bytes = s.len(),
+                    error = ?err,
+                    "post-adapted outbound markdown exceeded channel limits; falling back to raw"
+                );
+                has_rich = raw.has_rich;
+                (raw.text, false)
+            } else {
+                (s, true)
+            }
+        }
         (true, std::borrow::Cow::Owned(_)) => {
             // Non-empty input adapted down to whitespace/empty: fall back verbatim so valid
             // messages like `<!-- note -->`, `<div></div>`, or `##   ` are never dropped or
@@ -1438,9 +1454,9 @@ pub fn render_outbound_content(
             adapted_bytes = final_text.len(),
             "adapted outbound markdown for Feishu post rendering"
         );
+    } else {
+        check_outbound_limits(&final_text, limits)?;
     }
-
-    check_outbound_limits(&final_text, limits)?;
 
     let markdown = has_rich.then(|| final_text.clone());
     Ok(RenderedOutbound {
@@ -2502,44 +2518,61 @@ mod tests {
 
     #[test]
     fn outbound_limits_apply_to_post_adapted_output_and_reject_empty_result() {
-        // Table expands when repeating headers: raw bytes (43) fit inside 55, adapted bytes (57) exceed 55.
+        // Table expands when repeating headers: raw bytes (fit inside 55) succeed verbatim when
+        // post-adapted output exceeds tight_bytes, instead of turning sendable raw text into ContentTooLarge.
         let expanding = MessageContent::plain("| ColumnHeaderA | ColumnHeaderB |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |");
         let raw = assemble_outbound_raw(&expanding).unwrap();
         let adapted_len = crate::post_markdown::adapt_post_markdown(&raw.text).len();
         assert!(raw.text.len() < adapted_len);
         let tight_bytes = ChannelLimits { max_text_bytes: adapted_len - 1, ..Default::default() };
-        let err = render_outbound_content(&expanding, &tight_bytes).unwrap_err();
+        let rendered = render_outbound_content(&expanding, &tight_bytes).unwrap();
+        assert_eq!(rendered.text, raw.text);
+        assert_eq!(rendered.markdown, None);
+
+        // When the raw text itself exceeds max_text_bytes, ContentTooLarge still fires against raw.
+        let too_tight_bytes = ChannelLimits { max_text_bytes: raw.text.len() - 1, ..Default::default() };
+        let err = render_outbound_content(&expanding, &too_tight_bytes).unwrap_err();
         assert_eq!(err.code, ChannelErrorCode::ContentTooLarge);
         assert_eq!(
             err.detail,
             ErrorDetail::LimitExceeded {
                 limit_name: "max_text_bytes".into(),
-                max_value: (adapted_len - 1) as u64,
-                actual_value: Some(adapted_len as u64),
+                max_value: (raw.text.len() - 1) as u64,
+                actual_value: Some(raw.text.len() as u64),
             }
         );
 
-        // CJK chars check: adapted char count exceeds tight max_text_chars while byte limit passes.
+        // CJK chars check: adapted char count exceeds tight max_text_chars while raw fits -> verbatim fallback.
         let cjk_two_rows = MessageContent::plain(
             "| 长期运行监控指标名称甲 | 状态 |\n|---|---|\n| 壹 | 贰 |\n| 参 | 肆 |\n| 伍 | 陆 |\n| 柒 | 捌 |\n| 玖 | 拾 |",
         );
         let raw_cjk2 = assemble_outbound_raw(&cjk_two_rows).unwrap();
+        let raw_chars2 = raw_cjk2.text.chars().count();
         let adapted_cjk2 = crate::post_markdown::adapt_post_markdown(&raw_cjk2.text);
         let adapted_chars2 = adapted_cjk2.chars().count();
-        assert!(adapted_chars2 > raw_cjk2.text.chars().count());
+        assert!(adapted_chars2 > raw_chars2);
         let tight_chars = ChannelLimits {
             max_text_chars: (adapted_chars2 - 1) as u32,
             max_text_bytes: adapted_cjk2.len() + 100,
             ..Default::default()
         };
-        let err_chars = render_outbound_content(&cjk_two_rows, &tight_chars).unwrap_err();
+        let cjk_fallback = render_outbound_content(&cjk_two_rows, &tight_chars).unwrap();
+        assert_eq!(cjk_fallback.text, raw_cjk2.text);
+        assert_eq!(cjk_fallback.markdown, None);
+
+        let too_tight_chars = ChannelLimits {
+            max_text_chars: (raw_chars2 - 1) as u32,
+            max_text_bytes: adapted_cjk2.len() + 100,
+            ..Default::default()
+        };
+        let err_chars = render_outbound_content(&cjk_two_rows, &too_tight_chars).unwrap_err();
         assert_eq!(err_chars.code, ChannelErrorCode::ContentTooLarge);
         assert_eq!(
             err_chars.detail,
             ErrorDetail::LimitExceeded {
                 limit_name: "max_text_chars".into(),
-                max_value: (adapted_chars2 - 1) as u64,
-                actual_value: Some(adapted_chars2 as u64),
+                max_value: (raw_chars2 - 1) as u64,
+                actual_value: Some(raw_chars2 as u64),
             }
         );
 
@@ -2555,6 +2588,68 @@ mod tests {
         let fallback = render_outbound_content(&empty_cells_table, &ChannelLimits::default()).unwrap();
         assert_eq!(fallback.text, "|   |   |\n|---|---|");
         assert_eq!(fallback.markdown, None);
+    }
+
+    #[test]
+    fn sub_4k_wide_table_falls_back_to_raw_when_adapted_exceeds_default_limits() {
+        const COLS: usize = 20;
+        const ROWS: usize = 22;
+        let mut table = String::from("|");
+        for c in 0..COLS {
+            table.push_str(&format!(" Col{c:02}_LongMonitorMetricHeaderX |"));
+        }
+        table.push_str("\n|");
+        for _ in 0..COLS {
+            table.push_str("---|");
+        }
+        for _ in 0..ROWS {
+            table.push_str("\n|");
+            for _ in 0..COLS {
+                table.push_str(" 1 |");
+            }
+        }
+
+        let plain = MessageContent::plain(&table);
+        let raw_plain = assemble_outbound_raw(&plain).unwrap();
+        assert!(
+            raw_plain.text.chars().count() < 4_000,
+            "expected raw chars < 4000, got {}",
+            raw_plain.text.chars().count()
+        );
+        let adapted_plain = crate::post_markdown::adapt_post_markdown(&raw_plain.text);
+        assert!(
+            adapted_plain.chars().count() > 12_000,
+            "expected adapted chars > 12000, got {}",
+            adapted_plain.chars().count()
+        );
+
+        let default_limits = ChannelLimits::default();
+        let plain_out = render_outbound_content(&plain, &default_limits).unwrap();
+        assert_eq!(plain_out.text, raw_plain.text);
+        assert_eq!(plain_out.markdown, None);
+
+        let rich = MessageContent::from_blocks(
+            vec![
+                ContentBlock::Paragraph {
+                    inlines: vec![InlineNode::styled(
+                        TextStyleFlags::NONE.bold(),
+                        vec![InlineNode::text("指标汇总：")],
+                    )],
+                },
+                ContentBlock::Paragraph { inlines: vec![InlineNode::text(&table)] },
+            ],
+            ContentProvenance::default(),
+        );
+        let raw_rich = assemble_outbound_raw(&rich).unwrap();
+        assert!(raw_rich.has_rich);
+        assert!(raw_rich.text.chars().count() < 4_000);
+        let rich_out = render_outbound_content(&rich, &default_limits).unwrap();
+        assert_eq!(rich_out.text, raw_rich.text);
+        assert_eq!(rich_out.markdown.as_deref(), Some(raw_rich.text.as_str()));
+
+        let smaller_than_raw = ChannelLimits { max_text_bytes: raw_plain.text.len() - 1, ..Default::default() };
+        let err = render_outbound_content(&plain, &smaller_than_raw).unwrap_err();
+        assert_eq!(err.code, ChannelErrorCode::ContentTooLarge);
     }
 
     #[test]

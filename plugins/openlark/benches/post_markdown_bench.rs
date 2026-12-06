@@ -177,6 +177,31 @@ fn build_many_html_tags_16kb() -> ProbeCase {
     ProbeCase { name: "many_html_tags_16kb", expect_borrowed: false, raw_markdown: "<span>a</span>".repeat(1_150) }
 }
 
+fn build_empty_anchors_probe(name: &'static str, count: usize) -> ProbeCase {
+    let anchors = "<a href=x></a>".repeat(count);
+    ProbeCase { name, expect_borrowed: false, raw_markdown: format!("<div>\n{anchors}\n</div>") }
+}
+
+fn build_sub_4k_wide_table_probe() -> ProbeCase {
+    const COLS: usize = 20;
+    const ROWS: usize = 22;
+    let mut raw_markdown = String::from("|");
+    for c in 0..COLS {
+        raw_markdown.push_str(&format!(" Col{c:02}_LongMonitorMetricHeaderX |"));
+    }
+    raw_markdown.push_str("\n|");
+    for _ in 0..COLS {
+        raw_markdown.push_str("---|");
+    }
+    for _ in 0..ROWS {
+        raw_markdown.push_str("\n|");
+        for _ in 0..COLS {
+            raw_markdown.push_str(" 1 |");
+        }
+    }
+    ProbeCase { name: "sub_4k_wide_table", expect_borrowed: false, raw_markdown }
+}
+
 fn build_header_amp_table_16kb() -> ProbeCase {
     const COLS: usize = 20;
     const ROWS: usize = 80;
@@ -258,6 +283,11 @@ fn main() {
         build_unclosed_lt_probe("unclosed_lt_closed_div_8kb", 8_000, true),
         build_unclosed_lt_probe("unclosed_lt_closed_div_16kb", 16_000, true),
         build_many_html_tags_16kb(),
+        build_empty_anchors_probe("empty_anchors_4kb", 285),
+        build_empty_anchors_probe("empty_anchors_8kb", 570),
+        build_empty_anchors_probe("empty_anchors_16kb", 1_140),
+        build_empty_anchors_probe("empty_anchors_32kb", 2_280),
+        build_sub_4k_wide_table_probe(),
         build_header_amp_table_16kb(),
     ];
 
@@ -287,4 +317,29 @@ fn main() {
             max
         );
     }
+
+    let wide_table_probe = build_sub_4k_wide_table_probe();
+    let wide_content = MessageContent::plain(&wide_table_probe.raw_markdown);
+    let wide_default_limits = ChannelLimits::default();
+    let wide_adapted = adapt_post_markdown(&wide_table_probe.raw_markdown);
+    let wide_rendered =
+        render_outbound_content(&wide_content, &wide_default_limits).expect("wide table falls back to raw");
+    assert_eq!(wide_rendered.text, wide_table_probe.raw_markdown);
+    assert!(wide_rendered.markdown.is_none());
+    let (wide_med, wide_p99, wide_min, wide_max) = measure_us(|| {
+        let rendered = render_outbound_content(black_box(&wide_content), black_box(&wide_default_limits))
+            .expect("wide table render");
+        black_box(rendered);
+    });
+    println!(
+        "wide_table_fallback=sub_4k_wide_table: raw_bytes={} raw_chars={} adapted_bytes={} adapted_chars={} fallback=true median={:.2}us  p99={:.2}us  min={:.2}us  max={:.2}us",
+        wide_table_probe.raw_markdown.len(),
+        wide_table_probe.raw_markdown.chars().count(),
+        wide_adapted.len(),
+        wide_adapted.chars().count(),
+        wide_med,
+        wide_p99,
+        wide_min,
+        wide_max
+    );
 }

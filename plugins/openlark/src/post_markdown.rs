@@ -43,6 +43,16 @@ const MIN_CODE_FENCE_BACKTICKS: usize = 3;
 /// avoid per-tag heap allocations during HTML scanning.
 const MAX_HTML_TAG_NAME_BYTES: usize = 16;
 
+/// Estimated bytes per significant top-level inline HTML op for initial scratch reservation.
+const INLINE_OPS_BYTES_PER_SLOT: usize = 6;
+const MIN_INLINE_OPS_HINT: usize = 16;
+const MAX_INLINE_OPS_HINT: usize = 4_096;
+
+/// Retention bounds for the thread-local [`HtmlScratch`] pool so adversarial outliers do not pin
+/// unbounded allocations across unrelated calls.
+const MAX_POOLED_SCRATCH_ELEMS: usize = 8_192;
+const MAX_POOLED_ARENA_BYTES: usize = 65_536;
+
 /// `pulldown-cmark` extensions enabled for Feishu post adaptation.
 ///
 /// Uses GFM tables, strikethrough, task lists, and GitHub-compatible footnotes (`ENABLE_FOOTNOTES`,
@@ -186,6 +196,103 @@ const KNOWN_HTML_TAGS: &[&str] = &[
     "wbr",
 ];
 
+const TAG_BUCKET_COUNT: usize = 26;
+const TAG_BUCKET_LINEAR_SCAN_LIMIT: usize = 8;
+
+const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn build_tag_buckets() -> [(u8, u8); TAG_BUCKET_COUNT] {
+    let mut buckets = [(0u8, 0u8); TAG_BUCKET_COUNT];
+    let mut letter = 0usize;
+    while letter < TAG_BUCKET_COUNT {
+        let ch = b'a' + (letter as u8);
+        let mut start = KNOWN_HTML_TAGS.len();
+        let mut end = 0usize;
+        let mut i = 0usize;
+        while i < KNOWN_HTML_TAGS.len() {
+            if KNOWN_HTML_TAGS[i].as_bytes()[0] == ch {
+                if start == KNOWN_HTML_TAGS.len() {
+                    start = i;
+                }
+                end = i + 1;
+            }
+            i += 1;
+        }
+        if start < KNOWN_HTML_TAGS.len() {
+            buckets[letter] = (start as u8, end as u8);
+        }
+        letter += 1;
+    }
+    buckets
+}
+
+const TAG_BUCKETS: [(u8, u8); TAG_BUCKET_COUNT] = build_tag_buckets();
+
+const fn build_tag_mask(targets: &[&str]) -> [bool; KNOWN_HTML_TAGS.len()] {
+    let mut flags = [false; KNOWN_HTML_TAGS.len()];
+    let mut i = 0usize;
+    while i < KNOWN_HTML_TAGS.len() {
+        let candidate = KNOWN_HTML_TAGS[i].as_bytes();
+        let mut j = 0usize;
+        while j < targets.len() {
+            if const_bytes_eq(candidate, targets[j].as_bytes()) {
+                flags[i] = true;
+                break;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    flags
+}
+
+const fn find_known_tag_idx(target: &str) -> u8 {
+    let target_bytes = target.as_bytes();
+    let mut i = 0usize;
+    while i < KNOWN_HTML_TAGS.len() {
+        if const_bytes_eq(KNOWN_HTML_TAGS[i].as_bytes(), target_bytes) {
+            return i as u8;
+        }
+        i += 1;
+    }
+    panic!("tag missing from KNOWN_HTML_TAGS");
+}
+
+#[inline]
+fn lookup_known_html_tag(lower_bytes: &[u8]) -> Option<u8> {
+    let first = *lower_bytes.first()?;
+    if !first.is_ascii_lowercase() {
+        return None;
+    }
+    let (start, end) = TAG_BUCKETS[usize::from(first - b'a')];
+    let slice = KNOWN_HTML_TAGS.get(usize::from(start)..usize::from(end))?;
+    if slice.is_empty() {
+        return None;
+    }
+    if slice.len() <= TAG_BUCKET_LINEAR_SCAN_LIMIT {
+        for (rel, tag) in slice.iter().enumerate() {
+            if tag.as_bytes() == lower_bytes {
+                return Some(start + rel as u8);
+            }
+        }
+        None
+    } else {
+        slice.binary_search_by(|tag| tag.as_bytes().cmp(lower_bytes)).ok().map(|rel| start + rel as u8)
+    }
+}
+
 /// Sorted HTML void elements (no closing tag exists in HTML). Only `br`, `hr`, and attributed
 /// `img` are rewritten; other void names (`link`, `source`, `input`, etc.) stay verbatim so
 /// technical placeholders are not silently stripped.
@@ -193,6 +300,8 @@ const VOID_HTML_TAGS: &[&str] = &[
     "area", "base", "basefont", "br", "col", "embed", "frame", "hr", "img", "input", "link", "meta", "param", "source",
     "track", "wbr",
 ];
+
+const IS_VOID_TAG: [bool; KNOWN_HTML_TAGS.len()] = build_tag_mask(VOID_HTML_TAGS);
 
 /// Sorted block-level HTML tags whose adjacent boundaries insert a line break when stripped on
 /// the same source line so sibling blocks (`<div>A</div><div>B</div>`) never glue together.
@@ -235,6 +344,16 @@ const BLOCK_SEP_HTML_TAGS: &[&str] = &[
     "tr",
     "ul",
 ];
+
+const IS_BLOCK_SEP_TAG: [bool; KNOWN_HTML_TAGS.len()] = build_tag_mask(BLOCK_SEP_HTML_TAGS);
+
+const ANCHOR_TAG_IDX: u8 = find_known_tag_idx("a");
+const ABBR_TAG_IDX: u8 = find_known_tag_idx("abbr");
+const BR_TAG_IDX: u8 = find_known_tag_idx("br");
+const HR_TAG_IDX: u8 = find_known_tag_idx("hr");
+const IMG_TAG_IDX: u8 = find_known_tag_idx("img");
+const TD_TAG_IDX: u8 = find_known_tag_idx("td");
+const TH_TAG_IDX: u8 = find_known_tag_idx("th");
 
 /// Counters of structural rewrites performed during a single [`adapt_post_markdown_with_stats`]
 /// pass, used for telemetry and deciding whether plain-paragraph payloads must be promoted to
@@ -317,8 +436,6 @@ pub fn adapt_post_markdown_with_stats(input: &str) -> (Cow<'_, str>, AdaptStats)
     let mut cell_spans: Vec<Range<usize>> = Vec::new();
     let mut scratch = String::new();
     let mut prefix_scratch = String::new();
-    let mut html_block_tokens: Vec<HtmlBlockToken> = Vec::new();
-    let mut html_block_actions: Vec<BlockHtmlAction> = Vec::new();
     let mut pending_event: Option<(Event<'_>, Range<usize>)> = None;
     let mut in_link_depth = 0usize;
 
@@ -418,70 +535,53 @@ pub fn adapt_post_markdown_with_stats(input: &str) -> (Cow<'_, str>, AdaptStats)
                 containers.footnote = containers.footnote.saturating_sub(1);
             }
             Event::Start(Tag::HtmlBlock) => {
-                let kept = rewrite_html_block(
-                    input,
-                    range,
-                    &mut iter,
-                    &mut out,
-                    &mut cursor,
-                    containers,
-                    &mut stats,
-                    &mut scratch,
-                    &mut prefix_scratch,
-                    &mut html_block_tokens,
-                    &mut html_block_actions,
-                );
+                let kept = with_html_scratch(|html| {
+                    rewrite_html_block(
+                        input,
+                        range,
+                        &mut iter,
+                        &mut out,
+                        &mut cursor,
+                        containers,
+                        &mut stats,
+                        &mut scratch,
+                        &mut prefix_scratch,
+                        html,
+                    )
+                });
                 if let Some(has_output) = kept {
                     trailing_removed = !has_output;
                 } else {
                     trailing_removed = false;
                 }
             }
-            Event::InlineHtml(raw) => {
-                if let Some((_, true)) = classify_standalone_or_open_inline_html(input, &raw, range.start) {
-                    let mut chunk = vec![(Event::InlineHtml(raw), range)];
-                    pending_event = collect_top_level_inline_chunk(&mut iter, &mut chunk);
-                    let mut actions = resolve_inline_html_actions(input, &chunk, in_link_depth > 0);
-                    let mut chunk_iter = chunk.into_iter().enumerate();
-                    while let Some((cur_idx, (cev, crange))) = chunk_iter.next() {
-                        match cev {
-                            Event::InlineHtml(craw) => {
-                                let act = std::mem::replace(&mut actions[cur_idx], InlineHtmlAction::Preserve);
-                                apply_top_level_inline_html(
-                                    &craw,
-                                    crange,
-                                    act,
-                                    &mut out,
-                                    input,
-                                    &mut cursor,
-                                    containers,
-                                    &mut stats,
-                                    &mut prefix_scratch,
-                                    &mut trailing_removed,
-                                    in_link_depth > 0,
-                                );
-                            }
-                            other => {
-                                handle_top_level_non_html_inline_event(
-                                    other,
-                                    crange,
-                                    &mut chunk_iter,
-                                    input,
-                                    &mut out,
-                                    &mut cursor,
-                                    &mut stats,
-                                    &mut scratch,
-                                    &mut in_link_depth,
-                                    &mut trailing_removed,
-                                );
-                            }
-                        }
-                    }
-                } else if let Some((act, false)) = classify_standalone_or_open_inline_html(input, &raw, range.start) {
+            Event::InlineHtml(raw) => match classify_standalone_or_open_inline_html(input, &raw, range.start) {
+                Some(InlineHtmlStart::PairableOpen(open_known_idx)) => {
+                    pending_event = with_html_scratch(|html| {
+                        process_top_inline_html_chunk(
+                            input,
+                            &raw,
+                            range,
+                            open_known_idx,
+                            &mut iter,
+                            &mut out,
+                            &mut cursor,
+                            containers,
+                            &mut stats,
+                            &mut scratch,
+                            &mut prefix_scratch,
+                            &mut in_link_depth,
+                            &mut trailing_removed,
+                            html,
+                        )
+                    });
+                }
+                Some(InlineHtmlStart::Standalone(act)) => {
                     apply_top_level_inline_html(
                         &raw,
                         range,
                         act,
+                        None,
                         &mut out,
                         input,
                         &mut cursor,
@@ -489,12 +589,13 @@ pub fn adapt_post_markdown_with_stats(input: &str) -> (Cow<'_, str>, AdaptStats)
                         &mut stats,
                         &mut prefix_scratch,
                         &mut trailing_removed,
-                        in_link_depth > 0,
+                        &mut in_link_depth,
                     );
-                } else {
+                }
+                None => {
                     trailing_removed = false;
                 }
-            }
+            },
             Event::Start(Tag::Link { link_type: LinkType::Email, dest_url, .. }) => {
                 trailing_removed = false;
                 rewrite_email_autolink(range, &dest_url, &mut iter, &mut out, input, &mut cursor, &mut stats);
@@ -578,8 +679,8 @@ const FOOTNOTE_CODE_INDENT_COLUMNS: usize = FOOTNOTE_CONTINUATION_COLUMNS * 2;
 
 /// If a footnote definition starts on a new indented line (`[^1]:\n    body`), collapses that
 /// line break + horizontal indent to a single space so `[1]` and `body` stay on the same line,
-/// except when the next line begins a blockquote, list item, or indented code block. Also inserts
-/// a space when `[^1]:body` omitted whitespace after the colon.
+/// except when the next line begins a blockquote, list item, fenced code block, or indented code
+/// block. Also inserts a space when `[^1]:body` omitted whitespace after the colon.
 fn collapse_footnote_break(input: &str, buf: &mut String, marker_end: usize, def_end: usize) -> usize {
     let tail = &input[marker_end..def_end];
     if !tail.starts_with([' ', '\t', '\r', '\n']) && marker_end < def_end {
@@ -627,15 +728,26 @@ fn collapse_footnote_break(input: &str, buf: &mut String, marker_end: usize, def
 }
 
 fn starts_with_block_marker(slice: &str) -> bool {
-    let bytes = slice.as_bytes();
-    if bytes.first() == Some(&b'>') {
+    let first_line_end = slice.find(['\n', '\r']).unwrap_or(slice.len());
+    let first_line = &slice.as_bytes()[..first_line_end];
+    if first_line.first() == Some(&b'>') {
         return true;
     }
-    if matches!(bytes.first(), Some(b'-' | b'+' | b'*')) && matches!(bytes.get(1), Some(b' ' | b'\t')) {
+    if matches!(first_line.first(), Some(b'-' | b'+' | b'*')) && matches!(first_line.get(1), Some(b' ' | b'\t')) {
         return true;
     }
-    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    digits > 0 && matches!(bytes.get(digits), Some(b'.' | b')')) && matches!(bytes.get(digits + 1), Some(b' ' | b'\t'))
+    let backticks = first_line.iter().take_while(|&&b| b == b'`').count();
+    if backticks >= MIN_CODE_FENCE_BACKTICKS && !first_line[backticks..].contains(&b'`') {
+        return true;
+    }
+    let tildes = first_line.iter().take_while(|&&b| b == b'~').count();
+    if tildes >= MIN_CODE_FENCE_BACKTICKS {
+        return true;
+    }
+    let digits = first_line.iter().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0
+        && matches!(first_line.get(digits), Some(b'.' | b')'))
+        && matches!(first_line.get(digits + 1), Some(b' ' | b'\t'))
 }
 
 fn trailing_eol(slice: &str) -> &'static str {
@@ -1121,13 +1233,14 @@ fn render_inline_events_inner<'a, I>(
     match_any_heading: bool,
     inside_link_label: bool,
     stats: &mut AdaptStats,
-    resolved_html: Option<&[(usize, InlineHtmlAction)]>,
+    resolved_html: Option<(&[(usize, InlineHtmlAction)], &EmitArena)>,
 ) -> (usize, usize)
 where
     I: Iterator<Item = (Event<'a>, Range<usize>)>,
 {
     let mut prev_end = parent_start;
     let mut alt_scratch = String::new();
+    let mut html_link_depth = 0usize;
 
     while let Some((ev, range)) = iter.next() {
         match ev {
@@ -1208,7 +1321,7 @@ where
                     prev_end = prev_end.max(range.end);
                 }
                 _ => {
-                    if inside_link_label {
+                    if inside_link_label || html_link_depth > 0 {
                         let (_, nested_end) = render_inline_events_inner(
                             input,
                             iter,
@@ -1259,7 +1372,12 @@ where
                 stats.images += 1;
                 alt_scratch.clear();
                 collect_image_alt(iter, &mut alt_scratch);
-                format_degraded_image(dst, trim_ascii_horiz(&alt_scratch), &dest_url, inside_link_label);
+                format_degraded_image(
+                    dst,
+                    trim_ascii_horiz(&alt_scratch),
+                    &dest_url,
+                    inside_link_label || html_link_depth > 0,
+                );
                 prev_end = prev_end.max(range.end);
             }
             Event::FootnoteReference(label) => {
@@ -1275,59 +1393,83 @@ where
                 prev_end = prev_end.max(range.end);
             }
             Event::InlineHtml(raw) => {
-                if let Some(table) = resolved_html {
+                if let Some((table, arena)) = resolved_html {
                     let act = lookup_resolved_inline_action(table, range.start);
-                    apply_inline_html_to_string(&raw, act, dst, stats, inside_link_label);
-                    prev_end = prev_end.max(range.end);
-                } else if let Some((_, true)) = classify_standalone_or_open_inline_html(input, &raw, range.start) {
-                    let mut tail = vec![(Event::InlineHtml(raw), range)];
-                    let mut depth = 1usize;
-                    for (ev_tail, range_tail) in iter {
-                        let is_stop = match &ev_tail {
-                            Event::Start(_) => {
-                                depth += 1;
-                                false
-                            }
-                            Event::End(end) => {
-                                depth = depth.saturating_sub(1);
-                                depth == 0
-                                    && ((match_any_heading && matches!(end, TagEnd::Heading(_))) || *end == stop_tag)
-                            }
-                            _ => false,
-                        };
-                        tail.push((ev_tail, range_tail));
-                        if is_stop {
-                            break;
-                        }
-                    }
-                    let actions = resolve_inline_html_actions(input, &tail, inside_link_label);
-                    let resolved: Vec<(usize, InlineHtmlAction)> = tail
-                        .iter()
-                        .zip(actions)
-                        .filter_map(|((ev_tail, range_tail), act)| {
-                            matches!(ev_tail, Event::InlineHtml(_)).then_some((range_tail.start, act))
-                        })
-                        .collect();
-                    let mut tail_iter = tail.into_iter();
-                    return render_inline_events_inner(
-                        input,
-                        &mut tail_iter,
+                    apply_inline_html_to_string(
+                        &raw,
+                        act,
+                        Some(arena),
                         dst,
-                        mode,
-                        strip_strong,
-                        prev_end,
-                        stop_tag,
-                        match_any_heading,
-                        inside_link_label,
                         stats,
-                        Some(&resolved),
+                        inside_link_label,
+                        &mut html_link_depth,
                     );
-                } else if let Some((act, false)) = classify_standalone_or_open_inline_html(input, &raw, range.start) {
-                    apply_inline_html_to_string(&raw, act, dst, stats, inside_link_label);
                     prev_end = prev_end.max(range.end);
                 } else {
-                    dst.push_str(&raw);
-                    prev_end = prev_end.max(range.end);
+                    match classify_standalone_or_open_inline_html(input, &raw, range.start) {
+                        Some(InlineHtmlStart::PairableOpen(_)) => {
+                            let mut tail = vec![(Event::InlineHtml(raw), range)];
+                            let mut depth = 1usize;
+                            for (ev_tail, range_tail) in iter {
+                                let is_stop = match &ev_tail {
+                                    Event::Start(_) => {
+                                        depth += 1;
+                                        false
+                                    }
+                                    Event::End(end) => {
+                                        depth = depth.saturating_sub(1);
+                                        depth == 0
+                                            && ((match_any_heading && matches!(end, TagEnd::Heading(_)))
+                                                || *end == stop_tag)
+                                    }
+                                    _ => false,
+                                };
+                                tail.push((ev_tail, range_tail));
+                                if is_stop {
+                                    break;
+                                }
+                            }
+                            let mut local_scratch = HtmlScratch::default();
+                            resolve_inline_html_actions(input, &tail, inside_link_label, &mut local_scratch);
+                            let resolved: Vec<(usize, InlineHtmlAction)> = tail
+                                .iter()
+                                .zip(local_scratch.actions.iter().copied())
+                                .filter_map(|((ev_tail, range_tail), act)| {
+                                    matches!(ev_tail, Event::InlineHtml(_)).then_some((range_tail.start, act))
+                                })
+                                .collect();
+                            let mut tail_iter = tail.into_iter();
+                            return render_inline_events_inner(
+                                input,
+                                &mut tail_iter,
+                                dst,
+                                mode,
+                                strip_strong,
+                                prev_end,
+                                stop_tag,
+                                match_any_heading,
+                                inside_link_label,
+                                stats,
+                                Some((&resolved, &local_scratch.arena)),
+                            );
+                        }
+                        Some(InlineHtmlStart::Standalone(act)) => {
+                            apply_inline_html_to_string(
+                                &raw,
+                                act,
+                                None,
+                                dst,
+                                stats,
+                                inside_link_label,
+                                &mut html_link_depth,
+                            );
+                            prev_end = prev_end.max(range.end);
+                        }
+                        None => {
+                            dst.push_str(&raw);
+                            prev_end = prev_end.max(range.end);
+                        }
+                    }
                 }
             }
             Event::Start(_) | Event::End(_) => {}
@@ -1380,6 +1522,25 @@ where
     }
 }
 
+fn write_md_link_dest(dst: &mut String, url: &str) {
+    let needs_angles = url.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'(' | b')' | b'<' | b'>'));
+    if !needs_angles {
+        dst.push_str(url);
+        return;
+    }
+    dst.push('<');
+    for ch in url.chars() {
+        match ch {
+            '<' => dst.push_str("%3C"),
+            '>' => dst.push_str("%3E"),
+            '\r' => dst.push_str("%0D"),
+            '\n' => dst.push_str("%0A"),
+            _ => dst.push(ch),
+        }
+    }
+    dst.push('>');
+}
+
 fn format_degraded_image(dst: &mut String, alt: &str, dest_url: &str, inside_link_label: bool) {
     let url = dest_url.trim();
     let is_http = url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
@@ -1394,7 +1555,7 @@ fn format_degraded_image(dst: &mut String, alt: &str, dest_url: &str, inside_lin
             dst.push('[');
             dst.push_str(alt);
             dst.push_str("](");
-            dst.push_str(url);
+            write_md_link_dest(dst, url);
             dst.push(')');
         } else {
             dst.push_str(url);
@@ -1413,14 +1574,79 @@ fn format_degraded_image(dst: &mut String, alt: &str, dest_url: &str, inside_lin
 
 const _: () = assert!(KNOWN_HTML_TAGS.len() <= u8::MAX as usize);
 
-#[derive(Clone, PartialEq, Eq)]
+const NONE_U32: u32 = u32::MAX;
+
+#[derive(Default)]
+struct EmitArena {
+    buf: String,
+    spans: Vec<(u32, u32)>,
+}
+
+impl EmitArena {
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.spans.clear();
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        self.clear();
+        if self.buf.capacity() > MAX_POOLED_ARENA_BYTES {
+            self.buf.shrink_to(MAX_POOLED_ARENA_BYTES);
+        }
+        if self.spans.capacity() > MAX_POOLED_SCRATCH_ELEMS {
+            self.spans.shrink_to(MAX_POOLED_SCRATCH_ELEMS);
+        }
+    }
+
+    fn push_str(&mut self, s: &str) -> u32 {
+        let start = u32::try_from(self.buf.len()).expect("emit arena fits in u32");
+        self.buf.push_str(s);
+        let end = u32::try_from(self.buf.len()).expect("emit arena fits in u32");
+        let id = u32::try_from(self.spans.len()).expect("emit span count fits in u32");
+        self.spans.push((start, end));
+        id
+    }
+
+    fn push_fmt_paren(&mut self, text: &str) -> u32 {
+        let start = u32::try_from(self.buf.len()).expect("emit arena fits in u32");
+        self.buf.push_str(" (");
+        self.buf.push_str(text);
+        self.buf.push(')');
+        let end = u32::try_from(self.buf.len()).expect("emit arena fits in u32");
+        let id = u32::try_from(self.spans.len()).expect("emit span count fits in u32");
+        self.spans.push((start, end));
+        id
+    }
+
+    fn push_md_link_close(&mut self, url: &str) -> u32 {
+        let start = u32::try_from(self.buf.len()).expect("emit arena fits in u32");
+        self.buf.push_str("](");
+        write_md_link_dest(&mut self.buf, url);
+        self.buf.push(')');
+        let end = u32::try_from(self.buf.len()).expect("emit arena fits in u32");
+        let id = u32::try_from(self.spans.len()).expect("emit span count fits in u32");
+        self.spans.push((start, end));
+        id
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> &str {
+        let (start, end) = self.spans[id as usize];
+        &self.buf[start as usize..end as usize]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum InlineHtmlAction {
     Preserve,
     Strip,
     LineBreak,
     Rule,
     Image,
-    Emit(String),
+    ImageInLink,
+    OpenAnchorBracket,
+    CloseAnchorDest(u32),
+    Emit(u32),
 }
 
 enum ClassifiedHtmlUrl<'a> {
@@ -1460,14 +1686,19 @@ struct ParsedHtmlTag<'a> {
 
 impl<'a> ParsedHtmlTag<'a> {
     #[inline]
-    fn name(&self) -> &'static str {
-        KNOWN_HTML_TAGS[usize::from(self.known_idx)]
-    }
-
-    #[inline]
     fn is_void(&self) -> bool {
-        VOID_HTML_TAGS.binary_search(&self.name()).is_ok()
+        IS_VOID_TAG[usize::from(self.known_idx)]
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttrScanState {
+    Space,
+    NameOrBeforeEq,
+    AfterEq,
+    UnquotedVal,
+    Quoted(u8),
+    AfterCloseQuote,
 }
 
 #[inline]
@@ -1488,8 +1719,34 @@ fn is_likely_generic_open(tag: &ParsedHtmlTag<'_>, source: &str, byte_idx: usize
         && preceded_by_ascii_ident(source, byte_idx)
 }
 
+#[inline]
+fn is_exact_input_slice(input: &str, range: &Range<usize>, raw: &str) -> bool {
+    let Some(sub) = input.as_bytes().get(range.clone()) else {
+        return false;
+    };
+    let raw_bytes = raw.as_bytes();
+    sub.len() == raw_bytes.len() && (std::ptr::eq(sub.as_ptr(), raw_bytes.as_ptr()) || sub == raw_bytes)
+}
+
+#[inline]
+fn trim_html_raw(raw: &str) -> &str {
+    if raw.starts_with('<') && raw.ends_with('>') { raw } else { raw.trim() }
+}
+
+#[inline]
+fn match_known_tag(name_bytes: &[u8], last_known_idx: u8) -> Option<u8> {
+    if last_known_idx != u8::MAX && KNOWN_HTML_TAGS[usize::from(last_known_idx)].as_bytes() == name_bytes {
+        return Some(last_known_idx);
+    }
+    lookup_known_html_tag(name_bytes)
+}
+
+#[inline]
 fn parse_html_tag(raw: &str) -> Option<ParsedHtmlTag<'_>> {
-    let trimmed = raw.trim();
+    parse_html_tag_with_hint(trim_html_raw(raw), u8::MAX)
+}
+
+fn parse_html_tag_with_hint(trimmed: &str, last_known_idx: u8) -> Option<ParsedHtmlTag<'_>> {
     let bytes = trimmed.as_bytes();
     if bytes.len() < 3 || bytes[0] != b'<' || bytes[bytes.len() - 1] != b'>' {
         return None;
@@ -1502,7 +1759,7 @@ fn parse_html_tag(raw: &str) -> Option<ParsedHtmlTag<'_>> {
     if i >= bytes.len() || !bytes[i].is_ascii_alphabetic() {
         return None;
     }
-    let mut name_buf = [0u8; MAX_HTML_TAG_NAME_BYTES];
+    let name_start = i;
     let mut name_len = 0usize;
     let mut has_uppercase = false;
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
@@ -1510,64 +1767,94 @@ fn parse_html_tag(raw: &str) -> Option<ParsedHtmlTag<'_>> {
             return None;
         }
         has_uppercase |= bytes[i].is_ascii_uppercase();
-        name_buf[name_len] = bytes[i].to_ascii_lowercase();
         name_len += 1;
         i += 1;
     }
     if i >= bytes.len() || !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
         return None;
     }
-    let name = std::str::from_utf8(&name_buf[..name_len]).ok()?;
-    let known_idx = KNOWN_HTML_TAGS.binary_search(&name).ok()?;
+    let known_idx = if !has_uppercase {
+        match_known_tag(&bytes[name_start..i], last_known_idx)?
+    } else {
+        let mut name_buf = [0u8; MAX_HTML_TAG_NAME_BYTES];
+        for (dst, &src) in name_buf[..name_len].iter_mut().zip(&bytes[name_start..i]) {
+            *dst = src.to_ascii_lowercase();
+        }
+        match_known_tag(&name_buf[..name_len], last_known_idx)?
+    };
+
+    if bytes[i] == b'>' && i + 1 == bytes.len() {
+        return Some(ParsedHtmlTag {
+            known_idx,
+            is_closing,
+            self_closing: false,
+            has_uppercase,
+            has_attrs: false,
+            raw: trimmed,
+        });
+    }
+
     let attr_bytes = &bytes[i..bytes.len() - 1];
-    let mut self_closing = false;
-    let mut has_attrs = false;
-    let mut quote: Option<u8> = None;
-    let mut last_unquoted_non_ws: Option<usize> = None;
+    let mut state = AttrScanState::Space;
+    let mut last_non_ws_idx: Option<usize> = None;
+    let mut last_non_ws_was_unquoted_val = false;
     for (idx, &b) in attr_bytes.iter().enumerate() {
-        match quote {
-            Some(q) => {
+        match state {
+            AttrScanState::Quoted(q) => {
                 if b == q {
-                    quote = None;
+                    state = AttrScanState::AfterCloseQuote;
                 }
-                last_unquoted_non_ws = Some(idx);
+                last_non_ws_idx = Some(idx);
+                last_non_ws_was_unquoted_val = false;
             }
-            None => {
-                if b == b'"' || b == b'\'' {
-                    quote = Some(b);
-                    last_unquoted_non_ws = Some(idx);
-                } else if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                    last_unquoted_non_ws = Some(idx);
+            AttrScanState::Space
+            | AttrScanState::NameOrBeforeEq
+            | AttrScanState::AfterEq
+            | AttrScanState::UnquotedVal
+            | AttrScanState::AfterCloseQuote => {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    state = AttrScanState::Space;
+                } else if b == b'"' || b == b'\'' {
+                    state = AttrScanState::Quoted(b);
+                    last_non_ws_idx = Some(idx);
+                    last_non_ws_was_unquoted_val = false;
+                } else {
+                    match state {
+                        AttrScanState::AfterEq | AttrScanState::UnquotedVal => {
+                            state = AttrScanState::UnquotedVal;
+                            last_non_ws_was_unquoted_val = true;
+                        }
+                        AttrScanState::Space | AttrScanState::NameOrBeforeEq | AttrScanState::AfterCloseQuote => {
+                            state = if b == b'=' { AttrScanState::AfterEq } else { AttrScanState::NameOrBeforeEq };
+                            last_non_ws_was_unquoted_val = false;
+                        }
+                        AttrScanState::Quoted(_) => {}
+                    }
+                    last_non_ws_idx = Some(idx);
                 }
             }
         }
     }
-    let effective_end = if quote.is_none()
-        && let Some(last_idx) = last_unquoted_non_ws
+
+    let mut self_closing = false;
+    let is_void = IS_VOID_TAG[usize::from(known_idx)];
+    let effective_end = if !matches!(state, AttrScanState::Quoted(_))
+        && let Some(last_idx) = last_non_ws_idx
         && attr_bytes[last_idx] == b'/'
-        && (last_idx == 0 || matches!(attr_bytes[last_idx - 1], b' ' | b'\t' | b'\r' | b'\n'))
+        && (is_void || !last_non_ws_was_unquoted_val)
     {
         self_closing = true;
         last_idx
     } else {
         attr_bytes.len()
     };
-    if attr_bytes[..effective_end].iter().any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
-        has_attrs = true;
-    }
+    let has_attrs = attr_bytes[..effective_end].iter().any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
 
-    Some(ParsedHtmlTag {
-        known_idx: u8::try_from(known_idx).ok()?,
-        is_closing,
-        self_closing,
-        has_uppercase,
-        has_attrs,
-        raw: trimmed,
-    })
+    Some(ParsedHtmlTag { known_idx, is_closing, self_closing, has_uppercase, has_attrs, raw: trimmed })
 }
 
-fn extract_html_attr<'a>(tag_raw: &'a str, target_name: &str) -> Option<&'a str> {
-    let trimmed = tag_raw.trim();
+fn extract_html_attr<'a>(tag_raw: &'a str, target_name: &str, is_void_tag: bool) -> Option<&'a str> {
+    let trimmed = if tag_raw.starts_with('<') && tag_raw.ends_with('>') { tag_raw } else { tag_raw.trim() };
     let bytes = trimmed.as_bytes();
     if bytes.len() < 3 || bytes[0] != b'<' || bytes[bytes.len() - 1] != b'>' {
         return None;
@@ -1618,7 +1905,18 @@ fn extract_html_attr<'a>(tag_raw: &'a str, target_name: &str) -> Option<&'a str>
                 while ve < body.len() && !matches!(body[ve], b' ' | b'\t' | b'\r' | b'\n') {
                     ve += 1;
                 }
-                (vs, ve, ve)
+                let ni = ve;
+                // Trim XHTML `/>` suffix on unquoted void-element attributes (e.g. `<img src=https://a.png/>`)
+                // while preserving intentional slashes on non-void elements like `<a href=https://dir/>`.
+                if is_void_tag
+                    && ve == body.len()
+                    && ve > vs
+                    && body[ve - 1] == b'/'
+                    && !trimmed[vs..ve].ends_with("://")
+                {
+                    ve -= 1;
+                }
+                (vs, ve, ni)
             };
             i = next_i;
             if attr_name.eq_ignore_ascii_case(target_name) {
@@ -1630,16 +1928,17 @@ fn extract_html_attr<'a>(tag_raw: &'a str, target_name: &str) -> Option<&'a str>
 }
 
 fn has_img_payload(tag_raw: &str) -> bool {
-    extract_html_attr(tag_raw, "src").is_some_and(|s| !trim_ascii_horiz(s).is_empty())
-        || extract_html_attr(tag_raw, "alt").is_some_and(|s| !trim_ascii_horiz(s).is_empty())
+    extract_html_attr(tag_raw, "src", true).is_some_and(|s| !trim_ascii_horiz(s).is_empty())
+        || extract_html_attr(tag_raw, "alt", true).is_some_and(|s| !trim_ascii_horiz(s).is_empty())
 }
 
 fn emit_html_image(dst: &mut String, tag_raw: &str, inside_link_label: bool) {
-    let alt = extract_html_attr(tag_raw, "alt").map_or("", trim_ascii_horiz);
-    let safe_src = match extract_html_attr(tag_raw, "src").map_or(ClassifiedHtmlUrl::UnsafeOrEmpty, classify_html_url) {
-        ClassifiedHtmlUrl::ExternalHttp(u) | ClassifiedHtmlUrl::SafeOther(u) => u,
-        ClassifiedHtmlUrl::UnsafeOrEmpty => "",
-    };
+    let alt = extract_html_attr(tag_raw, "alt", true).map_or("", trim_ascii_horiz);
+    let safe_src =
+        match extract_html_attr(tag_raw, "src", true).map_or(ClassifiedHtmlUrl::UnsafeOrEmpty, classify_html_url) {
+            ClassifiedHtmlUrl::ExternalHttp(u) | ClassifiedHtmlUrl::SafeOther(u) => u,
+            ClassifiedHtmlUrl::UnsafeOrEmpty => "",
+        };
     format_degraded_image(dst, alt, safe_src, inside_link_label);
 }
 
@@ -1648,50 +1947,243 @@ fn classify_standalone_html_tag(tag: &ParsedHtmlTag<'_>) -> Option<InlineHtmlAct
     if tag.is_closing || !tag.is_void() {
         return None;
     }
-    match tag.name() {
-        "br" => Some(InlineHtmlAction::LineBreak),
-        "hr" => Some(InlineHtmlAction::Rule),
-        "img" if has_img_payload(tag.raw) => Some(InlineHtmlAction::Image),
+    match tag.known_idx {
+        BR_TAG_IDX => Some(InlineHtmlAction::LineBreak),
+        HR_TAG_IDX => Some(InlineHtmlAction::Rule),
+        IMG_TAG_IDX if has_img_payload(tag.raw) => Some(InlineHtmlAction::Image),
         _ => None,
     }
 }
 
-fn classify_standalone_or_open_inline_html(input: &str, raw: &str, start: usize) -> Option<(InlineHtmlAction, bool)> {
+#[derive(Clone, Copy)]
+enum InlineHtmlStart {
+    Standalone(InlineHtmlAction),
+    PairableOpen(u8),
+}
+
+fn classify_standalone_or_open_inline_html(input: &str, raw: &str, start: usize) -> Option<InlineHtmlStart> {
     let trimmed = raw.trim();
     if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
-        return Some((InlineHtmlAction::Strip, false));
+        return Some(InlineHtmlStart::Standalone(InlineHtmlAction::Strip));
     }
     let parsed = parse_html_tag(raw)?;
     if parsed.is_void() {
-        return classify_standalone_html_tag(&parsed).map(|act| (act, false));
+        return classify_standalone_html_tag(&parsed).map(InlineHtmlStart::Standalone);
     }
     if parsed.is_closing || parsed.self_closing || is_likely_generic_open(&parsed, input, start) {
         return None;
     }
-    Some((InlineHtmlAction::Preserve, true))
+    Some(InlineHtmlStart::PairableOpen(parsed.known_idx))
 }
 
+const OP_FLAG_VISIBLE_BEFORE: u8 = 1 << 0;
+const OP_FLAG_ANY_TEXT_BEFORE: u8 = 1 << 1;
+
+#[derive(Clone, Copy)]
+enum TopInlineKind {
+    HtmlSlice,
+    HtmlArena(u32),
+    TaskMarker(bool),
+    FootnoteRef(u32),
+    EmailAutolink(u32),
+    LinkStart,
+    LinkEnd,
+    MdImage(u32),
+}
+
+#[derive(Clone, Copy)]
+struct TopInlineOp {
+    start: u32,
+    end: u32,
+    kind: TopInlineKind,
+    flags: u8,
+}
+
+impl TopInlineOp {
+    #[inline]
+    fn new(range: Range<usize>, kind: TopInlineKind, visible_before: bool, any_text_before: bool) -> Self {
+        let mut flags = 0u8;
+        if visible_before {
+            flags |= OP_FLAG_VISIBLE_BEFORE;
+        }
+        if any_text_before {
+            flags |= OP_FLAG_ANY_TEXT_BEFORE;
+        }
+        Self {
+            start: u32::try_from(range.start).expect("byte offset fits in u32"),
+            end: u32::try_from(range.end).expect("byte offset fits in u32"),
+            kind,
+            flags,
+        }
+    }
+
+    #[inline]
+    const fn range(self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
+
+    #[inline]
+    const fn visible_before(self) -> bool {
+        (self.flags & OP_FLAG_VISIBLE_BEFORE) != 0
+    }
+
+    #[inline]
+    const fn any_text_before(self) -> bool {
+        (self.flags & OP_FLAG_ANY_TEXT_BEFORE) != 0
+    }
+}
+
+#[inline]
+fn top_op_html<'a>(op: TopInlineOp, input: &'a str, raw_arena: &'a EmitArena) -> &'a str {
+    match op.kind {
+        TopInlineKind::HtmlSlice => &input[op.range()],
+        TopInlineKind::HtmlArena(id) => raw_arena.get(id),
+        _ => "",
+    }
+}
+
+const CAND_FLAG_CLOSING: u8 = 1 << 0;
+const CAND_FLAG_PAIRABLE_OPEN: u8 = 1 << 1;
+
+#[derive(Clone, Copy)]
 struct PairCandidate {
-    token_idx: usize,
+    token_idx: u32,
     known_idx: u8,
-    is_closing: bool,
-    is_pairable_open: bool,
+    flags: u8,
+}
+
+impl PairCandidate {
+    #[inline]
+    const fn new(token_idx: u32, known_idx: u8, is_closing: bool, is_pairable_open: bool) -> Self {
+        let mut flags = 0u8;
+        if is_closing {
+            flags |= CAND_FLAG_CLOSING;
+        }
+        if is_pairable_open {
+            flags |= CAND_FLAG_PAIRABLE_OPEN;
+        }
+        Self { token_idx, known_idx, flags }
+    }
+
+    #[inline]
+    const fn is_closing(self) -> bool {
+        (self.flags & CAND_FLAG_CLOSING) != 0
+    }
+
+    #[inline]
+    const fn is_pairable_open(self) -> bool {
+        (self.flags & CAND_FLAG_PAIRABLE_OPEN) != 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AnchorFrame {
+    open_idx: u32,
+    close_idx: u32,
+    is_http: bool,
+    inside_link_label: bool,
+    has_label: bool,
+}
+
+#[inline]
+fn cap_pooled_vec<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > MAX_POOLED_SCRATCH_ELEMS {
+        v.shrink_to(MAX_POOLED_SCRATCH_ELEMS);
+    }
+}
+
+#[derive(Default)]
+struct HtmlScratch {
+    ops: Vec<TopInlineOp>,
+    actions: Vec<InlineHtmlAction>,
+    block_tokens: Vec<HtmlBlockToken>,
+    block_actions: Vec<BlockHtmlAction>,
+    candidates: Vec<PairCandidate>,
+    matched_close_for: Vec<u32>,
+    open_stack: Vec<(u32, u8)>,
+    anchor_close_of: Vec<u32>,
+    anchor_stack: Vec<AnchorFrame>,
+    link_is_real: Vec<bool>,
+    raw_arena: EmitArena,
+    arena: EmitArena,
+}
+
+impl HtmlScratch {
+    fn clear_for_top_inline(&mut self) {
+        self.ops.clear();
+        self.actions.clear();
+        self.candidates.clear();
+        self.raw_arena.clear();
+        self.arena.clear();
+    }
+
+    fn clear_for_inline_chunk(&mut self) {
+        self.actions.clear();
+        self.candidates.clear();
+        self.arena.clear();
+    }
+
+    fn clear_for_html_block(&mut self) {
+        self.block_tokens.clear();
+        self.block_actions.clear();
+        self.candidates.clear();
+        self.arena.clear();
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        cap_pooled_vec(&mut self.ops);
+        cap_pooled_vec(&mut self.actions);
+        cap_pooled_vec(&mut self.block_tokens);
+        cap_pooled_vec(&mut self.block_actions);
+        cap_pooled_vec(&mut self.candidates);
+        cap_pooled_vec(&mut self.matched_close_for);
+        cap_pooled_vec(&mut self.open_stack);
+        cap_pooled_vec(&mut self.anchor_close_of);
+        cap_pooled_vec(&mut self.anchor_stack);
+        cap_pooled_vec(&mut self.link_is_real);
+        self.raw_arena.shrink_if_oversized();
+        self.arena.shrink_if_oversized();
+    }
+}
+
+std::thread_local! {
+    static HTML_SCRATCH: std::cell::RefCell<HtmlScratch> = std::cell::RefCell::new(HtmlScratch::default());
+}
+
+#[inline]
+fn with_html_scratch<R>(f: impl FnOnce(&mut HtmlScratch) -> R) -> R {
+    HTML_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let res = f(&mut guard);
+            guard.shrink_if_oversized();
+            res
+        } else {
+            let mut fallback = HtmlScratch::default();
+            f(&mut fallback)
+        }
+    })
 }
 
 /// Matches non-void open/close HTML tags in strictly O(m) amortized time using per-tag open
 /// counts so adversarial streams with thousands of unmatched closers cannot trigger O(m^2) stack
-/// scans. Returns `(matched_close_for, matched_open_for)` indexed parallel to `candidates`.
-fn match_html_tag_pairs(candidates: &[PairCandidate]) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
-    let mut matched_close_for = vec![None; candidates.len()];
-    let mut matched_open_for = vec![None; candidates.len()];
-    let mut open_stack: Vec<(usize, u8)> = Vec::new();
+/// scans. Fills `matched_close_for` indexed parallel to `candidates` using [`NONE_U32`] when
+/// unmatched.
+fn match_html_tag_pairs(
+    candidates: &[PairCandidate],
+    matched_close_for: &mut Vec<u32>,
+    open_stack: &mut Vec<(u32, u8)>,
+) {
+    matched_close_for.clear();
+    matched_close_for.resize(candidates.len(), NONE_U32);
+    open_stack.clear();
     let mut open_counts = [0u32; KNOWN_HTML_TAGS.len()];
 
-    for (cand_idx, cand) in candidates.iter().enumerate() {
+    for (cand_idx, &cand) in candidates.iter().enumerate() {
         let count_slot = &mut open_counts[usize::from(cand.known_idx)];
-        if !cand.is_closing {
-            if cand.is_pairable_open {
-                open_stack.push((cand_idx, cand.known_idx));
+        if !cand.is_closing() {
+            if cand.is_pairable_open() {
+                open_stack.push((cand_idx as u32, cand.known_idx));
                 *count_slot = count_slot.saturating_add(1);
             }
             continue;
@@ -1701,8 +2193,7 @@ fn match_html_tag_pairs(candidates: &[PairCandidate]) -> (Vec<Option<usize>>, Ve
         }
         if let Some(stack_pos) = open_stack.iter().rposition(|&(_, open_k)| open_k == cand.known_idx) {
             let (open_cand_idx, _) = open_stack[stack_pos];
-            matched_close_for[open_cand_idx] = Some(cand_idx);
-            matched_open_for[cand_idx] = Some(open_cand_idx);
+            matched_close_for[open_cand_idx as usize] = cand_idx as u32;
             for &(_, popped_k) in &open_stack[stack_pos..] {
                 let slot = &mut open_counts[usize::from(popped_k)];
                 *slot = slot.saturating_sub(1);
@@ -1710,200 +2201,568 @@ fn match_html_tag_pairs(candidates: &[PairCandidate]) -> (Vec<Option<usize>>, Ve
             open_stack.truncate(stack_pos);
         }
     }
-    (matched_close_for, matched_open_for)
 }
 
-fn is_inline_chunk_event(ev: &Event<'_>) -> bool {
-    match ev {
-        Event::Text(_)
-        | Event::Code(_)
-        | Event::InlineHtml(_)
-        | Event::Html(_)
-        | Event::SoftBreak
-        | Event::HardBreak
-        | Event::FootnoteReference(_)
-        | Event::TaskListMarker(_)
-        | Event::InlineMath(_)
-        | Event::DisplayMath(_) => true,
-        Event::Start(tag) => matches!(
-            tag,
-            Tag::Strong
-                | Tag::Emphasis
-                | Tag::Strikethrough
-                | Tag::Superscript
-                | Tag::Subscript
-                | Tag::Link { .. }
-                | Tag::Image { .. }
-        ),
-        Event::End(end) => matches!(
-            end,
-            TagEnd::Strong
-                | TagEnd::Emphasis
-                | TagEnd::Strikethrough
-                | TagEnd::Superscript
-                | TagEnd::Subscript
-                | TagEnd::Link
-                | TagEnd::Image
-        ),
-        _ => false,
-    }
-}
-
-fn collect_top_level_inline_chunk<'a, I>(
+#[allow(clippy::too_many_arguments)]
+fn process_top_inline_html_chunk<'a, I>(
+    input: &str,
+    first_raw: &str,
+    first_range: Range<usize>,
+    first_known_idx: u8,
     iter: &mut I,
-    chunk: &mut Vec<(Event<'a>, Range<usize>)>,
+    out: &mut Option<String>,
+    cursor: &mut usize,
+    containers: ContainerDepth,
+    stats: &mut AdaptStats,
+    scratch: &mut String,
+    prefix_scratch: &mut String,
+    in_link_depth: &mut usize,
+    trailing_removed: &mut bool,
+    html: &mut HtmlScratch,
 ) -> Option<(Event<'a>, Range<usize>)>
 where
     I: Iterator<Item = (Event<'a>, Range<usize>)>,
 {
-    for (ev, range) in iter {
-        if is_inline_chunk_event(&ev) {
-            chunk.push((ev, range));
-        } else {
-            return Some((ev, range));
+    html.clear_for_top_inline();
+    if html.ops.capacity() == 0 {
+        let hint = (input.len().saturating_sub(first_range.start) / INLINE_OPS_BYTES_PER_SLOT)
+            .clamp(MIN_INLINE_OPS_HINT, MAX_INLINE_OPS_HINT);
+        html.ops.reserve(hint);
+        html.actions.reserve(hint);
+        html.candidates.reserve(hint);
+    }
+
+    let first_kind = if is_exact_input_slice(input, &first_range, first_raw) {
+        TopInlineKind::HtmlSlice
+    } else {
+        TopInlineKind::HtmlArena(html.raw_arena.push_str(first_raw))
+    };
+    html.ops.push(TopInlineOp::new(first_range, first_kind, false, false));
+    html.actions.push(InlineHtmlAction::Preserve);
+    html.candidates.push(PairCandidate::new(0, first_known_idx, false, true));
+
+    let mut has_any_image = false;
+    let mut seen_visible_text = false;
+    let mut seen_any_text = false;
+    let mut last_known_idx = first_known_idx;
+    let mut pending_event: Option<(Event<'a>, Range<usize>)> = None;
+
+    while let Some((ev, r)) = iter.next() {
+        match ev {
+            Event::Text(t) | Event::Code(t) => {
+                seen_any_text = true;
+                if !seen_visible_text && t.bytes().any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
+                    seen_visible_text = true;
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                seen_any_text = true;
+            }
+            Event::Html(_)
+            | Event::InlineMath(_)
+            | Event::DisplayMath(_)
+            | Event::Start(Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Superscript | Tag::Subscript)
+            | Event::End(
+                TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Superscript | TagEnd::Subscript,
+            ) => {}
+            Event::InlineHtml(raw) => {
+                let idx = html.ops.len() as u32;
+                let trimmed = trim_html_raw(&raw);
+                let mut act = InlineHtmlAction::Preserve;
+                if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+                    act = InlineHtmlAction::Strip;
+                } else if let Some(parsed) = parse_html_tag_with_hint(trimmed, last_known_idx) {
+                    last_known_idx = parsed.known_idx;
+                    if parsed.is_void() {
+                        if let Some(void_act) = classify_standalone_html_tag(&parsed) {
+                            if void_act == InlineHtmlAction::Image {
+                                has_any_image = true;
+                            }
+                            act = void_act;
+                        }
+                    } else {
+                        let is_pairable_open = !parsed.is_closing
+                            && !parsed.self_closing
+                            && !is_likely_generic_open(&parsed, input, r.start);
+                        html.candidates.push(PairCandidate::new(
+                            idx,
+                            parsed.known_idx,
+                            parsed.is_closing,
+                            is_pairable_open,
+                        ));
+                    }
+                }
+                let kind = if is_exact_input_slice(input, &r, &raw) {
+                    TopInlineKind::HtmlSlice
+                } else {
+                    TopInlineKind::HtmlArena(html.raw_arena.push_str(&raw))
+                };
+                html.ops.push(TopInlineOp::new(r, kind, seen_visible_text, seen_any_text));
+                html.actions.push(act);
+                seen_visible_text = false;
+                seen_any_text = false;
+            }
+            Event::TaskListMarker(checked) => {
+                html.ops.push(TopInlineOp::new(
+                    r,
+                    TopInlineKind::TaskMarker(checked),
+                    seen_visible_text,
+                    seen_any_text,
+                ));
+                html.actions.push(InlineHtmlAction::Preserve);
+                seen_visible_text = false;
+                seen_any_text = false;
+            }
+            Event::FootnoteReference(label) => {
+                let id = html.raw_arena.push_str(&label);
+                html.ops.push(TopInlineOp::new(r, TopInlineKind::FootnoteRef(id), seen_visible_text, seen_any_text));
+                html.actions.push(InlineHtmlAction::Preserve);
+                seen_visible_text = false;
+                seen_any_text = false;
+            }
+            Event::Start(Tag::Link { link_type: LinkType::Email, dest_url, .. }) => {
+                skip_nested_tag(iter, TagEnd::Link);
+                let id = html.raw_arena.push_str(&dest_url);
+                html.ops.push(TopInlineOp::new(r, TopInlineKind::EmailAutolink(id), seen_visible_text, seen_any_text));
+                html.actions.push(InlineHtmlAction::Preserve);
+                seen_visible_text = false;
+                seen_any_text = false;
+            }
+            Event::Start(Tag::Link { .. }) => {
+                html.ops.push(TopInlineOp::new(r, TopInlineKind::LinkStart, seen_visible_text, seen_any_text));
+                html.actions.push(InlineHtmlAction::Preserve);
+                seen_visible_text = false;
+                seen_any_text = false;
+            }
+            Event::End(TagEnd::Link) => {
+                html.ops.push(TopInlineOp::new(r, TopInlineKind::LinkEnd, seen_visible_text, seen_any_text));
+                html.actions.push(InlineHtmlAction::Preserve);
+                seen_visible_text = false;
+                seen_any_text = false;
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                scratch.clear();
+                collect_image_alt(iter, scratch);
+                let alt_id = html.raw_arena.push_str(trim_ascii_horiz(scratch));
+                let url_id = html.raw_arena.push_str(&dest_url);
+                debug_assert_eq!(url_id, alt_id + 1);
+                html.ops.push(TopInlineOp::new(r, TopInlineKind::MdImage(alt_id), seen_visible_text, seen_any_text));
+                html.actions.push(InlineHtmlAction::Preserve);
+                seen_visible_text = false;
+                seen_any_text = false;
+            }
+            other => {
+                pending_event = Some((other, r));
+                break;
+            }
         }
     }
-    None
+    let trailing_any_text = seen_any_text;
+
+    let mut has_any_anchor = false;
+    let op_len = html.ops.len();
+    if !html.candidates.is_empty() {
+        match_html_tag_pairs(&html.candidates, &mut html.matched_close_for, &mut html.open_stack);
+
+        for (cand_idx, &cand) in html.candidates.iter().enumerate() {
+            let close_cand_idx = html.matched_close_for[cand_idx];
+            if close_cand_idx == NONE_U32 {
+                continue;
+            }
+            let open_op_idx = cand.token_idx as usize;
+            let close_op_idx = html.candidates[close_cand_idx as usize].token_idx as usize;
+            if cand.known_idx == ANCHOR_TAG_IDX {
+                if !has_any_anchor {
+                    html.anchor_close_of.clear();
+                    html.anchor_close_of.resize(op_len, NONE_U32);
+                    has_any_anchor = true;
+                }
+                html.anchor_close_of[open_op_idx] = close_op_idx as u32;
+            } else if cand.known_idx == ABBR_TAG_IDX {
+                html.actions[open_op_idx] = InlineHtmlAction::Strip;
+                let raw_open = top_op_html(html.ops[open_op_idx], input, &html.raw_arena);
+                let title = extract_html_attr(raw_open, "title", false).map_or("", trim_ascii_horiz);
+                if title.is_empty() {
+                    html.actions[close_op_idx] = InlineHtmlAction::Strip;
+                } else {
+                    html.actions[close_op_idx] = InlineHtmlAction::Emit(html.arena.push_fmt_paren(title));
+                }
+            } else {
+                html.actions[open_op_idx] = InlineHtmlAction::Strip;
+                html.actions[close_op_idx] = InlineHtmlAction::Strip;
+            }
+        }
+    }
+
+    if has_any_anchor || has_any_image {
+        let mut md_link_depth = usize::from(*in_link_depth > 0);
+        let mut http_anchor_depth = 0usize;
+        html.anchor_stack.clear();
+
+        for (idx, &op) in html.ops.iter().enumerate() {
+            if op.visible_before()
+                && let Some(top) = html.anchor_stack.last_mut()
+            {
+                top.has_label = true;
+            }
+
+            if let Some(frame) = html.anchor_stack.pop_if(|top| top.close_idx as usize == idx) {
+                if frame.is_http {
+                    http_anchor_depth = http_anchor_depth.saturating_sub(1);
+                }
+                let raw_open = top_op_html(html.ops[frame.open_idx as usize], input, &html.raw_arena);
+                let (open_act, close_act) =
+                    format_paired_anchor_actions(raw_open, !frame.has_label, frame.inside_link_label, &mut html.arena);
+                html.actions[frame.open_idx as usize] = open_act;
+                html.actions[frame.close_idx as usize] = close_act;
+                let emitted_visible = frame.has_label
+                    || !matches!(open_act, InlineHtmlAction::Strip)
+                    || !matches!(close_act, InlineHtmlAction::Strip);
+                if emitted_visible && let Some(parent) = html.anchor_stack.last_mut() {
+                    parent.has_label = true;
+                }
+                continue;
+            }
+
+            if has_any_anchor {
+                let close_idx = html.anchor_close_of[idx];
+                if close_idx != NONE_U32 {
+                    let raw_open = top_op_html(op, input, &html.raw_arena);
+                    let is_http = html_anchor_is_external_http(raw_open);
+                    html.anchor_stack.push(AnchorFrame {
+                        open_idx: idx as u32,
+                        close_idx,
+                        is_http,
+                        inside_link_label: md_link_depth > 0 || http_anchor_depth > 0,
+                        has_label: false,
+                    });
+                    if is_http {
+                        http_anchor_depth += 1;
+                    }
+                    continue;
+                }
+            }
+
+            match op.kind {
+                TopInlineKind::LinkStart => {
+                    md_link_depth += 1;
+                }
+                TopInlineKind::LinkEnd => {
+                    md_link_depth = md_link_depth.saturating_sub(1);
+                }
+                TopInlineKind::HtmlSlice | TopInlineKind::HtmlArena(_) => {
+                    if html.actions[idx] == InlineHtmlAction::Image && (md_link_depth > 0 || http_anchor_depth > 0) {
+                        html.actions[idx] = InlineHtmlAction::ImageInLink;
+                    }
+                    if let Some(top) = html.anchor_stack.last_mut()
+                        && !matches!(html.actions[idx], InlineHtmlAction::Strip | InlineHtmlAction::LineBreak)
+                    {
+                        top.has_label = true;
+                    }
+                }
+                TopInlineKind::TaskMarker(_)
+                | TopInlineKind::FootnoteRef(_)
+                | TopInlineKind::EmailAutolink(_)
+                | TopInlineKind::MdImage(_) => {
+                    if let Some(top) = html.anchor_stack.last_mut() {
+                        top.has_label = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for (idx, &op) in html.ops.iter().enumerate() {
+        if op.any_text_before() {
+            *trailing_removed = false;
+        }
+        let r = op.range();
+        match op.kind {
+            TopInlineKind::HtmlSlice if html.actions[idx] == InlineHtmlAction::Strip => {
+                stats.html_nodes += 1;
+                let _ = ensure_out(out, input, cursor, r.start);
+                *cursor = r.end;
+            }
+            TopInlineKind::HtmlSlice | TopInlineKind::HtmlArena(_) => {
+                let raw = top_op_html(op, input, &html.raw_arena);
+                apply_top_level_inline_html(
+                    raw,
+                    r,
+                    html.actions[idx],
+                    Some(&html.arena),
+                    out,
+                    input,
+                    cursor,
+                    containers,
+                    stats,
+                    prefix_scratch,
+                    trailing_removed,
+                    in_link_depth,
+                );
+            }
+            TopInlineKind::TaskMarker(checked) => {
+                *trailing_removed = false;
+                stats.task_items += 1;
+                let buf = ensure_out(out, input, cursor, r.start);
+                buf.push_str(if checked { TASK_CHECKED_MARKER } else { TASK_UNCHECKED_MARKER });
+                *cursor = r.end;
+            }
+            TopInlineKind::FootnoteRef(id) => {
+                *trailing_removed = false;
+                stats.footnotes += 1;
+                let buf = ensure_out(out, input, cursor, r.start);
+                buf.push('[');
+                buf.push_str(html.raw_arena.get(id));
+                buf.push(']');
+                *cursor = r.end;
+            }
+            TopInlineKind::EmailAutolink(id) => {
+                *trailing_removed = false;
+                stats.email_autolinks += 1;
+                let buf = ensure_out(out, input, cursor, r.start);
+                buf.push_str(html.raw_arena.get(id));
+                *cursor = r.end;
+            }
+            TopInlineKind::LinkStart => {
+                *in_link_depth += 1;
+                *trailing_removed = false;
+            }
+            TopInlineKind::LinkEnd => {
+                *in_link_depth = in_link_depth.saturating_sub(1);
+            }
+            TopInlineKind::MdImage(alt_id) => {
+                *trailing_removed = false;
+                stats.images += 1;
+                let inside = *in_link_depth > 0;
+                let buf = ensure_out(out, input, cursor, r.start);
+                format_degraded_image(buf, html.raw_arena.get(alt_id), html.raw_arena.get(alt_id + 1), inside);
+                *cursor = r.end;
+            }
+        }
+    }
+    if trailing_any_text {
+        *trailing_removed = false;
+    }
+
+    pending_event
 }
 
 fn format_paired_anchor_actions(
     tag_raw: &str,
     label_is_empty: bool,
     inside_link_label: bool,
+    arena: &mut EmitArena,
 ) -> (InlineHtmlAction, InlineHtmlAction) {
-    let classified = extract_html_attr(tag_raw, "href").map_or(ClassifiedHtmlUrl::UnsafeOrEmpty, classify_html_url);
+    let classified =
+        extract_html_attr(tag_raw, "href", false).map_or(ClassifiedHtmlUrl::UnsafeOrEmpty, classify_html_url);
     match classified {
         ClassifiedHtmlUrl::ExternalHttp(u) => {
             if label_is_empty {
-                (InlineHtmlAction::Emit(u.to_string()), InlineHtmlAction::Strip)
+                (InlineHtmlAction::Emit(arena.push_str(u)), InlineHtmlAction::Strip)
             } else if inside_link_label {
-                (InlineHtmlAction::Strip, InlineHtmlAction::Emit(format!(" ({u})")))
+                (InlineHtmlAction::Strip, InlineHtmlAction::Emit(arena.push_fmt_paren(u)))
             } else {
-                (InlineHtmlAction::Emit("[".to_string()), InlineHtmlAction::Emit(format!("]({u})")))
+                (InlineHtmlAction::OpenAnchorBracket, InlineHtmlAction::CloseAnchorDest(arena.push_md_link_close(u)))
             }
         }
         ClassifiedHtmlUrl::SafeOther(u) => {
             if label_is_empty {
-                (InlineHtmlAction::Emit(u.to_string()), InlineHtmlAction::Strip)
+                (InlineHtmlAction::Emit(arena.push_str(u)), InlineHtmlAction::Strip)
             } else {
-                (InlineHtmlAction::Strip, InlineHtmlAction::Emit(format!(" ({u})")))
+                (InlineHtmlAction::Strip, InlineHtmlAction::Emit(arena.push_fmt_paren(u)))
             }
         }
         ClassifiedHtmlUrl::UnsafeOrEmpty => (InlineHtmlAction::Strip, InlineHtmlAction::Strip),
     }
 }
 
-fn resolve_inline_html_actions<'a>(
+#[inline]
+fn html_anchor_is_external_http(tag_raw: &str) -> bool {
+    matches!(
+        extract_html_attr(tag_raw, "href", false).map_or(ClassifiedHtmlUrl::UnsafeOrEmpty, classify_html_url),
+        ClassifiedHtmlUrl::ExternalHttp(_)
+    )
+}
+
+fn resolve_inline_html_actions(
     input: &str,
-    chunk: &[(Event<'a>, Range<usize>)],
+    chunk: &[(Event<'_>, Range<usize>)],
     initial_inside_link: bool,
-) -> Vec<InlineHtmlAction> {
-    let mut actions = vec![InlineHtmlAction::Preserve; chunk.len()];
-    let mut link_depths = vec![initial_inside_link; chunk.len()];
-    let mut link_depth = usize::from(initial_inside_link);
-    let mut candidates: Vec<PairCandidate> = Vec::new();
-    let mut is_comment = vec![false; chunk.len()];
+    html: &mut HtmlScratch,
+) {
+    html.clear_for_inline_chunk();
+    let chunk_len = chunk.len();
+    html.actions.resize(chunk_len, InlineHtmlAction::Preserve);
+
+    let mut has_any_image = false;
+    let mut last_known_idx = u8::MAX;
 
     for (idx, (ev, range)) in chunk.iter().enumerate() {
-        link_depths[idx] = link_depth > 0;
+        let Event::InlineHtml(raw) = ev else {
+            continue;
+        };
+        let trimmed = trim_html_raw(raw);
+        if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+            html.actions[idx] = InlineHtmlAction::Strip;
+            continue;
+        }
+        if let Some(parsed) = parse_html_tag_with_hint(trimmed, last_known_idx) {
+            last_known_idx = parsed.known_idx;
+            if parsed.is_void() {
+                if let Some(act) = classify_standalone_html_tag(&parsed) {
+                    if act == InlineHtmlAction::Image {
+                        has_any_image = true;
+                    }
+                    html.actions[idx] = act;
+                }
+            } else {
+                let is_pairable_open =
+                    !parsed.is_closing && !parsed.self_closing && !is_likely_generic_open(&parsed, input, range.start);
+                html.candidates.push(PairCandidate::new(
+                    idx as u32,
+                    parsed.known_idx,
+                    parsed.is_closing,
+                    is_pairable_open,
+                ));
+            }
+        }
+    }
+
+    let mut has_any_anchor = false;
+    if !html.candidates.is_empty() {
+        match_html_tag_pairs(&html.candidates, &mut html.matched_close_for, &mut html.open_stack);
+
+        for (cand_idx, &cand) in html.candidates.iter().enumerate() {
+            let close_cand_idx = html.matched_close_for[cand_idx];
+            if close_cand_idx == NONE_U32 {
+                continue;
+            }
+            let open_chunk_idx = cand.token_idx as usize;
+            let close_chunk_idx = html.candidates[close_cand_idx as usize].token_idx as usize;
+            if cand.known_idx == ANCHOR_TAG_IDX {
+                if !has_any_anchor {
+                    html.anchor_close_of.clear();
+                    html.anchor_close_of.resize(chunk_len, NONE_U32);
+                    has_any_anchor = true;
+                }
+                html.anchor_close_of[open_chunk_idx] = close_chunk_idx as u32;
+            } else if cand.known_idx == ABBR_TAG_IDX {
+                html.actions[open_chunk_idx] = InlineHtmlAction::Strip;
+                let title = match &chunk[open_chunk_idx].0 {
+                    Event::InlineHtml(raw) => extract_html_attr(raw, "title", false).map_or("", trim_ascii_horiz),
+                    _ => "",
+                };
+                if title.is_empty() {
+                    html.actions[close_chunk_idx] = InlineHtmlAction::Strip;
+                } else {
+                    html.actions[close_chunk_idx] = InlineHtmlAction::Emit(html.arena.push_fmt_paren(title));
+                }
+            } else {
+                html.actions[open_chunk_idx] = InlineHtmlAction::Strip;
+                html.actions[close_chunk_idx] = InlineHtmlAction::Strip;
+            }
+        }
+    }
+
+    if !has_any_anchor && !has_any_image {
+        return;
+    }
+
+    // Single O(n) stack walk handles Markdown link nesting (ignoring Email autolinks symmetrically),
+    // nested HTML anchors (`<a><a></a></a>` and `<a>...<a>...</a></a>`), and nested `<a><img></a>`.
+    let mut md_link_depth = usize::from(initial_inside_link);
+    let mut http_anchor_depth = 0usize;
+    html.link_is_real.clear();
+    html.anchor_stack.clear();
+
+    for (idx, (ev, _)) in chunk.iter().enumerate() {
+        if let Some(frame) = html.anchor_stack.pop_if(|top| top.close_idx as usize == idx) {
+            if frame.is_http {
+                http_anchor_depth = http_anchor_depth.saturating_sub(1);
+            }
+            let raw_open = match &chunk[frame.open_idx as usize].0 {
+                Event::InlineHtml(r) => r.as_ref(),
+                _ => "",
+            };
+            let (open_act, close_act) =
+                format_paired_anchor_actions(raw_open, !frame.has_label, frame.inside_link_label, &mut html.arena);
+            html.actions[frame.open_idx as usize] = open_act;
+            html.actions[frame.close_idx as usize] = close_act;
+            let emitted_visible = frame.has_label
+                || !matches!(open_act, InlineHtmlAction::Strip)
+                || !matches!(close_act, InlineHtmlAction::Strip);
+            if emitted_visible && let Some(parent) = html.anchor_stack.last_mut() {
+                parent.has_label = true;
+            }
+            continue;
+        }
+
+        if has_any_anchor {
+            let close_idx = html.anchor_close_of[idx];
+            if close_idx != NONE_U32 {
+                let raw_open = match ev {
+                    Event::InlineHtml(r) => r.as_ref(),
+                    _ => "",
+                };
+                let is_http = html_anchor_is_external_http(raw_open);
+                html.anchor_stack.push(AnchorFrame {
+                    open_idx: idx as u32,
+                    close_idx,
+                    is_http,
+                    inside_link_label: md_link_depth > 0 || http_anchor_depth > 0,
+                    has_label: false,
+                });
+                if is_http {
+                    http_anchor_depth += 1;
+                }
+                continue;
+            }
+        }
+
         match ev {
-            Event::Start(Tag::Link { link_type, .. }) if *link_type != LinkType::Email => {
-                link_depth += 1;
+            Event::Start(Tag::Link { link_type, .. }) => {
+                let is_real = *link_type != LinkType::Email;
+                html.link_is_real.push(is_real);
+                if is_real {
+                    md_link_depth += 1;
+                }
             }
             Event::End(TagEnd::Link) => {
-                link_depth = link_depth.saturating_sub(1);
-            }
-            Event::InlineHtml(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
-                    is_comment[idx] = true;
-                    continue;
+                if html.link_is_real.pop().unwrap_or(false) {
+                    md_link_depth = md_link_depth.saturating_sub(1);
                 }
-                if let Some(parsed) = parse_html_tag(raw) {
-                    if parsed.is_void() {
-                        if let Some(act) = classify_standalone_html_tag(&parsed) {
-                            actions[idx] = act;
-                        }
-                    } else {
-                        let is_pairable_open = !parsed.is_closing
-                            && !parsed.self_closing
-                            && !is_likely_generic_open(&parsed, input, range.start);
-                        candidates.push(PairCandidate {
-                            token_idx: idx,
-                            known_idx: parsed.known_idx,
-                            is_closing: parsed.is_closing,
-                            is_pairable_open,
-                        });
-                    }
+            }
+            Event::InlineHtml(_) => {
+                if html.actions[idx] == InlineHtmlAction::Image && (md_link_depth > 0 || http_anchor_depth > 0) {
+                    html.actions[idx] = InlineHtmlAction::ImageInLink;
+                }
+                if let Some(top) = html.anchor_stack.last_mut()
+                    && !matches!(html.actions[idx], InlineHtmlAction::Strip | InlineHtmlAction::LineBreak)
+                {
+                    top.has_label = true;
+                }
+            }
+            Event::Text(t) | Event::Code(t) => {
+                if let Some(top) = html.anchor_stack.last_mut()
+                    && t.bytes().any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                {
+                    top.has_label = true;
+                }
+            }
+            Event::Start(Tag::Image { .. }) | Event::FootnoteReference(_) | Event::TaskListMarker(_) => {
+                if let Some(top) = html.anchor_stack.last_mut() {
+                    top.has_label = true;
                 }
             }
             _ => {}
         }
     }
-
-    for (idx, flag) in is_comment.iter().enumerate() {
-        if *flag {
-            actions[idx] = InlineHtmlAction::Strip;
-        }
-    }
-
-    let (matched_close_for, _) = match_html_tag_pairs(&candidates);
-    let mut defer_links: Vec<(usize, usize)> = Vec::new();
-
-    for (cand_idx, cand) in candidates.iter().enumerate() {
-        let Some(close_cand_idx) = matched_close_for[cand_idx] else {
-            continue;
-        };
-        let open_chunk_idx = cand.token_idx;
-        let close_chunk_idx = candidates[close_cand_idx].token_idx;
-        let name = KNOWN_HTML_TAGS[usize::from(cand.known_idx)];
-        match name {
-            "a" => defer_links.push((open_chunk_idx, close_chunk_idx)),
-            "abbr" => {
-                actions[open_chunk_idx] = InlineHtmlAction::Strip;
-                let title = match &chunk[open_chunk_idx].0 {
-                    Event::InlineHtml(raw) => extract_html_attr(raw, "title").map_or("", trim_ascii_horiz),
-                    _ => "",
-                };
-                if title.is_empty() {
-                    actions[close_chunk_idx] = InlineHtmlAction::Strip;
-                } else {
-                    actions[close_chunk_idx] = InlineHtmlAction::Emit(format!(" ({title})"));
-                }
-            }
-            _ => {
-                actions[open_chunk_idx] = InlineHtmlAction::Strip;
-                actions[close_chunk_idx] = InlineHtmlAction::Strip;
-            }
-        }
-    }
-
-    for (open_chunk_idx, close_chunk_idx) in defer_links {
-        let has_label = chunk[open_chunk_idx + 1..close_chunk_idx].iter().enumerate().any(|(rel, (ev, _))| {
-            let ci = open_chunk_idx + 1 + rel;
-            match ev {
-                Event::Text(t) | Event::Code(t) => !trim_ascii_horiz(t).is_empty(),
-                Event::Start(Tag::Image { .. }) | Event::FootnoteReference(_) | Event::TaskListMarker(_) => true,
-                Event::InlineHtml(_) => !matches!(actions[ci], InlineHtmlAction::Strip | InlineHtmlAction::LineBreak),
-                _ => false,
-            }
-        });
-        let raw = match &chunk[open_chunk_idx].0 {
-            Event::InlineHtml(r) => r.as_ref(),
-            _ => "",
-        };
-        let (open_act, close_act) = format_paired_anchor_actions(raw, !has_label, link_depths[open_chunk_idx]);
-        actions[open_chunk_idx] = open_act;
-        actions[close_chunk_idx] = close_act;
-    }
-
-    actions
 }
 
 fn lookup_resolved_inline_action(resolved: &[(usize, InlineHtmlAction)], range_start: usize) -> InlineHtmlAction {
     resolved
         .binary_search_by_key(&range_start, |(pos, _)| *pos)
-        .map_or(InlineHtmlAction::Preserve, |idx| resolved[idx].1.clone())
+        .map_or(InlineHtmlAction::Preserve, |idx| resolved[idx].1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1911,6 +2770,7 @@ fn apply_top_level_inline_html(
     raw: &str,
     range: Range<usize>,
     act: InlineHtmlAction,
+    arena: Option<&EmitArena>,
     out: &mut Option<String>,
     input: &str,
     cursor: &mut usize,
@@ -1918,7 +2778,7 @@ fn apply_top_level_inline_html(
     stats: &mut AdaptStats,
     prefix_scratch: &mut String,
     trailing_removed: &mut bool,
-    inside_link_label: bool,
+    in_link_depth: &mut usize,
 ) {
     match act {
         InlineHtmlAction::Preserve => {
@@ -1954,16 +2814,42 @@ fn apply_top_level_inline_html(
             stats.html_nodes += 1;
             *trailing_removed = false;
             let buf = ensure_out(out, input, cursor, range.start);
-            emit_html_image(buf, raw, inside_link_label);
+            emit_html_image(buf, raw, *in_link_depth > 0);
             *cursor = range.end;
         }
-        InlineHtmlAction::Emit(text) => {
+        InlineHtmlAction::ImageInLink => {
             stats.html_nodes += 1;
+            *trailing_removed = false;
+            let buf = ensure_out(out, input, cursor, range.start);
+            emit_html_image(buf, raw, true);
+            *cursor = range.end;
+        }
+        InlineHtmlAction::OpenAnchorBracket => {
+            stats.html_nodes += 1;
+            *trailing_removed = false;
+            *in_link_depth += 1;
+            let buf = ensure_out(out, input, cursor, range.start);
+            buf.push('[');
+            *cursor = range.end;
+        }
+        InlineHtmlAction::CloseAnchorDest(id) => {
+            stats.html_nodes += 1;
+            *trailing_removed = false;
+            *in_link_depth = in_link_depth.saturating_sub(1);
+            let buf = ensure_out(out, input, cursor, range.start);
+            if let Some(a) = arena {
+                buf.push_str(a.get(id));
+            }
+            *cursor = range.end;
+        }
+        InlineHtmlAction::Emit(id) => {
+            stats.html_nodes += 1;
+            let text = arena.map_or("", |a| a.get(id));
             if !text.is_empty() {
                 *trailing_removed = false;
             }
             let buf = ensure_out(out, input, cursor, range.start);
-            buf.push_str(&text);
+            buf.push_str(text);
             *cursor = range.end;
         }
     }
@@ -1972,9 +2858,11 @@ fn apply_top_level_inline_html(
 fn apply_inline_html_to_string(
     raw: &str,
     act: InlineHtmlAction,
+    arena: Option<&EmitArena>,
     dst: &mut String,
     stats: &mut AdaptStats,
     inside_link_label: bool,
+    html_link_depth: &mut usize,
 ) {
     match act {
         InlineHtmlAction::Preserve => dst.push_str(raw),
@@ -1991,11 +2879,29 @@ fn apply_inline_html_to_string(
         }
         InlineHtmlAction::Image => {
             stats.html_nodes += 1;
-            emit_html_image(dst, raw, inside_link_label);
+            emit_html_image(dst, raw, inside_link_label || *html_link_depth > 0);
         }
-        InlineHtmlAction::Emit(text) => {
+        InlineHtmlAction::ImageInLink => {
             stats.html_nodes += 1;
-            dst.push_str(&text);
+            emit_html_image(dst, raw, true);
+        }
+        InlineHtmlAction::OpenAnchorBracket => {
+            stats.html_nodes += 1;
+            *html_link_depth += 1;
+            dst.push('[');
+        }
+        InlineHtmlAction::CloseAnchorDest(id) => {
+            stats.html_nodes += 1;
+            *html_link_depth = html_link_depth.saturating_sub(1);
+            if let Some(a) = arena {
+                dst.push_str(a.get(id));
+            }
+        }
+        InlineHtmlAction::Emit(id) => {
+            stats.html_nodes += 1;
+            if let Some(a) = arena {
+                dst.push_str(a.get(id));
+            }
         }
     }
 }
@@ -2038,63 +2944,6 @@ fn rewrite_image<'a, I>(
     let buf = ensure_out(out, input, cursor, range.start);
     format_degraded_image(buf, trim_ascii_horiz(scratch), dest_url, inside_link_label);
     *cursor = range.end;
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_top_level_non_html_inline_event<'a, I>(
-    event: Event<'a>,
-    range: Range<usize>,
-    chunk_iter: &mut I,
-    input: &str,
-    out: &mut Option<String>,
-    cursor: &mut usize,
-    stats: &mut AdaptStats,
-    scratch: &mut String,
-    in_link_depth: &mut usize,
-    trailing_removed: &mut bool,
-) where
-    I: Iterator<Item = (usize, (Event<'a>, Range<usize>))>,
-{
-    match event {
-        Event::TaskListMarker(checked) => {
-            *trailing_removed = false;
-            stats.task_items += 1;
-            let buf = ensure_out(out, input, cursor, range.start);
-            buf.push_str(if checked { TASK_CHECKED_MARKER } else { TASK_UNCHECKED_MARKER });
-            *cursor = range.end;
-        }
-        Event::FootnoteReference(label) => {
-            *trailing_removed = false;
-            stats.footnotes += 1;
-            let buf = ensure_out(out, input, cursor, range.start);
-            buf.push('[');
-            buf.push_str(&label);
-            buf.push(']');
-            *cursor = range.end;
-        }
-        Event::Start(Tag::Link { link_type: LinkType::Email, dest_url, .. }) => {
-            *trailing_removed = false;
-            let mut stripped_iter = chunk_iter.map(|(_, pair)| pair);
-            rewrite_email_autolink(range, &dest_url, &mut stripped_iter, out, input, cursor, stats);
-        }
-        Event::Start(Tag::Link { .. }) => {
-            *in_link_depth += 1;
-            *trailing_removed = false;
-        }
-        Event::End(TagEnd::Link) => {
-            *in_link_depth = in_link_depth.saturating_sub(1);
-        }
-        Event::Start(Tag::Image { dest_url, .. }) => {
-            *trailing_removed = false;
-            let inside = *in_link_depth > 0;
-            let mut stripped_iter = chunk_iter.map(|(_, pair)| pair);
-            rewrite_image(range, &dest_url, &mut stripped_iter, out, input, cursor, stats, scratch, inside);
-        }
-        Event::Text(_) | Event::Code(_) | Event::SoftBreak | Event::HardBreak => {
-            *trailing_removed = false;
-        }
-        _ => {}
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -2147,7 +2996,7 @@ enum HtmlBlockSep {
     Newline,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum BlockHtmlAction {
     Preserve,
     Strip,
@@ -2155,29 +3004,62 @@ enum BlockHtmlAction {
     LineBreak,
     Rule,
     Image,
-    Emit { text: String, sep_eligible: bool },
+    ImageInLink,
+    OpenAnchorBracket,
+    Emit { emit_id: u32, sep_eligible: bool, skip_ws_until: u32 },
 }
 
+#[inline]
 fn token_is_block_cell_sep(known_idx: u8, is_closing: bool) -> Option<HtmlBlockSep> {
-    let name = KNOWN_HTML_TAGS[usize::from(known_idx)];
-    if BLOCK_SEP_HTML_TAGS.binary_search(&name).is_ok() {
+    if IS_BLOCK_SEP_TAG[usize::from(known_idx)] {
         Some(HtmlBlockSep::Newline)
-    } else if is_closing && matches!(name, "td" | "th") {
+    } else if is_closing && (known_idx == TD_TAG_IDX || known_idx == TH_TAG_IDX) {
         Some(HtmlBlockSep::Space)
     } else {
         None
     }
 }
 
-fn inline_to_block_action(act: InlineHtmlAction) -> BlockHtmlAction {
+#[inline]
+fn inline_to_block_action(act: InlineHtmlAction, skip_ws_until: u32) -> BlockHtmlAction {
     match act {
         InlineHtmlAction::Preserve => BlockHtmlAction::Preserve,
         InlineHtmlAction::Strip => BlockHtmlAction::Strip,
         InlineHtmlAction::LineBreak => BlockHtmlAction::LineBreak,
         InlineHtmlAction::Rule => BlockHtmlAction::Rule,
         InlineHtmlAction::Image => BlockHtmlAction::Image,
-        InlineHtmlAction::Emit(text) => BlockHtmlAction::Emit { text, sep_eligible: true },
+        InlineHtmlAction::ImageInLink => BlockHtmlAction::ImageInLink,
+        InlineHtmlAction::OpenAnchorBracket => BlockHtmlAction::OpenAnchorBracket,
+        InlineHtmlAction::CloseAnchorDest(emit_id) | InlineHtmlAction::Emit(emit_id) => {
+            BlockHtmlAction::Emit { emit_id, sep_eligible: true, skip_ws_until }
+        }
     }
+}
+
+/// Returns `true` only when every line of a rewritten HTML block contains no visible content after
+/// stripping blockquote/list continuation prefixes on continuation lines (`line_idx > 0`). Line 0
+/// never carries a continuation prefix inside `buf[block_out_start..]`, so literal `>` (e.g.
+/// `<div>></div>`) is preserved instead of being mistaken for a blockquote marker.
+fn is_rendered_html_block_empty(rendered: &str, cont_prefix: &str) -> bool {
+    let trimmed_prefix = cont_prefix.trim_end_matches([' ', '\t']);
+    for (line_idx, raw_line) in rendered.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let content = if line_idx > 0 && !cont_prefix.is_empty() {
+            if let Some(after) = line.strip_prefix(cont_prefix) {
+                after
+            } else if !trimmed_prefix.is_empty() && line == trimmed_prefix {
+                ""
+            } else {
+                line
+            }
+        } else {
+            line
+        };
+        if content.bytes().any(|b| b != b' ' && b != b'\t') {
+            return false;
+        }
+    }
+    true
 }
 
 /// Processes a CommonMark HTML block in O(n) single pass with zero regexes and strict zero
@@ -2198,8 +3080,7 @@ fn rewrite_html_block<'a, I>(
     stats: &mut AdaptStats,
     scratch: &mut String,
     prefix_scratch: &mut String,
-    tokens: &mut Vec<HtmlBlockToken>,
-    actions: &mut Vec<BlockHtmlAction>,
+    html: &mut HtmlScratch,
 ) -> Option<bool>
 where
     I: Iterator<Item = (Event<'a>, Range<usize>)>,
@@ -2213,15 +3094,16 @@ where
         }
     }
 
-    tokens.clear();
+    html.clear_for_html_block();
     let raw_bytes = scratch.as_bytes();
     let mut i = 0usize;
     let mut no_more_comment_close = false;
+    let mut last_known_idx = u8::MAX;
     while i < raw_bytes.len() {
         if raw_bytes[i..].starts_with(b"<!--") {
             if !no_more_comment_close && let Some(rel) = raw_bytes[i + 4..].windows(3).position(|w| w == b"-->") {
                 let end = i + 4 + rel + 3;
-                tokens.push(HtmlBlockToken { start: i, end, kind: HtmlBlockTokenKind::Comment });
+                html.block_tokens.push(HtmlBlockToken { start: i, end, kind: HtmlBlockTokenKind::Comment });
                 i = end;
             } else {
                 // Unclosed `<!--`: stop searching for `-->` so trailing body text is preserved
@@ -2232,13 +3114,14 @@ where
         } else if raw_bytes[i] == b'<' {
             match find_html_tag_end_monotonic(raw_bytes, i) {
                 TagEndSearch::Closed(end) => {
-                    if let Some(parsed) = parse_html_tag(&scratch[i..end]) {
+                    if let Some(parsed) = parse_html_tag_with_hint(trim_html_raw(&scratch[i..end]), last_known_idx) {
+                        last_known_idx = parsed.known_idx;
                         let is_void = parsed.is_void();
                         let is_pairable_open = !is_void
                             && !parsed.is_closing
                             && !parsed.self_closing
                             && !is_likely_generic_open(&parsed, scratch, i);
-                        tokens.push(HtmlBlockToken {
+                        html.block_tokens.push(HtmlBlockToken {
                             start: i,
                             end,
                             kind: HtmlBlockTokenKind::Tag {
@@ -2263,102 +3146,146 @@ where
         }
     }
 
-    if tokens.is_empty() {
+    let tok_len = html.block_tokens.len();
+    if tok_len == 0 {
         return None;
     }
 
-    actions.clear();
-    actions.resize(tokens.len(), BlockHtmlAction::Preserve);
-    let mut candidates: Vec<PairCandidate> = Vec::new();
+    html.block_actions.resize(tok_len, BlockHtmlAction::Preserve);
 
-    for (tok_idx, tok) in tokens.iter().enumerate() {
+    for (tok_idx, tok) in html.block_tokens.iter().enumerate() {
         match tok.kind {
             HtmlBlockTokenKind::Comment => {
-                actions[tok_idx] = BlockHtmlAction::Strip;
+                html.block_actions[tok_idx] = BlockHtmlAction::Strip;
             }
             HtmlBlockTokenKind::Tag { known_idx, is_closing, is_void, is_pairable_open } => {
                 if is_void {
                     if !is_closing {
-                        let name = KNOWN_HTML_TAGS[usize::from(known_idx)];
-                        match name {
-                            "br" => actions[tok_idx] = BlockHtmlAction::LineBreak,
-                            "hr" => actions[tok_idx] = BlockHtmlAction::Rule,
-                            "img" if has_img_payload(&scratch[tok.start..tok.end]) => {
-                                actions[tok_idx] = BlockHtmlAction::Image;
+                        match known_idx {
+                            BR_TAG_IDX => html.block_actions[tok_idx] = BlockHtmlAction::LineBreak,
+                            HR_TAG_IDX => html.block_actions[tok_idx] = BlockHtmlAction::Rule,
+                            IMG_TAG_IDX if has_img_payload(&scratch[tok.start..tok.end]) => {
+                                html.block_actions[tok_idx] = BlockHtmlAction::Image;
                             }
                             _ => {}
                         }
                     }
                 } else {
-                    candidates.push(PairCandidate { token_idx: tok_idx, known_idx, is_closing, is_pairable_open });
+                    html.candidates.push(PairCandidate::new(tok_idx as u32, known_idx, is_closing, is_pairable_open));
                 }
             }
         }
     }
 
-    let (matched_close_for, _) = match_html_tag_pairs(&candidates);
-    let mut defer_links: Vec<(usize, usize)> = Vec::new();
+    let mut has_any_anchor = false;
+    if !html.candidates.is_empty() {
+        match_html_tag_pairs(&html.candidates, &mut html.matched_close_for, &mut html.open_stack);
 
-    for (cand_idx, cand) in candidates.iter().enumerate() {
-        let Some(close_cand_idx) = matched_close_for[cand_idx] else {
-            continue;
-        };
-        let open_tok_idx = cand.token_idx;
-        let close_tok_idx = candidates[close_cand_idx].token_idx;
-        let name = KNOWN_HTML_TAGS[usize::from(cand.known_idx)];
-        match name {
-            "a" => defer_links.push((open_tok_idx, close_tok_idx)),
-            "abbr" => {
-                actions[open_tok_idx] = BlockHtmlAction::Strip;
-                let title = extract_html_attr(&scratch[tokens[open_tok_idx].start..tokens[open_tok_idx].end], "title")
+        for (cand_idx, &cand) in html.candidates.iter().enumerate() {
+            let close_cand_idx = html.matched_close_for[cand_idx];
+            if close_cand_idx == NONE_U32 {
+                continue;
+            }
+            let open_tok_idx = cand.token_idx as usize;
+            let close_tok_idx = html.candidates[close_cand_idx as usize].token_idx as usize;
+            if cand.known_idx == ANCHOR_TAG_IDX {
+                if !has_any_anchor {
+                    html.anchor_close_of.clear();
+                    html.anchor_close_of.resize(tok_len, NONE_U32);
+                    has_any_anchor = true;
+                }
+                html.anchor_close_of[open_tok_idx] = close_tok_idx as u32;
+            } else if cand.known_idx == ABBR_TAG_IDX {
+                html.block_actions[open_tok_idx] = BlockHtmlAction::Strip;
+                let open_tok = &html.block_tokens[open_tok_idx];
+                let title = extract_html_attr(&scratch[open_tok.start..open_tok.end], "title", false)
                     .map_or("", trim_ascii_horiz);
                 if title.is_empty() {
-                    actions[close_tok_idx] = BlockHtmlAction::Strip;
+                    html.block_actions[close_tok_idx] = BlockHtmlAction::Strip;
                 } else {
-                    actions[close_tok_idx] = BlockHtmlAction::Emit { text: format!(" ({title})"), sep_eligible: false };
+                    html.block_actions[close_tok_idx] = BlockHtmlAction::Emit {
+                        emit_id: html.arena.push_fmt_paren(title),
+                        sep_eligible: false,
+                        skip_ws_until: NONE_U32,
+                    };
                 }
-            }
-            _ => {
-                actions[open_tok_idx] = token_is_block_cell_sep(cand.known_idx, false)
+            } else {
+                html.block_actions[open_tok_idx] = token_is_block_cell_sep(cand.known_idx, false)
                     .map_or(BlockHtmlAction::Strip, BlockHtmlAction::StripBlockSep);
-                actions[close_tok_idx] = token_is_block_cell_sep(cand.known_idx, true)
+                html.block_actions[close_tok_idx] = token_is_block_cell_sep(cand.known_idx, true)
                     .map_or(BlockHtmlAction::Strip, BlockHtmlAction::StripBlockSep);
             }
         }
     }
 
-    let mut empty_anchor_close: Vec<(usize, usize)> = Vec::new();
-    for (open_tok_idx, close_tok_idx) in defer_links {
-        let mut cursor_pos = tokens[open_tok_idx].end;
-        let close_start = tokens[close_tok_idx].start;
-        let mut has_label = false;
-        for (inner_tok_idx, tok) in tokens.iter().enumerate().take(close_tok_idx).skip(open_tok_idx + 1) {
-            if tok.start > cursor_pos && !trim_ascii_horiz(&scratch[cursor_pos..tok.start]).is_empty() {
-                has_label = true;
-                break;
+    if has_any_anchor {
+        let mut prev_end = 0usize;
+        let mut http_anchor_depth = 0usize;
+        html.anchor_stack.clear();
+
+        for (tok_idx, tok) in html.block_tokens.iter().enumerate() {
+            if let Some(top) = html.anchor_stack.last_mut()
+                && tok.start > prev_end
+                && scratch[prev_end..tok.start].bytes().any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                top.has_label = true;
             }
-            if !matches!(
-                actions[inner_tok_idx],
-                BlockHtmlAction::Strip | BlockHtmlAction::StripBlockSep(_) | BlockHtmlAction::LineBreak
-            ) {
-                has_label = true;
-                break;
+
+            if let Some(frame) = html.anchor_stack.pop_if(|top| top.close_idx as usize == tok_idx) {
+                if frame.is_http {
+                    http_anchor_depth = http_anchor_depth.saturating_sub(1);
+                }
+                let open_tok = &html.block_tokens[frame.open_idx as usize];
+                let raw_open = &scratch[open_tok.start..open_tok.end];
+                let (open_act, close_act) =
+                    format_paired_anchor_actions(raw_open, !frame.has_label, frame.inside_link_label, &mut html.arena);
+                let skip_ws_until = if !frame.has_label { frame.close_idx } else { NONE_U32 };
+                html.block_actions[frame.open_idx as usize] = inline_to_block_action(open_act, skip_ws_until);
+                html.block_actions[frame.close_idx as usize] = inline_to_block_action(close_act, NONE_U32);
+                let emitted_visible = frame.has_label
+                    || !matches!(open_act, InlineHtmlAction::Strip)
+                    || !matches!(close_act, InlineHtmlAction::Strip);
+                if emitted_visible && let Some(parent) = html.anchor_stack.last_mut() {
+                    parent.has_label = true;
+                }
+                prev_end = tok.end;
+                continue;
             }
-            cursor_pos = tok.end;
-        }
-        if !has_label && cursor_pos < close_start && !trim_ascii_horiz(&scratch[cursor_pos..close_start]).is_empty() {
-            has_label = true;
-        }
-        let raw_open = &scratch[tokens[open_tok_idx].start..tokens[open_tok_idx].end];
-        let (open_act, close_act) = format_paired_anchor_actions(raw_open, !has_label, false);
-        actions[open_tok_idx] = inline_to_block_action(open_act);
-        actions[close_tok_idx] = inline_to_block_action(close_act);
-        if !has_label {
-            empty_anchor_close.push((open_tok_idx, close_tok_idx));
+
+            let close_idx = html.anchor_close_of[tok_idx];
+            if close_idx != NONE_U32 {
+                let raw_open = &scratch[tok.start..tok.end];
+                let is_http = html_anchor_is_external_http(raw_open);
+                html.anchor_stack.push(AnchorFrame {
+                    open_idx: tok_idx as u32,
+                    close_idx,
+                    is_http,
+                    inside_link_label: http_anchor_depth > 0,
+                    has_label: false,
+                });
+                if is_http {
+                    http_anchor_depth += 1;
+                }
+                prev_end = tok.end;
+                continue;
+            }
+
+            if matches!(html.block_actions[tok_idx], BlockHtmlAction::Image) && http_anchor_depth > 0 {
+                html.block_actions[tok_idx] = BlockHtmlAction::ImageInLink;
+            }
+            if let Some(top) = html.anchor_stack.last_mut()
+                && !matches!(
+                    html.block_actions[tok_idx],
+                    BlockHtmlAction::Strip | BlockHtmlAction::StripBlockSep(_) | BlockHtmlAction::LineBreak
+                )
+            {
+                top.has_label = true;
+            }
+            prev_end = tok.end;
         }
     }
 
-    if actions.iter().all(|a| matches!(a, BlockHtmlAction::Preserve)) {
+    if html.block_actions.iter().all(|a| matches!(a, BlockHtmlAction::Preserve)) {
         return None;
     }
 
@@ -2455,7 +3382,7 @@ where
     let mut pos = 0usize;
     let mut skip_ws_until_tok: Option<usize> = None;
 
-    for (tok_idx, tok) in tokens.iter().enumerate() {
+    for (tok_idx, tok) in html.block_tokens.iter().enumerate() {
         if tok.start >= body_end {
             break;
         }
@@ -2476,12 +3403,12 @@ where
             }
         }
 
-        if skip_ws_until_tok == Some(tok_idx) {
+        if skip_ws_until_tok.is_some_and(|until| tok_idx >= until) {
             skip_ws_until_tok = None;
         }
 
         let tok_end = tok.end.min(body_end);
-        match &actions[tok_idx] {
+        match html.block_actions[tok_idx] {
             BlockHtmlAction::Preserve => {
                 let raw_tok = &body[tok.start..tok_end];
                 push_gap(
@@ -2501,7 +3428,7 @@ where
             BlockHtmlAction::StripBlockSep(sep) => {
                 line_touched_by_action = true;
                 if emitted_any_visible {
-                    pending_sep = Some(pending_sep.map_or(*sep, |cur| cur.max(*sep)));
+                    pending_sep = Some(pending_sep.map_or(sep, |cur| cur.max(sep)));
                 }
             }
             BlockHtmlAction::LineBreak => {
@@ -2535,8 +3462,32 @@ where
                 line_touched_by_action = true;
                 emitted_any_visible = true;
             }
-            BlockHtmlAction::Emit { text, sep_eligible } => {
-                if *sep_eligible {
+            BlockHtmlAction::ImageInLink => {
+                flush_sep_before_visible(
+                    buf,
+                    &mut pending_sep,
+                    &mut content_start,
+                    &mut line_out_start,
+                    &mut emitted_lines,
+                );
+                emit_html_image(buf, &scratch[tok.start..tok.end], true);
+                line_touched_by_action = true;
+                emitted_any_visible = true;
+            }
+            BlockHtmlAction::OpenAnchorBracket => {
+                flush_sep_before_visible(
+                    buf,
+                    &mut pending_sep,
+                    &mut content_start,
+                    &mut line_out_start,
+                    &mut emitted_lines,
+                );
+                buf.push('[');
+                line_touched_by_action = true;
+                emitted_any_visible = true;
+            }
+            BlockHtmlAction::Emit { emit_id, sep_eligible, skip_ws_until } => {
+                if sep_eligible {
                     flush_sep_before_visible(
                         buf,
                         &mut pending_sep,
@@ -2545,13 +3496,15 @@ where
                         &mut emitted_lines,
                     );
                 }
+                let text = html.arena.get(emit_id);
                 buf.push_str(text);
                 line_touched_by_action = true;
                 if !text.is_empty() {
                     emitted_any_visible = true;
                 }
-                if let Some(&(_, close_tok)) = empty_anchor_close.iter().find(|&&(o, _)| o == tok_idx) {
-                    skip_ws_until_tok = Some(close_tok);
+                if skip_ws_until != NONE_U32 {
+                    let until = skip_ws_until as usize;
+                    skip_ws_until_tok = Some(skip_ws_until_tok.map_or(until, |cur| cur.max(until)));
                 }
             }
         }
@@ -2576,9 +3529,7 @@ where
     }
 
     let range_end = range.end;
-    if buf.len() == block_out_start
-        || buf[block_out_start..].bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>'))
-    {
+    if buf.len() == block_out_start || is_rendered_html_block_empty(&buf[block_out_start..], cont_prefix) {
         buf.truncate(block_out_start);
         finalize_empty_block_removal(input, range_end, buf, buf_len_before, cursor, containers);
         return Some(false);
@@ -2616,6 +3567,11 @@ mod tests {
                 assert!(tag.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
                 assert!(KNOWN_HTML_TAGS.binary_search(tag).is_ok(), "tag {tag:?} missing from KNOWN_HTML_TAGS");
             }
+        }
+        for (idx, &tag) in KNOWN_HTML_TAGS.iter().enumerate() {
+            assert_eq!(lookup_known_html_tag(tag.as_bytes()), Some(idx as u8));
+            assert_eq!(IS_VOID_TAG[idx], VOID_HTML_TAGS.binary_search(&tag).is_ok());
+            assert_eq!(IS_BLOCK_SEP_TAG[idx], BLOCK_SEP_HTML_TAGS.binary_search(&tag).is_ok());
         }
     }
 
@@ -2835,33 +3791,20 @@ fn demo() {
 
     #[test]
     fn html_block_unclosed_lt_scales_linearly_and_preserves_text() {
+        // Output correctness under adversarial inputs; release-mode scaling is enforced in
+        // `post_markdown_bench` rather than asserting wall-clock `Duration` inside debug tests.
         let lt_run = "<".repeat(8_000);
         let unclosed_open = format!("<div>\n{lt_run}");
-        let start = std::time::Instant::now();
-        let out_open = adapt_post_markdown(&unclosed_open);
-        let elapsed_open = start.elapsed();
-        assert_eq!(out_open.as_ref(), unclosed_open);
-        assert!(
-            elapsed_open < std::time::Duration::from_millis(40),
-            "unclosed `<` inside HTML block degraded super-linearly: {elapsed_open:?}"
-        );
+        assert_borrowed(&unclosed_open);
 
         let closed_wrap = format!("<div>\n{lt_run}\n</div>");
-        let start_closed = std::time::Instant::now();
-        let out_closed = adapt_post_markdown(&closed_wrap);
-        let elapsed_closed = start_closed.elapsed();
-        assert_eq!(out_closed.as_ref(), lt_run);
-        assert!(
-            elapsed_closed < std::time::Duration::from_millis(40),
-            "closed div wrapping unclosed `<` degraded super-linearly: {elapsed_closed:?}"
-        );
+        assert_eq!(adapt_post_markdown(&closed_wrap).as_ref(), lt_run);
 
         let unclosed_quotes = format!("<div>\n{}\n</div>", "<a title=\"x ".repeat(1_000));
-        let start_q = std::time::Instant::now();
-        let out_q = adapt_post_markdown(&unclosed_quotes);
-        let elapsed_q = start_q.elapsed();
-        assert_eq!(out_q.as_ref(), "<a title=\"x ".repeat(1_000));
-        assert!(elapsed_q < std::time::Duration::from_millis(40), "unclosed quotes took {elapsed_q:?}");
+        assert_eq!(adapt_post_markdown(&unclosed_quotes).as_ref(), "<a title=\"x ".repeat(1_000));
+
+        let empty_anchors = format!("<div>\n{}\n</div>", "<a href=x></a>".repeat(285));
+        assert_eq!(adapt_post_markdown(&empty_anchors).as_ref(), "x".repeat(285));
     }
 
     #[test]
@@ -2958,6 +3901,134 @@ fn demo() {
             )
             .as_ref(),
             "hi [link pic](https://example.com/b)"
+        );
+    }
+
+    #[test]
+    fn mf3_html_block_preserves_literal_gt() {
+        // MF-3: HTML blocks that render to literal `>` must not be stripped as blockquote quotes.
+        assert_eq!(adapt_post_markdown("前\n\n<div>></div>\n\n后").as_ref(), "前\n\n>\n\n后");
+        assert_eq!(adapt_post_markdown("<div>></div>").as_ref(), ">");
+        assert_eq!(adapt_post_markdown("> <div>></div>").as_ref(), "> >");
+        assert_eq!(adapt_post_markdown("> <div></div>").as_ref(), "");
+        // A blank line inside a blockquote terminates a CommonMark type-6 HTML block; keep all
+        // three lines in one HTML block so multi-line continuation stripping is exercised directly.
+        assert_eq!(adapt_post_markdown("> <div>\n> <span></span>\n> </div>").as_ref(), "");
+        assert_eq!(adapt_post_markdown("> <div>\n> 正文\n> </div>").as_ref(), "> 正文");
+        assert_eq!(adapt_post_markdown("> <div>\n> >\n> </div>").as_ref(), "> >");
+    }
+
+    #[test]
+    fn mf4_footnote_preserves_fenced_code_block_newline() {
+        // MF-4: Fenced code blocks inside footnote definitions keep their leading newline.
+        assert_eq!(
+            adapt_post_markdown("参考[^1]\n\n[^1]:\n    ```rust\n    let x = 1;\n    ```").as_ref(),
+            "参考[1]\n\n[1]\n    ```rust\n    let x = 1;\n    ```"
+        );
+        assert_eq!(
+            adapt_post_markdown("参考[^1]\n\n[^1]:\n    ~~~\n    let y = 2;\n    ~~~").as_ref(),
+            "参考[1]\n\n[1]\n    ~~~\n    let y = 2;\n    ~~~"
+        );
+        assert_eq!(adapt_post_markdown("参考[^1]\n\n[^1]:\n    `inline`").as_ref(), "参考[1]\n\n[1] `inline`");
+        assert_eq!(adapt_post_markdown("参考[^1]\n\n[^1]:\n    ```inline```").as_ref(), "参考[1]\n\n[1] ```inline```");
+    }
+
+    #[test]
+    fn mf5_unquoted_void_attr_and_nospace_self_closing_tag() {
+        // MF-5: Unquoted self-closing void attributes do not swallow `/`, while XHTML `<span .../>` is honored.
+        assert_eq!(adapt_post_markdown("<img src=https://example.com/a.png/>").as_ref(), "https://example.com/a.png");
+        assert_eq!(
+            adapt_post_markdown("<img src=https://example.com/a.png alt=图/>").as_ref(),
+            "[图](https://example.com/a.png)"
+        );
+        assert_eq!(
+            adapt_post_markdown("<img src=\"https://example.com/a.png/\">").as_ref(),
+            "https://example.com/a.png/"
+        );
+        assert_eq!(
+            adapt_post_markdown("hello<span class=\"x\"/>world</span>").as_ref(),
+            "hello<span class=\"x\"/>world</span>"
+        );
+        assert_eq!(
+            adapt_post_markdown("<div><span class=\"x\"/>world</span></div>").as_ref(),
+            "<span class=\"x\"/>world</span>"
+        );
+        assert_eq!(
+            adapt_post_markdown("<a href=https://example.com/dir/>dir</a>").as_ref(),
+            "[dir](https://example.com/dir/)"
+        );
+    }
+
+    #[test]
+    fn mf6_link_and_image_destinations_wrap_parens_and_spaces() {
+        // MF-6: Link destinations with `)` or spaces are wrapped in `<...>` in both anchors and images.
+        assert_eq!(
+            adapt_post_markdown("<a href=\"https://example.com/foo)bar\">wiki</a>").as_ref(),
+            "[wiki](<https://example.com/foo)bar>)"
+        );
+        assert_eq!(
+            adapt_post_markdown("<a href=\"https://en.wikipedia.org/wiki/Foo_(bar)\">wiki</a>").as_ref(),
+            "[wiki](<https://en.wikipedia.org/wiki/Foo_(bar)>)"
+        );
+        assert_eq!(
+            adapt_post_markdown("<a href=\"https://example.com/a b\">sp</a>").as_ref(),
+            "[sp](<https://example.com/a b>)"
+        );
+        assert_eq!(
+            adapt_post_markdown("<img src=\"https://example.com/a b.png\" alt=\"图\">").as_ref(),
+            "[图](<https://example.com/a b.png>)"
+        );
+        assert_eq!(
+            adapt_post_markdown("<img src=\"https://example.com/a)b.png\" alt=\"图\">").as_ref(),
+            "[图](<https://example.com/a)b.png>)"
+        );
+    }
+
+    #[test]
+    fn nested_anchors_linked_images_and_email_autolink_in_link_label() {
+        // MF-2 + Suggestions #2/#3: Empty anchors, nested anchors, <a><img></a>, and Email autolink inside link label.
+        assert_eq!(adapt_post_markdown("<div>\n<a href=x></a><a href=y></a>\n</div>").as_ref(), "xy");
+        assert_eq!(adapt_post_markdown("<div>\n<a href=x></a>\n<a href=y></a>\n</div>").as_ref(), "x\ny");
+        assert_eq!(adapt_post_markdown("<a href=\"https://a.com\"><a></a></a>").as_ref(), "https://a.com");
+        assert_eq!(adapt_post_markdown("<div><a href=\"https://a.com\"><a></a></a></div>").as_ref(), "https://a.com");
+        assert_eq!(
+            adapt_post_markdown("<a href=\"https://a.com\"><a href=\"javascript:alert(1)\"></a></a>").as_ref(),
+            "https://a.com"
+        );
+        assert_eq!(
+            adapt_post_markdown("<div><a href=\"https://a.com\"><a href=\"javascript:alert(1)\"></a></a></div>")
+                .as_ref(),
+            "https://a.com"
+        );
+        assert_eq!(
+            adapt_post_markdown("<a href=\"https://a.com\">foo <a href=\"https://b.com\">bar</a></a>").as_ref(),
+            "[foo bar (https://b.com)](https://a.com)"
+        );
+        assert_eq!(
+            adapt_post_markdown("<div><a href=\"https://a.com\">foo <a href=\"https://b.com\">bar</a></a></div>")
+                .as_ref(),
+            "[foo bar (https://b.com)](https://a.com)"
+        );
+        assert_eq!(
+            adapt_post_markdown(
+                "<a href=\"https://example.com\"><img src=\"https://example.com/a.png\" alt=\"图\"></a>"
+            )
+            .as_ref(),
+            "[图](https://example.com)"
+        );
+        assert_eq!(
+            adapt_post_markdown(
+                "<div><a href=\"https://example.com\"><img src=\"https://example.com/a.png\" alt=\"图\"></a></div>"
+            )
+            .as_ref(),
+            "[图](https://example.com)"
+        );
+        assert_eq!(
+            adapt_post_markdown(
+                "<span>hi</span> [outer <ops@example.com> <a href=\"https://b.com\">inner</a>](https://a.com)"
+            )
+            .as_ref(),
+            "hi [outer ops@example.com inner (https://b.com)](https://a.com)"
         );
     }
 }
