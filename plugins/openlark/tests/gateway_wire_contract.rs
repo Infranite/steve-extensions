@@ -3378,3 +3378,185 @@ async fn chat_changes_emit_space_updated_and_ignore_noisy_unavatar_updates() {
 
     let _ = stop_tx.send(true);
 }
+
+#[tokio::test]
+async fn self_sender_carries_same_union_id_as_hello_self_principal() {
+    use steve_channel_api::{HistoryReq, IdentityKey, IdentityKeyKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::full()).await;
+    {
+        let mut st = gw.state.lock().await;
+        // Backfill message where gateway `to_user()` omits `union_id` on `sender`.
+        st.messages.insert(
+            "7200000000000000901".to_string(),
+            json!({
+                "id": "7200000000000000901",
+                "om": "om_backfill_self_901",
+                "chat": SPACE_ID,
+                "sender": { "id": ME, "name": "Ada", "kind": "user" },
+                "created_ms": 1_730_000_090_000_i64,
+                "content": { "type": "text", "text": "backfill from self without union_id" }
+            }),
+        );
+    }
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let hello = driver.hello().await.unwrap();
+
+    // Verify openlark v0.3.3 realm derivation from tenant_id (`acme` -> `lark-acme`)
+    // and self_principal keys carried on ChannelHello.
+    assert_eq!(hello.realm.as_str(), "lark-acme");
+    let expected_union = IdentityKey::new(IdentityKeyKind::UnionId, "on_self_100");
+    let expected_email = IdentityKey::new(IdentityKeyKind::Email, "ada@acme.example");
+    assert!(
+        hello.self_principal.cross_app_keys.contains(&expected_union),
+        "hello.self_principal must carry union_id: {:?}",
+        hello.self_principal.cross_app_keys
+    );
+
+    let (_sub, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+    {
+        let mut st = gw.state.lock().await;
+        // 1. Realtime owner message whose wire sender omits `union_id`.
+        st.broadcast_change(json!({
+            "kind": "message",
+            "op": "upsert",
+            "chat": SPACE_ID,
+            "mine": true,
+            "at_ms": 1_730_000_091_000_i64,
+            "message": {
+                "id": "7200000000000000902",
+                "om": "om_realtime_self_902",
+                "chat": SPACE_ID,
+                "sender": { "id": ME, "name": "Ada", "kind": "user" },
+                "created_ms": 1_730_000_091_000_i64,
+                "content": { "type": "text", "text": "realtime from self without union_id" }
+            }
+        }));
+        // 2. Non-self peer sharing identical display_name ("Ada") must NOT inherit self UnionId.
+        st.broadcast_change(json!({
+            "kind": "message",
+            "op": "upsert",
+            "chat": SPACE_ID,
+            "mine": false,
+            "at_ms": 1_730_000_092_000_i64,
+            "message": {
+                "id": "7200000000000000903",
+                "om": "om_realtime_peer_903",
+                "chat": SPACE_ID,
+                "sender": { "id": PEER, "name": "Ada", "kind": "user" },
+                "created_ms": 1_730_000_092_000_i64,
+                "content": { "type": "text", "text": "peer sharing display name" }
+            }
+        }));
+        // 3. Realtime owner message edit (`editor`) omitting `union_id`.
+        st.broadcast_change(json!({
+            "kind": "message",
+            "op": "update",
+            "chat": SPACE_ID,
+            "mine": true,
+            "edited_ms": 1_730_000_093_500_i64,
+            "at_ms": 1_730_000_093_500_i64,
+            "message": {
+                "id": "7200000000000000902",
+                "om": "om_realtime_self_902",
+                "chat": SPACE_ID,
+                "sender": { "id": ME, "name": "Ada", "kind": "user" },
+                "created_ms": 1_730_000_091_000_i64,
+                "edited_ms": 1_730_000_093_500_i64,
+                "content": { "type": "text", "text": "edited from self" }
+            }
+        }));
+        // 4. Realtime owner reaction (`actor`) omitting `union_id`.
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": "upsert",
+            "message_id": "7200000000000000903",
+            "chat": SPACE_ID,
+            "mine": true,
+            "at_ms": 1_730_000_094_000_i64,
+            "reaction": {
+                "action": "add",
+                "emoji": "THUMBSUP",
+                "user": { "id": ME, "kind": "user" },
+                "at_ms": 1_730_000_094_000_i64,
+                "mine": true,
+                "auto": false
+            }
+        }));
+    }
+
+    let ev_self = next_event(&mut rx, |e| {
+        matches!(e, InboundEvent::MessageCreated(m) if m.locator.source_id.as_ref().map(|s| s.as_str()) == Some("7200000000000000902"))
+    })
+    .await;
+    let InboundEvent::MessageCreated(m_self) = ev_self else { unreachable!() };
+    assert!(
+        m_self.sender.cross_app_keys.contains(&expected_union),
+        "realtime owner MessageCreated.sender must carry hello self UnionId, got {:?}",
+        m_self.sender.cross_app_keys
+    );
+    assert!(
+        m_self.sender.cross_app_keys.contains(&expected_email),
+        "realtime owner MessageCreated.sender must carry hello self Email, got {:?}",
+        m_self.sender.cross_app_keys
+    );
+
+    let ev_peer = next_event(&mut rx, |e| {
+        matches!(e, InboundEvent::MessageCreated(m) if m.locator.source_id.as_ref().map(|s| s.as_str()) == Some("7200000000000000903"))
+    })
+    .await;
+    let InboundEvent::MessageCreated(m_peer) = ev_peer else { unreachable!() };
+    assert!(
+        !m_peer.sender.cross_app_keys.contains(&expected_union),
+        "non-self peer with matching display name must NEVER inherit owner UnionId"
+    );
+    assert!(
+        !m_peer.sender.cross_app_keys.contains(&expected_email),
+        "non-self peer with matching display name must NEVER inherit owner Email"
+    );
+
+    let ev_edit = next_event(&mut rx, |e| matches!(e, InboundEvent::MessageEdited(_))).await;
+    let InboundEvent::MessageEdited(edit) = ev_edit else { unreachable!() };
+    let editor = edit.editor.as_ref().expect("owner MessageEdited must include editor");
+    assert!(
+        editor.cross_app_keys.contains(&expected_union),
+        "owner MessageEdited.editor must carry hello self UnionId, got {:?}",
+        editor.cross_app_keys
+    );
+
+    let ev_rx = next_event(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let InboundEvent::ReactionChanged(rct) = ev_rx else { unreachable!() };
+    assert!(
+        rct.actor.cross_app_keys.contains(&expected_union),
+        "owner ReactionChanged.actor must carry hello self UnionId, got {:?}",
+        rct.actor.cross_app_keys
+    );
+
+    // 5. History backfill event for owner message omitting `union_id`.
+    let hist = driver
+        .list_history(HistoryReq {
+            space_id: common::SPACE_OC_ID.into(),
+            from_ms: TimestampMs::new(1_730_000_089_000),
+            to_ms: TimestampMs::new(1_730_000_091_000),
+            limit: 10,
+            order: HistoryOrder::Asc,
+            page_token: None,
+        })
+        .await
+        .unwrap();
+    let backfill_self = hist
+        .messages
+        .iter()
+        .find(|m| m.locator.source_id.as_ref().map(|s| s.as_str()) == Some("7200000000000000901"))
+        .expect("backfill message present");
+    assert!(
+        backfill_self.sender.cross_app_keys.contains(&expected_union),
+        "backfill owner MessageCreated.sender must carry hello self UnionId, got {:?}",
+        backfill_self.sender.cross_app_keys
+    );
+
+    let _ = stop_tx.send(true);
+}
