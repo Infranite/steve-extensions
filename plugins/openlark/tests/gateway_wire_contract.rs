@@ -30,7 +30,7 @@ use steve_channel_api::{
     SpaceListReq, StreamGapReason, SubscribeFrom, SubscribeReq, SubscriptionId, SystemNoticeKind, TenantKind,
     ThreadHistoryReq, ThreadId, ThreadTarget, TimestampMs,
 };
-use steve_plugin_openlark::driver::OpenLarkDriver;
+use steve_plugin_openlark::driver::{OpenLarkDriver, ReactionClock};
 use steve_plugin_openlark::gateway::wire;
 use tokio::sync::watch;
 
@@ -2610,11 +2610,50 @@ async fn recv_msg_and_ack(
 
 #[tokio::test]
 async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_blocks_live_messages() {
+    struct ManualReactionClock {
+        now: std::sync::Mutex<std::time::Instant>,
+        notify: tokio::sync::Notify,
+    }
+    impl ManualReactionClock {
+        fn new() -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                now: std::sync::Mutex::new(std::time::Instant::now()),
+                notify: tokio::sync::Notify::new(),
+            })
+        }
+        fn advance(&self, delta: Duration) {
+            *self.now.lock().unwrap() += delta;
+            self.notify.notify_waiters();
+        }
+    }
+    impl ReactionClock for ManualReactionClock {
+        fn now(&self) -> std::time::Instant {
+            *self.now.lock().unwrap()
+        }
+        fn sleep_until(
+            &self,
+            deadline: std::time::Instant,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                loop {
+                    let notified = self.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if *self.now.lock().unwrap() >= deadline {
+                        return;
+                    }
+                    notified.await;
+                }
+            })
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
+    let (gate1_tx, gate1_rx) = watch::channel(false);
     let mut state = GatewayState::minimal();
     state.features.push("im.v1".to_string());
     state.scopes = vec!["chats.read".to_string(), "messages.read".to_string()];
-    state.reactions_list_delay = Some(Duration::from_millis(120));
+    state.reactions_list_gate = Some(gate1_rx);
     state.reactions.insert(
         "7200000000000000801".to_string(),
         vec![json!({ "emoji": "OK", "count": 1, "users": [ME], "mine": true })],
@@ -2638,14 +2677,17 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
     settings.timing.reaction_hydrate_timeout = Duration::from_millis(200);
     settings.timing.fallback_reaction_cooldown = Duration::from_millis(120);
     settings.timing.fallback_reaction_window = Duration::from_millis(250);
-    let driver = OpenLarkDriver::start(settings.clone(), stop_rx);
+    let clock1 = ManualReactionClock::new();
+    let driver = OpenLarkDriver::start_with_reaction_clock(settings.clone(), stop_rx, clock1.clone());
     let _hello = driver.hello().await.unwrap();
     gw.wait_for_subscribe_gen(0).await;
 
     let (sub1, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
 
     // 1. Multiple duplicate fallback changes for two messages BEFORE a live message in the same
-    // batch: live message must arrive first, and only ONE batched `reactions.list` RPC is sent.
+    // batch: hold `reactions.list` behind an explicit gate so the live message must arrive before
+    // the fallback RPC is released, then verify ONE coalesced `reactions.list` RPC is sent.
+    let rpc_notify_1 = gw.state.lock().await.rpc_started_notify.clone();
     gw.state.lock().await.broadcast_changes_batch(vec![
         json!({ "kind": "reaction", "op": "update", "chat": SPACE_ID, "message_id": "7200000000000000801", "at_ms": 1_730_000_050_001_i64 }),
         json!({ "kind": "reaction", "op": "update", "chat": SPACE_ID, "message_id": "7200000000000000801", "at_ms": 1_730_000_050_002_i64 }),
@@ -2666,22 +2708,31 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
         }),
     ]);
 
+    let start_wait_1 = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let notified = rpc_notify_1.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if gw.state.lock().await.rpc_started.iter().any(|(m, _)| m == "reactions.list") {
+            break;
+        }
+        let rem = start_wait_1.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::timeout(rem, notified).await.expect("reactions.list did not start");
+    }
+    recv_msg_and_ack(&driver, &sub1.subscription, &mut rx, "7200000000000000803").await;
+    let _ = gate1_tx.send(true);
+
     let mut observed = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while observed.len() < 3 {
+    while observed.len() < 2 {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         let batch = tokio::time::timeout(rem, rx.recv()).await.expect("timed out waiting for events").unwrap();
         let seq = batch.seq;
         observed.extend(batch.events);
         driver.ack(AckBatchReq { subscription: sub1.subscription.clone(), seq }).await.unwrap();
     }
-    assert!(
-        matches!(&observed[0].payload, InboundEvent::MessageCreated(m) if m.locator.source_id.as_ref().map(|s| s.as_str()) == Some("7200000000000000803")),
-        "live message must be emitted before deferred fallback reaction RPC completes: got {:?}",
-        observed.iter().map(|e| &e.payload).collect::<Vec<_>>()
-    );
+    assert!(matches!(&observed[0].payload, InboundEvent::ReactionChanged(_)));
     assert!(matches!(&observed[1].payload, InboundEvent::ReactionChanged(_)));
-    assert!(matches!(&observed[2].payload, InboundEvent::ReactionChanged(_)));
 
     let list_calls_1: Vec<Vec<String>> = gw
         .state
@@ -2698,7 +2749,7 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
     // 2. A batch with 115 distinct fallback message IDs splits into two RPCs (100 + 15) with ZERO drops.
     {
         let mut st = gw.state.lock().await;
-        st.reactions_list_delay = None;
+        st.reactions_list_gate = None;
         st.rpc_calls.clear();
         let mut items = Vec::with_capacity(116);
         for i in 0..115_u64 {
@@ -2736,6 +2787,7 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
     let queried_all: std::collections::HashSet<String> = list_calls_2.into_iter().flatten().collect();
     assert_eq!(queried_all.len(), 115);
     assert!(driver.reaction_worker_metrics().batch_cap_deferred >= 1);
+    clock1.advance(settings.timing.fallback_reaction_window);
 
     // 3a. Failed fallback `reactions.list` enters cooldown without blocking live traffic, keeps both
     //     806 and 808 queued, and delivers both once cooldown expires.
@@ -2792,6 +2844,7 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
     driver.flush_reaction_worker().await;
     let cooldown_calls_during = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "reactions.list").count();
     assert_eq!(cooldown_calls_during, 1, "subsequent fallback reaction must wait in queue during cooldown");
+    clock1.advance(settings.timing.fallback_reaction_cooldown);
 
     let mut retried_msgs = std::collections::HashSet::new();
     let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -2814,21 +2867,40 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
     let metrics_3a = driver.reaction_worker_metrics();
     assert!(metrics_3a.list_rpc_retries >= 1);
     assert!(metrics_3a.cooldown_deferred >= 1);
+    clock1.advance(settings.timing.fallback_reaction_window);
 
     // 3b. Timed-out fallback `reactions.list` triggers cooldown and auto-retries when latency recovers.
-    {
+    let (gate3b_tx, gate3b_rx) = watch::channel(false);
+    let rpc_notify_3b = {
         let mut st = gw.state.lock().await;
-        st.reactions_list_delay = Some(Duration::from_millis(320));
+        st.reactions_list_gate = Some(gate3b_rx);
+        st.rpc_started.clear();
+        let notify = st.rpc_started_notify.clone();
         st.broadcast_change(json!({
             "kind": "reaction", "op": "update", "chat": SPACE_ID, "message_id": "7200000000000000811", "at_ms": 1_730_000_053_000_i64
         }));
+        notify
+    };
+    let start_wait_3b = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let notified = rpc_notify_3b.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if gw.state.lock().await.rpc_started.iter().any(|(m, _)| m == "reactions.list") {
+            break;
+        }
+        let rem = start_wait_3b.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::timeout(rem, notified).await.expect("timed out waiting for reactions.list start");
     }
+    clock1.advance(settings.timing.reaction_hydrate_timeout);
     let timeout_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while driver.reaction_worker_metrics().list_rpc_timeouts == 0 {
         assert!(tokio::time::Instant::now() < timeout_deadline, "timed out waiting for reactions.list timeout metric");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    gw.state.lock().await.reactions_list_delay = None;
+    gw.state.lock().await.reactions_list_gate = None;
+    let _ = gate3b_tx.send(true);
+    clock1.advance(settings.timing.fallback_reaction_cooldown);
     let recovered_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let rem = recovered_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2866,7 +2938,8 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
     let mut settings2 = gw2.settings(dir2.path());
     settings2.timing.fallback_reaction_window = Duration::from_millis(400);
     settings2.timing.fallback_reaction_cooldown = Duration::from_millis(40);
-    let driver2 = OpenLarkDriver::start(settings2, stop_rx2);
+    let clock2 = ManualReactionClock::new();
+    let driver2 = OpenLarkDriver::start_with_reaction_clock(settings2.clone(), stop_rx2, clock2.clone());
     let _ = driver2.hello().await.unwrap();
     gw2.wait_for_subscribe_gen(0).await;
     let (sub2, mut rx2) = driver2.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
@@ -2943,6 +3016,7 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
         "per-window cap must bound in-window fallback reactions.list RPCs to 6"
     );
     assert!(driver2.reaction_worker_metrics().window_cap_deferred >= 1);
+    clock2.advance(settings2.timing.fallback_reaction_window);
 
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while seen_window_reactions.len() < 8 {
