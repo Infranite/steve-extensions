@@ -906,6 +906,141 @@ async fn outbound_send_reply_edit_recall_reactions_and_upload_match_deny_unknown
 }
 
 #[tokio::test]
+async fn outbound_post_markdown_adapter_works_for_send_and_edit_with_and_without_mentions() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::full()).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let hello = driver.hello().await.unwrap();
+    let self_id = hello.self_principal.id.clone();
+
+    // 1. Outbound send WITHOUT @: heading + table + fenced code block.
+    let no_mention_content = MessageContent::from_blocks(
+        vec![
+            ContentBlock::Heading { level: 2, inlines: vec![InlineNode::text("巡检报告")] },
+            ContentBlock::Paragraph {
+                inlines: vec![InlineNode::text("| 节点 | 状态 |\n|---|---|\n| edge-1 | **正常** |")],
+            },
+            ContentBlock::CodeBlock {
+                language: Some("markdown".into()),
+                code: "# 保留井号\n| a | b |\n|---|---|".into(),
+            },
+        ],
+        ContentProvenance::default(),
+    );
+    let sent_no_at = driver
+        .send_message(SendMessageReq {
+            idempotency_key: IdempotencyKey::new("idem-post-md-no-at"),
+            expected_sender: self_id.clone(),
+            expected_mode: AccountMode::DelegatedUser,
+            target: OutboundTarget::main_timeline(SPACE_ID),
+            content: no_mention_content,
+            silent: false,
+            suppress_link_previews: false,
+        })
+        .await
+        .unwrap();
+
+    // 2. Outbound send WITH @ inside heading + table.
+    let with_mention_content = MessageContent::from_blocks(
+        vec![
+            ContentBlock::Heading {
+                level: 3,
+                inlines: vec![
+                    InlineNode::text("待确认 "),
+                    InlineNode::mention_user(PrincipalRef::human(PEER, "Bob"), false),
+                ],
+            },
+            ContentBlock::Paragraph {
+                inlines: vec![InlineNode::text("| 责任人 | 事项 |\n|---|---|\n| @Bob | 上线检查 |")],
+            },
+        ],
+        ContentProvenance::default(),
+    );
+    let _sent_with_at = driver
+        .send_message(SendMessageReq {
+            idempotency_key: IdempotencyKey::new("idem-post-md-with-at"),
+            expected_sender: self_id.clone(),
+            expected_mode: AccountMode::DelegatedUser,
+            target: OutboundTarget::main_timeline(SPACE_ID),
+            content: with_mention_content,
+            silent: false,
+            suppress_link_previews: false,
+        })
+        .await
+        .unwrap();
+
+    // 3. Edit message ALSO goes through `render_outbound_content` adapter.
+    driver
+        .edit_message(EditMessageReq {
+            idempotency_key: IdempotencyKey::new("idem-post-md-edit"),
+            expected_sender: self_id,
+            expected_mode: AccountMode::DelegatedUser,
+            target: sent_no_at.locator.clone(),
+            content: MessageContent::from_blocks(
+                vec![
+                    ContentBlock::Heading { level: 1, inlines: vec![InlineNode::text("已更新")] },
+                    ContentBlock::Paragraph {
+                        inlines: vec![InlineNode::text("| 节点 | 状态 |\n|---|---|\n| edge-1 | 已恢复 |")],
+                    },
+                ],
+                ContentProvenance::default(),
+            ),
+        })
+        .await
+        .unwrap();
+
+    let calls = gw.state.lock().await.rpc_calls.clone();
+    let sends: Vec<StrictMessagesSend> = calls
+        .iter()
+        .filter(|(m, _)| m == "messages.send")
+        .map(|(_, p)| serde_json::from_value(p.clone()).expect("StrictMessagesSend"))
+        .collect();
+    assert_eq!(sends.len(), 2);
+
+    assert!(sends[0].mentions.is_empty());
+    match &sends[0].content {
+        common::StrictOutboundContent::Post { title, markdown, attachments } => {
+            assert_eq!(title, &None);
+            assert!(attachments.is_empty());
+            assert_eq!(
+                markdown,
+                "**巡检报告**\n\n- 节点：edge-1；状态：**正常**\n\n```markdown\n# 保留井号\n| a | b |\n|---|---|\n```"
+            );
+        }
+        other => panic!("expected Content::Post, got {other:?}"),
+    }
+
+    assert_eq!(sends[1].mentions.len(), 1);
+    assert_eq!(sends[1].mentions[0].user, PEER);
+    match &sends[1].content {
+        common::StrictOutboundContent::Post { title, markdown, attachments } => {
+            assert_eq!(title, &None);
+            assert!(attachments.is_empty());
+            assert_eq!(markdown, "**待确认 @Bob**\n\n- 责任人：@Bob；事项：上线检查");
+        }
+        other => panic!("expected Content::Post, got {other:?}"),
+    }
+
+    let edits: Vec<StrictMessagesEdit> = calls
+        .iter()
+        .filter(|(m, _)| m == "messages.edit")
+        .map(|(_, p)| serde_json::from_value(p.clone()).expect("StrictMessagesEdit"))
+        .collect();
+    assert_eq!(edits.len(), 1);
+    match &edits[0].content {
+        common::StrictOutboundContent::Post { title, markdown, attachments } => {
+            assert_eq!(title, &None);
+            assert!(attachments.is_empty());
+            assert_eq!(markdown, "**已更新**\n\n- 节点：edge-1；状态：已恢复");
+        }
+        other => panic!("expected Content::Post, got {other:?}"),
+    }
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
 async fn history_thread_history_get_messages_spaces_members_and_org_directory_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = GatewayState::full();
