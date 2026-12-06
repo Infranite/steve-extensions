@@ -17,6 +17,7 @@ pub mod gateway;
 pub mod idem;
 pub mod map;
 pub mod name_book;
+pub mod post_markdown;
 pub mod store;
 
 /// Plugin version injected at release time (`STEVE_PLUGIN_VERSION`), falling back to Cargo's
