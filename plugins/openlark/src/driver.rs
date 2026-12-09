@@ -7383,6 +7383,7 @@ mod tests {
                     id: msg_id.to_string(),
                     om: None,
                     chat: chat.to_string(),
+                    root: None,
                     thread: None,
                     parent: None,
                     sender: Default::default(),

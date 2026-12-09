@@ -1075,6 +1075,7 @@ async fn history_thread_history_get_messages_spaces_members_and_org_directory_ro
             json!({
                 "id": id,
                 "chat": SPACE_ID,
+                "root": "7200000000000000501",
                 "thread": "7200000000000000501",
                 "sender": { "id": PEER, "name": "Bob", "kind": "user" },
                 "created_ms": 1_730_000_010_000_i64 + i * 1_000,

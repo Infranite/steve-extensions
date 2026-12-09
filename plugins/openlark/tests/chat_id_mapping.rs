@@ -296,6 +296,7 @@ async fn cold_oc_space_calls_resolve_to_decimal_ids_and_attribute_echoes() {
         json!({
             "id": "7200000000000000201",
             "chat": TOP_INT,
+            "root": "7200000000000000200",
             "thread": "7200000000000000200",
             "sender": { "id": PEER, "name": "Bob", "kind": "user" },
             "created_ms": base_ts + 500,
@@ -739,6 +740,192 @@ async fn unnamed_spaces_return_empty_name_and_malformed_or_unknown_oc_fail_hones
 
     let missing_err = driver.get_space(&RemoteSpaceId::from("oc_ffffffffffffffffffffffffffffffff")).await.unwrap_err();
     assert_eq!(missing_err.code, ChannelErrorCode::SpaceNotFound);
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn group_quote_reply_keeps_root_locator_without_thread_id_while_topic_sets_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(strict_state_with_prod_shapes()).await;
+    let harness = gw.harness();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let hello = driver.hello().await.unwrap();
+    gw.wait_for_subscribe_gen(0).await;
+    let (_sub, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+
+    // 1. Nested group quote reply C -> B -> A via realtime push and history read.
+    let grp_internal = RemoteSpaceId::from(GRP_INT);
+    let grp_oc = RemoteSpaceId::from(GRP_OC);
+    let loc_a = harness.inject_peer_message(&grp_internal, MessageContent::plain("msg a"), None, None).await;
+    let id_a = loc_a.source_id.clone().unwrap().as_str().to_string();
+    let _ = next_event(&driver, &mut rx, "msg_a", |e| match e {
+        InboundEvent::MessageCreated(m) if m.locator.source_id.as_ref().map(|s| s.as_str()) == Some(id_a.as_str()) => {
+            Some(m.clone())
+        }
+        _ => None,
+    })
+    .await;
+
+    let loc_b = harness.inject_peer_quote_reply(&grp_internal, MessageContent::plain("reply b"), &id_a, &id_a).await;
+    let id_b = loc_b.source_id.clone().unwrap().as_str().to_string();
+    let ev_b = next_event(&driver, &mut rx, "msg_b", |e| match e {
+        InboundEvent::MessageCreated(m) if m.locator.source_id.as_ref().map(|s| s.as_str()) == Some(id_b.as_str()) => {
+            Some(m.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(ev_b.thread_id, None);
+    assert_eq!(ev_b.root_locator, Some(MessageLocator::from_source(grp_oc.clone(), id_a.as_str())));
+    assert_eq!(ev_b.reply_to, Some(MessageLocator::from_source(grp_oc.clone(), id_a.as_str())));
+
+    let loc_c = harness.inject_peer_quote_reply(&grp_internal, MessageContent::plain("reply c"), &id_a, &id_b).await;
+    let id_c = loc_c.source_id.clone().unwrap().as_str().to_string();
+    let ev_c = next_event(&driver, &mut rx, "msg_c", |e| match e {
+        InboundEvent::MessageCreated(m) if m.locator.source_id.as_ref().map(|s| s.as_str()) == Some(id_c.as_str()) => {
+            Some(m.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(ev_c.thread_id, None);
+    assert_eq!(ev_c.root_locator, Some(MessageLocator::from_source(grp_oc.clone(), id_a.as_str())));
+    assert_eq!(ev_c.reply_to, Some(MessageLocator::from_source(grp_oc.clone(), id_b.as_str())));
+
+    // 2. Reply to C on MainTimeline sends `in_thread: false`, returns `thread_id: None`, and keeps `root_locator = A`.
+    let sent = driver
+        .send_message(SendMessageReq {
+            idempotency_key: IdempotencyKey::new("idem_quote_c"),
+            expected_sender: hello.self_principal.id.clone(),
+            expected_mode: AccountMode::DelegatedUser,
+            target: OutboundTarget {
+                space_id: grp_oc.clone(),
+                thread: ThreadTarget::MainTimeline,
+                reply_to: Some(MessageLocator::from_source(grp_oc.clone(), id_c.as_str())),
+                broadcast_to_space: false,
+            },
+            content: MessageContent::plain("quote c"),
+            silent: false,
+            suppress_link_previews: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(sent.thread_id, None);
+    let sent_id = sent.locator.source_id.clone().unwrap().as_str().to_string();
+
+    {
+        let st = gw.state.lock().await;
+        let reply_call =
+            st.rpc_calls.iter().rev().find(|(m, _)| m == "messages.reply").expect("expected messages.reply call");
+        assert_eq!(reply_call.1["in_thread"], false);
+        assert!(reply_call.1.get("thread").is_none_or(Value::is_null));
+    }
+
+    let grp_hist = driver
+        .list_history(HistoryReq {
+            space_id: grp_oc.clone(),
+            from_ms: TimestampMs::new(0),
+            to_ms: TimestampMs::new(TimestampMs::now_utc().as_i64() + 60_000),
+            limit: 20,
+            order: HistoryOrder::Asc,
+            page_token: None,
+        })
+        .await
+        .unwrap();
+    let hist_c = grp_hist
+        .messages
+        .iter()
+        .find(|m| m.locator.source_id.as_ref().map(|s| s.as_str()) == Some(id_c.as_str()))
+        .expect("missing C in history");
+    assert_eq!(hist_c.thread_id, None);
+    assert_eq!(hist_c.root_locator, ev_c.root_locator);
+    assert_eq!(hist_c.reply_to, ev_c.reply_to);
+
+    let hist_sent = grp_hist
+        .messages
+        .iter()
+        .find(|m| m.locator.source_id.as_ref().map(|s| s.as_str()) == Some(sent_id.as_str()))
+        .expect("missing outbound quote in history");
+    assert_eq!(hist_sent.thread_id, None);
+    assert_eq!(hist_sent.root_locator, Some(MessageLocator::from_source(grp_oc.clone(), id_a.as_str())));
+    assert_eq!(hist_sent.reply_to, Some(MessageLocator::from_source(grp_oc.clone(), id_c.as_str())));
+
+    // 3. Native topic/thread sets both `thread_id` and `root_locator` identically across push and history.
+    let top_internal = RemoteSpaceId::from(TOP_INT);
+    let top_oc = RemoteSpaceId::from(TOP_OC);
+    let top_root = harness.inject_peer_message(&top_internal, MessageContent::plain("topic root"), None, None).await;
+    let id_troot = top_root.source_id.clone().unwrap().as_str().to_string();
+    let top_child = harness
+        .inject_peer_message(
+            &top_internal,
+            MessageContent::plain("topic child"),
+            Some(ThreadId::from(id_troot.as_str())),
+            Some(MessageLocator::from_source(TOP_INT, id_troot.as_str())),
+        )
+        .await;
+    let id_tchild = top_child.source_id.clone().unwrap().as_str().to_string();
+    let ev_tchild = next_event(&driver, &mut rx, "topic_child", |e| match e {
+        InboundEvent::MessageCreated(m)
+            if m.locator.source_id.as_ref().map(|s| s.as_str()) == Some(id_tchild.as_str()) =>
+        {
+            Some(m.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(ev_tchild.thread_id, Some(ThreadId::from(id_troot.as_str())));
+    assert_eq!(ev_tchild.root_locator, Some(MessageLocator::from_source(top_oc.clone(), id_troot.as_str())));
+
+    let top_hist = driver
+        .list_history(HistoryReq {
+            space_id: top_oc.clone(),
+            from_ms: TimestampMs::new(0),
+            to_ms: TimestampMs::new(TimestampMs::now_utc().as_i64() + 60_000),
+            limit: 20,
+            order: HistoryOrder::Asc,
+            page_token: None,
+        })
+        .await
+        .unwrap();
+    let hist_tchild = top_hist
+        .messages
+        .iter()
+        .find(|m| m.locator.source_id.as_ref().map(|s| s.as_str()) == Some(id_tchild.as_str()))
+        .expect("missing topic child in history");
+    assert_eq!(hist_tchild.thread_id, ev_tchild.thread_id);
+    assert_eq!(hist_tchild.root_locator, ev_tchild.root_locator);
+
+    let thread_sent = driver
+        .send_message(SendMessageReq {
+            idempotency_key: IdempotencyKey::new("idem_topic_reply"),
+            expected_sender: hello.self_principal.id.clone(),
+            expected_mode: AccountMode::DelegatedUser,
+            target: OutboundTarget {
+                space_id: top_oc.clone(),
+                thread: ThreadTarget::Existing { thread_id: ThreadId::from(id_troot.as_str()) },
+                reply_to: None,
+                broadcast_to_space: false,
+            },
+            content: MessageContent::plain("topic reply"),
+            silent: false,
+            suppress_link_previews: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(thread_sent.thread_id, Some(ThreadId::from(id_troot.as_str())));
+    {
+        let st = gw.state.lock().await;
+        let reply_call = st
+            .rpc_calls
+            .iter()
+            .rev()
+            .find(|(m, _)| m == "messages.reply")
+            .expect("expected messages.reply call for topic");
+        assert_eq!(reply_call.1["in_thread"], true);
+        assert_eq!(reply_call.1["thread"], id_troot.as_str());
+    }
 
     let _ = stop_tx.send(true);
 }

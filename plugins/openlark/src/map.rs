@@ -586,7 +586,8 @@ pub fn system_notice_from_message(msg: &Message, self_id: &str, space_id: Remote
     let actor = if is_system_sender { None } else { Some(principal_ref(&msg.sender, None)) };
     SystemNoticeEvent {
         space_id,
-        thread_id: msg.thread.as_deref().filter(|s| !s.is_empty()).map(ThreadId::from),
+        // Plain main-timeline quote replies leave `msg.thread` unset; only native threads populate it.
+        thread_id: msg.thread.as_deref().filter(|s| is_valid_opaque_id(s)).map(ThreadId::from),
         notice_kind,
         content,
         actor,
@@ -608,8 +609,9 @@ pub fn message_created(
         platform_id: msg.om.as_deref().filter(|s| is_valid_opaque_id(s)).map(PlatformMessageId::from),
     };
     let thread_id = msg.thread.as_deref().filter(|s| is_valid_opaque_id(s)).map(ThreadId::from);
+    // Reply-tree root comes strictly from `msg.root`; never synthesize from `msg.thread`.
     let root_locator = msg
-        .thread
+        .root
         .as_deref()
         .filter(|s| is_valid_opaque_id(s))
         .map(|root_id| MessageLocator::from_source(space_id.clone(), root_id));
@@ -2369,6 +2371,108 @@ mod tests {
         // Omitted sender or normal human sender without system markers must NOT be dropped.
         assert!(!is_system_search_hit(None, None, None, None));
         assert!(!is_system_search_hit(Some("ou_user_1"), Some("user"), Some("text"), None));
+    }
+
+    #[test]
+    fn quote_chain_root_is_mapped_without_native_thread_id() {
+        // Plain group quote reply: gateway provides `root` + `parent` and omits `thread`.
+        let quote = Message {
+            id: "7100000000000000003".into(),
+            chat: "6900000000000000001".into(),
+            root: Some("7100000000000000001".into()),
+            thread: None,
+            parent: Some("7100000000000000002".into()),
+            sender: User { id: "7000000000000000001".into(), kind: Some("user".into()), ..Default::default() },
+            created_ms: 1_730_000_000_000,
+            content: Content { kind: "text".into(), text: Some("quoted".into()), ..Default::default() },
+            ..Default::default()
+        };
+        let ev =
+            message_created(&quote, "7000000000000000099", ActorOrigin::Peer, false, RemoteSpaceId::from("oc_group_1"));
+        assert_eq!(ev.thread_id, None);
+        assert_eq!(
+            ev.root_locator.as_ref().and_then(|l| l.source_id.as_ref()).map(|s| s.as_str()),
+            Some("7100000000000000001")
+        );
+        assert_eq!(
+            ev.reply_to.as_ref().and_then(|l| l.source_id.as_ref()).map(|s| s.as_str()),
+            Some("7100000000000000002")
+        );
+
+        // Native topic/thread reply: gateway provides both `root` and `thread`.
+        let thread_reply = Message {
+            id: "7100000000000000012".into(),
+            chat: "6900000000000000002".into(),
+            root: Some("7100000000000000010".into()),
+            thread: Some("7100000000000000010".into()),
+            parent: Some("7100000000000000011".into()),
+            sender: User { id: "7000000000000000001".into(), kind: Some("user".into()), ..Default::default() },
+            created_ms: 1_730_000_000_100,
+            content: Content { kind: "text".into(), text: Some("topic reply".into()), ..Default::default() },
+            ..Default::default()
+        };
+        let ev_thread = message_created(
+            &thread_reply,
+            "7000000000000000099",
+            ActorOrigin::Peer,
+            false,
+            RemoteSpaceId::from("oc_topic_1"),
+        );
+        assert_eq!(ev_thread.thread_id.as_ref().map(|t| t.as_str()), Some("7100000000000000010"));
+        assert_eq!(
+            ev_thread.root_locator.as_ref().and_then(|l| l.source_id.as_ref()).map(|s| s.as_str()),
+            Some("7100000000000000010")
+        );
+        assert_eq!(
+            ev_thread.reply_to.as_ref().and_then(|l| l.source_id.as_ref()).map(|s| s.as_str()),
+            Some("7100000000000000011")
+        );
+
+        // Native thread entity id without `root` populates `thread_id` without fabricating `root_locator`.
+        let distinct_thread_only = Message {
+            id: "7100000000000000022".into(),
+            chat: "6900000000000000002".into(),
+            root: None,
+            thread: Some("t_7100000000000000020".into()),
+            parent: None,
+            sender: User { id: "7000000000000000001".into(), kind: Some("user".into()), ..Default::default() },
+            created_ms: 1_730_000_000_200,
+            content: Content { kind: "text".into(), text: Some("thread echo".into()), ..Default::default() },
+            ..Default::default()
+        };
+        let ev_distinct = message_created(
+            &distinct_thread_only,
+            "7000000000000000099",
+            ActorOrigin::Peer,
+            false,
+            RemoteSpaceId::from("oc_topic_1"),
+        );
+        assert_eq!(ev_distinct.thread_id.as_ref().map(|t| t.as_str()), Some("t_7100000000000000020"));
+        assert_eq!(ev_distinct.root_locator, None);
+
+        // `system_notice` also treats `thread` as native-thread-only and ignores `root`-only quotes.
+        let quote_notice = Message {
+            id: "7100000000000000031".into(),
+            chat: "6900000000000000001".into(),
+            root: Some("7100000000000000030".into()),
+            thread: None,
+            sender: User { id: "0".into(), kind: Some("system".into()), ..Default::default() },
+            content: Content { kind: "system".into(), text: Some("notice".into()), ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(
+            system_notice_from_message(&quote_notice, "u_self", RemoteSpaceId::from("oc_group_1")).thread_id,
+            None
+        );
+
+        let thread_notice = Message { thread: Some("7100000000000000030".into()), ..quote_notice };
+        assert_eq!(
+            system_notice_from_message(&thread_notice, "u_self", RemoteSpaceId::from("oc_topic_1"))
+                .thread_id
+                .as_ref()
+                .map(|t| t.as_str()),
+            Some("7100000000000000030")
+        );
     }
 
     #[test]

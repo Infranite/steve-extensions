@@ -1560,8 +1560,18 @@ async fn handle_rpc(
                 })
                 .unwrap_or(SPACE_ID)
                 .to_string();
-            let thread =
-                p.thread.or_else(|| if p.in_thread { quote_param.as_ref().map(|m| format!("th_{m}")) } else { None });
+            let parent_msg = quote_param.as_deref().and_then(|id| st.messages.get(id));
+            let parent_thread = parent_msg.and_then(|m| m["thread"].as_str()).map(str::to_string);
+            let parent_root = parent_msg.and_then(|m| m["root"].as_str()).map(str::to_string);
+            let is_topic_chat =
+                st.chats.get(&chat).and_then(|c| c.get("kind").and_then(Value::as_str)) == Some("topic");
+            let in_thread = p.in_thread || p.thread.is_some() || parent_thread.is_some() || is_topic_chat;
+            let root = p.thread.clone().or(parent_root).or(parent_thread).or_else(|| quote_param.clone());
+            let thread = if in_thread {
+                p.thread.or(root.clone()).or_else(|| quote_param.as_ref().map(|m| format!("th_{m}")))
+            } else {
+                None
+            };
             let parent = quote_param;
             let content = strict_content_to_wire(&p.content);
             let id = st.alloc_msg_id();
@@ -1570,6 +1580,7 @@ async fn handle_rpc(
                 "id": id,
                 "om": format!("om_open_{id}"),
                 "chat": chat,
+                "root": root,
                 "thread": thread,
                 "parent": parent,
                 "sender": { "id": ME, "name": "Ada", "kind": "user" },
@@ -1857,6 +1868,44 @@ fn content_to_gw_payload(content: &MessageContent) -> (Value, Vec<Value>) {
     (json!({ "type": "text", "text": content.plain_fallback }), Vec::new())
 }
 
+impl GatewayHarness {
+    /// Inject a plain main-timeline peer quote reply carrying `root` + `parent` with `thread = null`.
+    pub async fn inject_peer_quote_reply(
+        &self,
+        space_id: &RemoteSpaceId,
+        content: MessageContent,
+        root_id: &str,
+        parent_id: &str,
+    ) -> MessageLocator {
+        let mut st = self.gw.state.lock().await;
+        let gw_chat = resolve_gateway_chat_id(&st, space_id.as_str());
+        let id = st.alloc_msg_id();
+        let ts = st.alloc_ts();
+        let (gw_content, mentions) = content_to_gw_payload(&content);
+        let msg = json!({
+            "id": id,
+            "chat": gw_chat,
+            "root": root_id,
+            "thread": Value::Null,
+            "parent": parent_id,
+            "sender": { "id": PEER, "name": "Bob", "kind": "user" },
+            "created_ms": ts,
+            "content": gw_content,
+            "mentions": mentions,
+        });
+        st.messages.insert(id.clone(), msg.clone());
+        st.broadcast_change(json!({
+            "kind": "message",
+            "op": "upsert",
+            "chat": gw_chat,
+            "mine": false,
+            "at_ms": ts,
+            "message": msg,
+        }));
+        MessageLocator::from_source(space_id.clone(), id)
+    }
+}
+
 #[async_trait]
 impl ConformanceHarness for GatewayHarness {
     async fn inject_peer_message(
@@ -1871,10 +1920,12 @@ impl ConformanceHarness for GatewayHarness {
         let id = st.alloc_msg_id();
         let ts = st.alloc_ts();
         let (gw_content, mentions) = content_to_gw_payload(&content);
+        let root = thread_id.as_ref().map(|t| t.as_str().to_string());
         let parent = reply_to.and_then(|l| l.source_id.map(|s| s.as_str().to_string()));
         let msg = json!({
             "id": id,
             "chat": gw_chat,
+            "root": root,
             "thread": thread_id.map(|t| t.as_str().to_string()),
             "parent": parent,
             "sender": { "id": PEER, "name": "Bob", "kind": "user" },
