@@ -1081,6 +1081,13 @@ pub struct OpenLarkDriver {
 }
 
 impl OpenLarkDriver {
+    fn enrich_self_principal(&self, principal: &mut PrincipalRef) {
+        if let Some(identity) = self.link.state().identity.as_ref() {
+            let self_ref = map::principal_ref(&identity.user, None);
+            map::enrich_self_principal_keys(principal, &self_ref);
+        }
+    }
+
     /// Starts the single shared gateway link and background change-stream feeder.
     pub fn start(settings: Settings, stop: watch::Receiver<bool>) -> Arc<Self> {
         Self::start_with_reaction_clock(settings, stop, Arc::new(SystemReactionClock))
@@ -2011,6 +2018,7 @@ impl OpenLarkDriver {
         let mut actor = map::principal_ref(&rx.user, None);
         if is_mine && let Some(identity) = self.link.state().identity.as_ref() {
             let self_ref = map::principal_ref(&identity.user, None);
+            map::enrich_self_principal_keys(&mut actor, &self_ref);
             if actor.display_name.is_none()
                 && let Some(name) = self_ref.display_name
             {
@@ -2265,7 +2273,8 @@ impl OpenLarkDriver {
             } else if !is_real_edit {
                 self.non_edit_update_timestamp_metrics.record_accepted();
             }
-            let editor = map::principal_ref(&msg.sender, None);
+            let mut editor = map::principal_ref(&msg.sender, None);
+            self.enrich_self_principal(&mut editor);
             let actor_origin =
                 if ch.mine || msg.sender.id == self_id { ActorOrigin::SelfManual } else { ActorOrigin::Peer };
             let platform_id = msg.om.as_deref().filter(|s| is_valid_opaque_id(s)).map(PlatformMessageId::from);
@@ -2476,6 +2485,7 @@ impl OpenLarkDriver {
             false,
             RemoteSpaceId::from(ext_space_id),
         );
+        self.enrich_self_principal(&mut created.sender);
         let content_map_ms = upsert.content_map_ms.saturating_add(map_started.elapsed().as_millis() as u64);
         let sender_started = Instant::now();
         self.resolve_sender_name_until(
@@ -3024,6 +3034,11 @@ impl OpenLarkDriver {
                 cross_app_keys: Vec::new(),
             }
         };
+        if let Some(su) = self_user {
+            map::enrich_self_principal_keys(&mut principal, &map::principal_ref(su, None));
+        } else {
+            self.enrich_self_principal(&mut principal);
+        }
         if principal.display_name.is_none()
             && is_valid_opaque_id(uid)
             && let Some(name) = self.name_book.lock().await.lookup(uid)
@@ -4060,7 +4075,9 @@ impl OpenLarkDriver {
         is_backfill: bool,
     ) -> MessageCreatedEvent {
         let space_id = RemoteSpaceId::from(self.resolve_external_space_id(&msg.chat).await);
-        map::message_created(msg, self_id, actor_origin, is_backfill, space_id)
+        let mut ev = map::message_created(msg, self_id, actor_origin, is_backfill, space_id);
+        self.enrich_self_principal(&mut ev.sender);
+        ev
     }
 
     async fn cache_space_meta(&self, internal_id: &str, chat: &Chat, ext_id: &str, now: Instant) -> SpaceMetadata {

@@ -311,6 +311,21 @@ pub fn principal_ref(u: &User, avatar_override: Option<&str>) -> PrincipalRef {
     principal_ref_with_source(u, avatar_override, NameResolutionSource::MessageInline)
 }
 
+/// Propagates structural cross-app keys (`UnionId`, `Email`, `GlobalHandle`, `TenantUserId`)
+/// from `self_principal` onto `principal` when `principal.id` is a valid non-unknown ID equal to
+/// `self_principal.id`.
+pub(crate) fn enrich_self_principal_keys(principal: &mut PrincipalRef, self_principal: &PrincipalRef) {
+    let id = principal.id.as_str().trim();
+    if id.is_empty() || id == "unknown" || principal.id != self_principal.id {
+        return;
+    }
+    for key in &self_principal.cross_app_keys {
+        if !principal.cross_app_keys.iter().any(|k| k.kind == key.kind && k.value == key.value) {
+            principal.cross_app_keys.push(key.clone());
+        }
+    }
+}
+
 /// Maps a gateway `GwDepartment` node into a validated `channel.v2` [`DepartmentRef`].
 pub fn department_ref(d: &GwDepartment) -> Option<DepartmentRef> {
     let id = d.id.as_deref()?.trim();
@@ -2446,6 +2461,31 @@ mod tests {
                 ],
             )]
         );
+    }
+
+    #[test]
+    fn enrich_self_principal_keys_matches_strict_id_without_duplicating_or_leaking_to_peers() {
+        let union_key = IdentityKey::new(IdentityKeyKind::UnionId, "on_self_100");
+        let email_key = IdentityKey::new(IdentityKeyKind::Email, "ada@acme.example");
+        let self_ref = PrincipalRef::human("u_self_100", "Ada")
+            .with_cross_app_key(union_key.clone())
+            .with_cross_app_key(email_key.clone());
+
+        // Same structural id: copies missing UnionId while deduplicating existing Email.
+        let mut mine = PrincipalRef::human("u_self_100", "Ada").with_cross_app_key(email_key.clone());
+        enrich_self_principal_keys(&mut mine, &self_ref);
+        assert_eq!(mine.cross_app_keys, vec![email_key.clone(), union_key.clone()]);
+
+        // Different id sharing identical display_name ("Ada"): never enriched.
+        let mut peer_same_name = PrincipalRef::human("u_peer_200", "Ada");
+        enrich_self_principal_keys(&mut peer_same_name, &self_ref);
+        assert!(peer_same_name.cross_app_keys.is_empty());
+
+        // Empty or `"unknown"` id: never enriched even against matching placeholder id.
+        let mut unknown = PrincipalRef::human("unknown", "Ada");
+        let unknown_self = PrincipalRef::human("unknown", "Ada").with_cross_app_key(union_key);
+        enrich_self_principal_keys(&mut unknown, &unknown_self);
+        assert!(unknown.cross_app_keys.is_empty());
     }
 
     #[test]
