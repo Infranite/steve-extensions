@@ -4,7 +4,7 @@
     "en": "Steve extensions",
     "zh-CN": "Steve 官方插件库"
   },
-  "updated_at": 1796409041740,
+  "updated_at": 1796585002126,
   "plugins": [
     {
       "id": "openlark",
@@ -65,8 +65,149 @@
       ],
       "homepage": "https://github.com/Infranite/steve-extensions/tree/main/plugins/openlark",
       "revoke_hint": "openlark-gateway cred revoke <id>",
-      "latest": "0.3.2",
+      "latest": "0.4.1",
       "versions": [
+        {
+          "version": "0.4.1",
+          "released_at": 1796585002126,
+          "protocol": 2,
+          "entry": "bin/steve-plugin-openlark",
+          "changelog": "### Other changes\n\n- **test(openlark):** drive the fallback reaction cap test with an injectable clock (#26)",
+          "config": [
+            {
+              "key": "gateway_url",
+              "label": {
+                "en": "Gateway address",
+                "zh-CN": "网关地址"
+              },
+              "hint": {
+                "en": "wss://… or https://…; ws:// and http:// only for a gateway on this machine",
+                "zh-CN": "wss://… 或 https://…；ws:// 和 http:// 只用于本机上的网关"
+              },
+              "secret": false,
+              "required": true
+            },
+            {
+              "key": "gateway_token",
+              "label": {
+                "en": "Gateway credential",
+                "zh-CN": "网关凭据"
+              },
+              "hint": {
+                "en": "Create with `openlark-gateway cred create`. Grant IM (`messages.*`, `chats.read`, `reactions.write`), `calendar.read`, and optional read scopes. Steve Hub permissions are separate.",
+                "zh-CN": "用 `openlark-gateway cred create` 创建。授予 IM、calendar.read 及所需只读域权限；Steve Hub 权限单独管理。"
+              },
+              "secret": true,
+              "required": true
+            }
+          ],
+          "artifacts": {
+            "aarch64-apple-darwin": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.4.1/openlark-0.4.1-aarch64-apple-darwin.tar.gz",
+              "sha256": "168b5e1b65e86cfbbdd8b3a2bc8c4b5d863979bb59286bb706282ea6814e6c47",
+              "size_bytes": 5231102
+            },
+            "x86_64-unknown-linux-gnu": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.4.1/openlark-0.4.1-x86_64-unknown-linux-gnu.tar.gz",
+              "sha256": "6609ca4d3b741ce477bb2cedcea5093a7e56558fe7675dea4d4c439b31d8961b",
+              "size_bytes": 5780705
+            }
+          }
+        },
+        {
+          "version": "0.4.0",
+          "released_at": 1796565906194,
+          "protocol": 2,
+          "entry": "bin/steve-plugin-openlark",
+          "changelog": "### Features\n\n- **openlark:** release 0.4.0 (non-edit update times, Markdown adapter for posts) (#24)\n\n  - Fix card refreshes and streaming updates in Feishu chats being recorded with a stale edit time and reported as arriving days late.\n  - Messages sent as you in Lark now show tables, headings, task lists, footnotes and simple HTML as readable text instead of raw Markdown syntax.",
+          "config": [
+            {
+              "key": "gateway_url",
+              "label": {
+                "en": "Gateway address",
+                "zh-CN": "网关地址"
+              },
+              "hint": {
+                "en": "wss://… or https://…; ws:// and http:// only for a gateway on this machine",
+                "zh-CN": "wss://… 或 https://…；ws:// 和 http:// 只用于本机上的网关"
+              },
+              "secret": false,
+              "required": true
+            },
+            {
+              "key": "gateway_token",
+              "label": {
+                "en": "Gateway credential",
+                "zh-CN": "网关凭据"
+              },
+              "hint": {
+                "en": "Create with `openlark-gateway cred create`. Grant IM (`messages.*`, `chats.read`, `reactions.write`), `calendar.read`, and optional read scopes. Steve Hub permissions are separate.",
+                "zh-CN": "用 `openlark-gateway cred create` 创建。授予 IM、calendar.read 及所需只读域权限；Steve Hub 权限单独管理。"
+              },
+              "secret": true,
+              "required": true
+            }
+          ],
+          "artifacts": {
+            "aarch64-apple-darwin": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.4.0/openlark-0.4.0-aarch64-apple-darwin.tar.gz",
+              "sha256": "0b8ab3587cd53628ce9ea65bd580c54e576655b580741f4967df13708011742c",
+              "size_bytes": 5244691
+            },
+            "x86_64-unknown-linux-gnu": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.4.0/openlark-0.4.0-x86_64-unknown-linux-gnu.tar.gz",
+              "sha256": "d80b92065a734cc700fc91711b101b3ce7ff6888a3197e1d35ef8988ad71daa4",
+              "size_bytes": 5801353
+            }
+          }
+        },
+        {
+          "version": "0.3.3",
+          "released_at": 1796517803503,
+          "protocol": 2,
+          "entry": "bin/steve-plugin-openlark",
+          "changelog": "### Fixes\n\n- **openlark:** release 0.3.3 (bounded chat updates, card JSON 2.0, emoji and stickers, actor names, write guard, group ids in tools) (#21)\n\n  - Bound gateway chat-change fetches with a pending-chat queue, monotonic cache-version gating, and canonical `oc_` space-id guards, so group avatar updates no longer stall the realtime feeder or create numeric-id spaces.\n  - Complete the Feishu Card JSON 2.0 / 1.0 mapping (headers, nested bracket links, image aliases, balanced code spans and fences) and degrade safely when the gateway does not send `aliases`.\n  - Map every official Feishu emoji key to Unicode, including resource-style inline keys such as `[Lark_Emoji_Glance_0]`; show Feishu-only emoji as readable text and stickers as a `[表情包]` placeholder (Feishu offers no sticker download); fill in display names and avatars for realtime reaction and directory actors.\n  - Before the gateway link has delivered its hello, a send now fails with a retryable error instead of `write_forbidden`, so a reconnecting plugin no longer looks read-only.\n  - The read-only workspace tools (message search and history reads) translate an `oc_` group id into the numeric chat id the gateway expects, so `/a` reads in groups no longer fail; direct-message ids and wiki spaces are passed through unchanged. Partly fixes #18 (item 2).",
+          "config": [
+            {
+              "key": "gateway_url",
+              "label": {
+                "en": "Gateway address",
+                "zh-CN": "网关地址"
+              },
+              "hint": {
+                "en": "wss://… or https://…; ws:// and http:// only for a gateway on this machine",
+                "zh-CN": "wss://… 或 https://…；ws:// 和 http:// 只用于本机上的网关"
+              },
+              "secret": false,
+              "required": true
+            },
+            {
+              "key": "gateway_token",
+              "label": {
+                "en": "Gateway credential",
+                "zh-CN": "网关凭据"
+              },
+              "hint": {
+                "en": "Create with `openlark-gateway cred create`. Grant IM (`messages.*`, `chats.read`, `reactions.write`), `calendar.read`, and optional read scopes. Steve Hub permissions are separate.",
+                "zh-CN": "用 `openlark-gateway cred create` 创建。授予 IM、calendar.read 及所需只读域权限；Steve Hub 权限单独管理。"
+              },
+              "secret": true,
+              "required": true
+            }
+          ],
+          "artifacts": {
+            "aarch64-apple-darwin": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.3.3/openlark-0.3.3-aarch64-apple-darwin.tar.gz",
+              "sha256": "b1d61745618ffac7dc5e7470dc38df54347e7ed47f0499f842ab1cb148231176",
+              "size_bytes": 5041018
+            },
+            "x86_64-unknown-linux-gnu": {
+              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.3.3/openlark-0.3.3-x86_64-unknown-linux-gnu.tar.gz",
+              "sha256": "a5864e8c5c69707d11dc9b517c6ea31a5f23f689678905dbd71ef2413abc605c",
+              "size_bytes": 5591484
+            }
+          }
+        },
         {
           "version": "0.3.2",
           "released_at": 1796409041740,
@@ -158,98 +299,6 @@
               "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.3.1/openlark-0.3.1-x86_64-unknown-linux-gnu.tar.gz",
               "sha256": "700e4ae3979e5f325eebe0f7e8ef8bfe1e840eaf1f2c6521adcc45fd9ac5fff8",
               "size_bytes": 5110589
-            }
-          }
-        },
-        {
-          "version": "0.3.0",
-          "released_at": 1796332816526,
-          "protocol": 2,
-          "entry": "bin/steve-plugin-openlark",
-          "changelog": "### Before upgrading\n\n- Upgrade Steve Hub to the channel.v2 release first, remove the retired `openlark-connector` plugin if installed, and configure a single `openlark` gateway credential with IM, `calendar.read`, and any desired read-only workspace scopes. (#14)\n- **Breaking:** `openlark` is now a unified `kind=provider` (`protocol: 2`) plugin replacing both legacy `openlark` (v1) and `openlark-connector`. (#14)\n\n### Features\n\n- **openlark:** unify provider on channel.v2 and merge openlark-connector (#14)\n\n  Upgrades the Feishu / Lark plugin (`openlark`) to channel.v2, combining IM, Calendar, and read-only workplace operations into a single unified plugin (replacing the separate `openlark-connector` plugin) over one gateway connection. The plugin binary can also use a Hub-managed gateway companion endpoint when a store package declares one.",
-          "config": [
-            {
-              "key": "gateway_url",
-              "label": {
-                "en": "Gateway address",
-                "zh-CN": "网关地址"
-              },
-              "hint": {
-                "en": "wss://… or https://…; ws:// and http:// only for a gateway on this machine",
-                "zh-CN": "wss://… 或 https://…；ws:// 和 http:// 只用于本机上的网关"
-              },
-              "secret": false,
-              "required": true
-            },
-            {
-              "key": "gateway_token",
-              "label": {
-                "en": "Gateway credential",
-                "zh-CN": "网关凭据"
-              },
-              "hint": {
-                "en": "Create with `openlark-gateway cred create`. Grant IM (`messages.*`, `chats.read`, `reactions.write`), `calendar.read`, and optional read scopes. Steve Hub permissions are separate.",
-                "zh-CN": "用 `openlark-gateway cred create` 创建。授予 IM、calendar.read 及所需只读域权限；Steve Hub 权限单独管理。"
-              },
-              "secret": true,
-              "required": true
-            }
-          ],
-          "artifacts": {
-            "aarch64-apple-darwin": {
-              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.3.0/openlark-0.3.0-aarch64-apple-darwin.tar.gz",
-              "sha256": "524a2c931e2a2b91d67098468c4d6b5fcfd3e60304e2cf44b7ca35bc2adc11f9",
-              "size_bytes": 4556061
-            },
-            "x86_64-unknown-linux-gnu": {
-              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.3.0/openlark-0.3.0-x86_64-unknown-linux-gnu.tar.gz",
-              "sha256": "9e3430c22b20ff92d6e95794b3bd3ff3d644293a34071fb3062dd284e3dcefd4",
-              "size_bytes": 5068200
-            }
-          }
-        },
-        {
-          "version": "0.2.0",
-          "released_at": 1796149210000,
-          "protocol": 1,
-          "entry": "bin/steve-plugin-openlark",
-          "changelog": "### Before upgrading\n\n- openlark now requires an openlark-gateway that supports history_time.v1 (time-anchored history). Upgrade the gateway before updating the openlark plugins. (#13)\n\n### Other changes\n\n- Add openlark-connector plugin and calendar.v1 profile (#9)\n- Add read-only multi-domain Connector v2 ops to openlark-connector (#10)\n- openlark: concurrent feed digestion, singleflight chat lookup, and remove oc_retry (#11)\n- openlark: use gateway history_time.v1 for time-anchored history and drop walk-back (#12)\n- **ci(release):** trigger release on any plugin file change and derive version from conventional commits (#13)\n\n  Merging any change under `plugins/` to `main` now automatically derives the next SemVer version and changelog from Conventional Commits, publishes archives with `SHA256SUMS`, and updates `steve-store.json` without manual version edits. Merging this PR will trigger the first automated release for `openlark` and `openlark-connector`, including previously unreleased changes from PRs #10, #11, and #12 (note: #12 requires an `openlark-gateway` version supporting `history_time.v1`).",
-          "config": [
-            {
-              "key": "gateway_url",
-              "label": {
-                "en": "Gateway address",
-                "zh-CN": "网关地址"
-              },
-              "hint": {
-                "en": "wss://… or https://…; ws:// and http:// only for a gateway on this machine",
-                "zh-CN": "wss://… 或 https://…；ws:// 和 http:// 只用于本机上的网关"
-              },
-              "secret": false,
-              "required": true
-            },
-            {
-              "key": "gateway_token",
-              "label": {
-                "en": "Gateway credential",
-                "zh-CN": "网关凭据"
-              },
-              "hint": {
-                "en": "Create with `openlark-gateway cred create`. Credential scopes grant methods; the gateway's `[safety] writes` sets target restrictions (`open` removes them). Steve Hub permissions are separate.",
-                "zh-CN": "用 `openlark-gateway cred create` 创建。凭据的 scope 决定可调用的方法；网关的 `[safety] writes` 决定可写的目标（`open` 解除目标限制）。Steve Hub 权限单独管理。"
-              },
-              "secret": true,
-              "required": true
-            }
-          ],
-          "artifacts": {
-            "aarch64-apple-darwin": {
-              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.2.0/openlark-0.2.0-aarch64-apple-darwin.tar.gz",
-              "sha256": "236d6c4b42e395eb28dedb72b69d5c4828be71f11421d2a05b082a5dd5392e4a"
-            },
-            "x86_64-unknown-linux-gnu": {
-              "url": "https://github.com/Infranite/steve-extensions/releases/download/openlark-v0.2.0/openlark-0.2.0-x86_64-unknown-linux-gnu.tar.gz",
-              "sha256": "593031d5c1b3d8f6a93f333c22226c6a78821b014c159a1145248c05b4652ffd"
             }
           }
         }

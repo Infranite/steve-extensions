@@ -199,6 +199,25 @@ impl ChatMapStore {
         InternalLookup::NeedsFetch
     }
 
+    /// Looks up a verified non-DM `oc_...` mapping without consulting `direct_chats` or `oc_misses`.
+    pub fn lookup_verified_oc(&self, internal_id: &str) -> Option<String> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).internal_to_oc.get(internal_id).cloned()
+    }
+
+    /// Returns `true` when `internal_id` is cached as a 1:1 direct-message chat (`kind == "p2p"`)
+    /// within `direct_ttl`, evicting an expired entry if present.
+    pub fn is_direct_chat_cached(&self, internal_id: &str, now: Instant) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&recorded_at) = st.direct_chats.get(internal_id) else {
+            return false;
+        };
+        if now.saturating_duration_since(recorded_at) < self.direct_ttl {
+            return true;
+        }
+        st.direct_chats.remove(internal_id);
+        false
+    }
+
     /// Looks up the internal gateway chat ID for a verified `oc_...` open chat ID.
     pub fn lookup_internal(&self, oc_id: &str) -> Option<String> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());

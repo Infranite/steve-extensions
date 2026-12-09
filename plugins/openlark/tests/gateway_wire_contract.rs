@@ -30,7 +30,7 @@ use steve_channel_api::{
     SpaceListReq, StreamGapReason, SubscribeFrom, SubscribeReq, SubscriptionId, SystemNoticeKind, TenantKind,
     ThreadHistoryReq, ThreadId, ThreadTarget, TimestampMs,
 };
-use steve_plugin_openlark::driver::OpenLarkDriver;
+use steve_plugin_openlark::driver::{OpenLarkDriver, ReactionClock};
 use steve_plugin_openlark::gateway::wire;
 use tokio::sync::watch;
 
@@ -94,7 +94,10 @@ async fn changes_subscribe_sends_only_valid_openlark_protocol_change_kinds() {
         serde_json::from_value(sub_params).expect("changes.subscribe must pass deny_unknown_fields");
     assert!(parsed.from_head);
     assert_eq!(parsed.after, None);
-    assert_eq!(parsed.kinds, vec![StrictChangeKind::Message, StrictChangeKind::Reaction, StrictChangeKind::Gap]);
+    assert_eq!(
+        parsed.kinds,
+        vec![StrictChangeKind::Message, StrictChangeKind::Chat, StrictChangeKind::Reaction, StrictChangeKind::Gap]
+    );
 
     let _ = stop_tx.send(true);
 }
@@ -517,6 +520,86 @@ async fn reactions_events_v1_feature_name_and_nested_reaction_change_origins() {
 }
 
 #[tokio::test]
+async fn realtime_structured_reaction_without_inline_name_resolves_name_book_and_self_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::full()).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let hello = driver.hello().await.unwrap();
+    let expected_self_name = hello.self_principal.display_name.clone();
+    assert!(expected_self_name.is_some(), "MockGateway self identity must carry display_name");
+
+    let (_sub, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+    {
+        let mut st = gw.state.lock().await;
+        // First seed PEER display name into `name_book` via a named reaction.
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": "upsert",
+            "message_id": "7200000000000000401",
+            "chat": SPACE_ID,
+            "mine": false,
+            "at_ms": 1_730_000_060_000_i64,
+            "reaction": {
+                "action": "add",
+                "emoji": "THUMBSUP",
+                "user": { "id": PEER, "name": "Bob", "kind": "user" },
+                "at_ms": 1_730_000_060_000_i64,
+                "mine": false,
+                "auto": false
+            }
+        }));
+        // Then emit a PEER structured reaction WITHOUT inline name -> resolves from `name_book`.
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": "upsert",
+            "message_id": "7200000000000000402",
+            "chat": SPACE_ID,
+            "mine": false,
+            "at_ms": 1_730_000_061_000_i64,
+            "reaction": {
+                "action": "add",
+                "emoji": "SMILE",
+                "user": { "id": PEER, "kind": "user" },
+                "at_ms": 1_730_000_061_000_i64,
+                "mine": false,
+                "auto": false
+            }
+        }));
+        // And emit a self structured reaction WITHOUT inline name -> resolves from gateway `identity`.
+        st.broadcast_change(json!({
+            "kind": "reaction",
+            "op": "upsert",
+            "message_id": "7200000000000000403",
+            "chat": SPACE_ID,
+            "mine": true,
+            "at_ms": 1_730_000_062_000_i64,
+            "reaction": {
+                "action": "add",
+                "emoji": "FullMoonFace",
+                "user": { "id": ME, "kind": "user" },
+                "at_ms": 1_730_000_062_000_i64,
+                "mine": true,
+                "auto": false
+            }
+        }));
+    }
+
+    let _seed = next_event(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let e_peer = next_event(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let InboundEvent::ReactionChanged(r_peer) = e_peer else { unreachable!() };
+    assert_eq!(r_peer.actor.display_name.as_deref(), Some("Bob"));
+    assert_eq!(r_peer.actor.name_source, Some(steve_channel_api::NameResolutionSource::CachedRoster));
+
+    let e_self = next_event(&mut rx, |e| matches!(e, InboundEvent::ReactionChanged(_))).await;
+    let InboundEvent::ReactionChanged(r_self) = e_self else { unreachable!() };
+    assert_eq!(r_self.actor.display_name, expected_self_name);
+    assert_eq!(r_self.emoji, EmojiRef::unicode("🌝"));
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
 async fn outbound_send_reply_edit_recall_reactions_and_upload_match_deny_unknown_fields() {
     let dir = tempfile::tempdir().unwrap();
     let gw = MockGateway::start(GatewayState::full()).await;
@@ -818,6 +901,141 @@ async fn outbound_send_reply_edit_recall_reactions_and_upload_match_deny_unknown
     assert_eq!(edit_count, 1);
     assert_eq!(recall_count, 1);
     assert_eq!(reaction_count, 2);
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn outbound_post_markdown_adapter_works_for_send_and_edit_with_and_without_mentions() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = MockGateway::start(GatewayState::full()).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let hello = driver.hello().await.unwrap();
+    let self_id = hello.self_principal.id.clone();
+
+    // 1. Outbound send WITHOUT @: heading + table + fenced code block.
+    let no_mention_content = MessageContent::from_blocks(
+        vec![
+            ContentBlock::Heading { level: 2, inlines: vec![InlineNode::text("巡检报告")] },
+            ContentBlock::Paragraph {
+                inlines: vec![InlineNode::text("| 节点 | 状态 |\n|---|---|\n| edge-1 | **正常** |")],
+            },
+            ContentBlock::CodeBlock {
+                language: Some("markdown".into()),
+                code: "# 保留井号\n| a | b |\n|---|---|".into(),
+            },
+        ],
+        ContentProvenance::default(),
+    );
+    let sent_no_at = driver
+        .send_message(SendMessageReq {
+            idempotency_key: IdempotencyKey::new("idem-post-md-no-at"),
+            expected_sender: self_id.clone(),
+            expected_mode: AccountMode::DelegatedUser,
+            target: OutboundTarget::main_timeline(SPACE_ID),
+            content: no_mention_content,
+            silent: false,
+            suppress_link_previews: false,
+        })
+        .await
+        .unwrap();
+
+    // 2. Outbound send WITH @ inside heading + table.
+    let with_mention_content = MessageContent::from_blocks(
+        vec![
+            ContentBlock::Heading {
+                level: 3,
+                inlines: vec![
+                    InlineNode::text("待确认 "),
+                    InlineNode::mention_user(PrincipalRef::human(PEER, "Bob"), false),
+                ],
+            },
+            ContentBlock::Paragraph {
+                inlines: vec![InlineNode::text("| 责任人 | 事项 |\n|---|---|\n| @Bob | 上线检查 |")],
+            },
+        ],
+        ContentProvenance::default(),
+    );
+    let _sent_with_at = driver
+        .send_message(SendMessageReq {
+            idempotency_key: IdempotencyKey::new("idem-post-md-with-at"),
+            expected_sender: self_id.clone(),
+            expected_mode: AccountMode::DelegatedUser,
+            target: OutboundTarget::main_timeline(SPACE_ID),
+            content: with_mention_content,
+            silent: false,
+            suppress_link_previews: false,
+        })
+        .await
+        .unwrap();
+
+    // 3. Edit message ALSO goes through `render_outbound_content` adapter.
+    driver
+        .edit_message(EditMessageReq {
+            idempotency_key: IdempotencyKey::new("idem-post-md-edit"),
+            expected_sender: self_id,
+            expected_mode: AccountMode::DelegatedUser,
+            target: sent_no_at.locator.clone(),
+            content: MessageContent::from_blocks(
+                vec![
+                    ContentBlock::Heading { level: 1, inlines: vec![InlineNode::text("已更新")] },
+                    ContentBlock::Paragraph {
+                        inlines: vec![InlineNode::text("| 节点 | 状态 |\n|---|---|\n| edge-1 | 已恢复 |")],
+                    },
+                ],
+                ContentProvenance::default(),
+            ),
+        })
+        .await
+        .unwrap();
+
+    let calls = gw.state.lock().await.rpc_calls.clone();
+    let sends: Vec<StrictMessagesSend> = calls
+        .iter()
+        .filter(|(m, _)| m == "messages.send")
+        .map(|(_, p)| serde_json::from_value(p.clone()).expect("StrictMessagesSend"))
+        .collect();
+    assert_eq!(sends.len(), 2);
+
+    assert!(sends[0].mentions.is_empty());
+    match &sends[0].content {
+        common::StrictOutboundContent::Post { title, markdown, attachments } => {
+            assert_eq!(title, &None);
+            assert!(attachments.is_empty());
+            assert_eq!(
+                markdown,
+                "**巡检报告**\n\n- 节点：edge-1；状态：**正常**\n\n```markdown\n# 保留井号\n| a | b |\n|---|---|\n```"
+            );
+        }
+        other => panic!("expected Content::Post, got {other:?}"),
+    }
+
+    assert_eq!(sends[1].mentions.len(), 1);
+    assert_eq!(sends[1].mentions[0].user, PEER);
+    match &sends[1].content {
+        common::StrictOutboundContent::Post { title, markdown, attachments } => {
+            assert_eq!(title, &None);
+            assert!(attachments.is_empty());
+            assert_eq!(markdown, "**待确认 @Bob**\n\n- 责任人：@Bob；事项：上线检查");
+        }
+        other => panic!("expected Content::Post, got {other:?}"),
+    }
+
+    let edits: Vec<StrictMessagesEdit> = calls
+        .iter()
+        .filter(|(m, _)| m == "messages.edit")
+        .map(|(_, p)| serde_json::from_value(p.clone()).expect("StrictMessagesEdit"))
+        .collect();
+    assert_eq!(edits.len(), 1);
+    match &edits[0].content {
+        common::StrictOutboundContent::Post { title, markdown, attachments } => {
+            assert_eq!(title, &None);
+            assert!(attachments.is_empty());
+            assert_eq!(markdown, "**已更新**\n\n- 节点：edge-1；状态：已恢复");
+        }
+        other => panic!("expected Content::Post, got {other:?}"),
+    }
 
     let _ = stop_tx.send(true);
 }
@@ -2393,11 +2611,50 @@ async fn recv_msg_and_ack(
 
 #[tokio::test]
 async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_blocks_live_messages() {
+    struct ManualReactionClock {
+        now: std::sync::Mutex<std::time::Instant>,
+        notify: tokio::sync::Notify,
+    }
+    impl ManualReactionClock {
+        fn new() -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                now: std::sync::Mutex::new(std::time::Instant::now()),
+                notify: tokio::sync::Notify::new(),
+            })
+        }
+        fn advance(&self, delta: Duration) {
+            *self.now.lock().unwrap() += delta;
+            self.notify.notify_waiters();
+        }
+    }
+    impl ReactionClock for ManualReactionClock {
+        fn now(&self) -> std::time::Instant {
+            *self.now.lock().unwrap()
+        }
+        fn sleep_until(
+            &self,
+            deadline: std::time::Instant,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                loop {
+                    let notified = self.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if *self.now.lock().unwrap() >= deadline {
+                        return;
+                    }
+                    notified.await;
+                }
+            })
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
+    let (gate1_tx, gate1_rx) = watch::channel(false);
     let mut state = GatewayState::minimal();
     state.features.push("im.v1".to_string());
     state.scopes = vec!["chats.read".to_string(), "messages.read".to_string()];
-    state.reactions_list_delay = Some(Duration::from_millis(120));
+    state.reactions_list_gate = Some(gate1_rx);
     state.reactions.insert(
         "7200000000000000801".to_string(),
         vec![json!({ "emoji": "OK", "count": 1, "users": [ME], "mine": true })],
@@ -2421,14 +2678,17 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
     settings.timing.reaction_hydrate_timeout = Duration::from_millis(200);
     settings.timing.fallback_reaction_cooldown = Duration::from_millis(120);
     settings.timing.fallback_reaction_window = Duration::from_millis(250);
-    let driver = OpenLarkDriver::start(settings.clone(), stop_rx);
+    let clock1 = ManualReactionClock::new();
+    let driver = OpenLarkDriver::start_with_reaction_clock(settings.clone(), stop_rx, clock1.clone());
     let _hello = driver.hello().await.unwrap();
     gw.wait_for_subscribe_gen(0).await;
 
     let (sub1, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
 
     // 1. Multiple duplicate fallback changes for two messages BEFORE a live message in the same
-    // batch: live message must arrive first, and only ONE batched `reactions.list` RPC is sent.
+    // batch: hold `reactions.list` behind an explicit gate so the live message must arrive before
+    // the fallback RPC is released, then verify ONE coalesced `reactions.list` RPC is sent.
+    let rpc_notify_1 = gw.state.lock().await.rpc_started_notify.clone();
     gw.state.lock().await.broadcast_changes_batch(vec![
         json!({ "kind": "reaction", "op": "update", "chat": SPACE_ID, "message_id": "7200000000000000801", "at_ms": 1_730_000_050_001_i64 }),
         json!({ "kind": "reaction", "op": "update", "chat": SPACE_ID, "message_id": "7200000000000000801", "at_ms": 1_730_000_050_002_i64 }),
@@ -2449,22 +2709,31 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
         }),
     ]);
 
+    let start_wait_1 = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let notified = rpc_notify_1.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if gw.state.lock().await.rpc_started.iter().any(|(m, _)| m == "reactions.list") {
+            break;
+        }
+        let rem = start_wait_1.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::timeout(rem, notified).await.expect("reactions.list did not start");
+    }
+    recv_msg_and_ack(&driver, &sub1.subscription, &mut rx, "7200000000000000803").await;
+    let _ = gate1_tx.send(true);
+
     let mut observed = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while observed.len() < 3 {
+    while observed.len() < 2 {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         let batch = tokio::time::timeout(rem, rx.recv()).await.expect("timed out waiting for events").unwrap();
         let seq = batch.seq;
         observed.extend(batch.events);
         driver.ack(AckBatchReq { subscription: sub1.subscription.clone(), seq }).await.unwrap();
     }
-    assert!(
-        matches!(&observed[0].payload, InboundEvent::MessageCreated(m) if m.locator.source_id.as_ref().map(|s| s.as_str()) == Some("7200000000000000803")),
-        "live message must be emitted before deferred fallback reaction RPC completes: got {:?}",
-        observed.iter().map(|e| &e.payload).collect::<Vec<_>>()
-    );
+    assert!(matches!(&observed[0].payload, InboundEvent::ReactionChanged(_)));
     assert!(matches!(&observed[1].payload, InboundEvent::ReactionChanged(_)));
-    assert!(matches!(&observed[2].payload, InboundEvent::ReactionChanged(_)));
 
     let list_calls_1: Vec<Vec<String>> = gw
         .state
@@ -2481,7 +2750,7 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
     // 2. A batch with 115 distinct fallback message IDs splits into two RPCs (100 + 15) with ZERO drops.
     {
         let mut st = gw.state.lock().await;
-        st.reactions_list_delay = None;
+        st.reactions_list_gate = None;
         st.rpc_calls.clear();
         let mut items = Vec::with_capacity(116);
         for i in 0..115_u64 {
@@ -2519,6 +2788,7 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
     let queried_all: std::collections::HashSet<String> = list_calls_2.into_iter().flatten().collect();
     assert_eq!(queried_all.len(), 115);
     assert!(driver.reaction_worker_metrics().batch_cap_deferred >= 1);
+    clock1.advance(settings.timing.fallback_reaction_window);
 
     // 3a. Failed fallback `reactions.list` enters cooldown without blocking live traffic, keeps both
     //     806 and 808 queued, and delivers both once cooldown expires.
@@ -2575,6 +2845,7 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
     driver.flush_reaction_worker().await;
     let cooldown_calls_during = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "reactions.list").count();
     assert_eq!(cooldown_calls_during, 1, "subsequent fallback reaction must wait in queue during cooldown");
+    clock1.advance(settings.timing.fallback_reaction_cooldown);
 
     let mut retried_msgs = std::collections::HashSet::new();
     let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -2597,21 +2868,40 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
     let metrics_3a = driver.reaction_worker_metrics();
     assert!(metrics_3a.list_rpc_retries >= 1);
     assert!(metrics_3a.cooldown_deferred >= 1);
+    clock1.advance(settings.timing.fallback_reaction_window);
 
     // 3b. Timed-out fallback `reactions.list` triggers cooldown and auto-retries when latency recovers.
-    {
+    let (gate3b_tx, gate3b_rx) = watch::channel(false);
+    let rpc_notify_3b = {
         let mut st = gw.state.lock().await;
-        st.reactions_list_delay = Some(Duration::from_millis(320));
+        st.reactions_list_gate = Some(gate3b_rx);
+        st.rpc_started.clear();
+        let notify = st.rpc_started_notify.clone();
         st.broadcast_change(json!({
             "kind": "reaction", "op": "update", "chat": SPACE_ID, "message_id": "7200000000000000811", "at_ms": 1_730_000_053_000_i64
         }));
+        notify
+    };
+    let start_wait_3b = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let notified = rpc_notify_3b.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if gw.state.lock().await.rpc_started.iter().any(|(m, _)| m == "reactions.list") {
+            break;
+        }
+        let rem = start_wait_3b.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::timeout(rem, notified).await.expect("timed out waiting for reactions.list start");
     }
+    clock1.advance(settings.timing.reaction_hydrate_timeout);
     let timeout_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while driver.reaction_worker_metrics().list_rpc_timeouts == 0 {
         assert!(tokio::time::Instant::now() < timeout_deadline, "timed out waiting for reactions.list timeout metric");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    gw.state.lock().await.reactions_list_delay = None;
+    gw.state.lock().await.reactions_list_gate = None;
+    let _ = gate3b_tx.send(true);
+    clock1.advance(settings.timing.fallback_reaction_cooldown);
     let recovered_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let rem = recovered_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2649,7 +2939,8 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
     let mut settings2 = gw2.settings(dir2.path());
     settings2.timing.fallback_reaction_window = Duration::from_millis(400);
     settings2.timing.fallback_reaction_cooldown = Duration::from_millis(40);
-    let driver2 = OpenLarkDriver::start(settings2, stop_rx2);
+    let clock2 = ManualReactionClock::new();
+    let driver2 = OpenLarkDriver::start_with_reaction_clock(settings2.clone(), stop_rx2, clock2.clone());
     let _ = driver2.hello().await.unwrap();
     gw2.wait_for_subscribe_gen(0).await;
     let (sub2, mut rx2) = driver2.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
@@ -2726,6 +3017,7 @@ async fn fallback_reaction_batch_dedupes_batches_caps_cools_down_and_never_block
         "per-window cap must bound in-window fallback reactions.list RPCs to 6"
     );
     assert!(driver2.reaction_worker_metrics().window_cap_deferred >= 1);
+    clock2.advance(settings2.timing.fallback_reaction_window);
 
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while seen_window_reactions.len() < 8 {
@@ -3172,4 +3464,127 @@ async fn reaction_worker_aborts_inflight_messages_get_promptly_on_stop() {
         elapsed < Duration::from_millis(500),
         "reaction worker must exit promptly on stop instead of waiting for 5s messages.get (took {elapsed:?})"
     );
+}
+
+#[tokio::test]
+async fn chat_changes_emit_space_updated_and_ignore_noisy_unavatar_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::full();
+    state.chats.insert(
+        "7200999".to_string(),
+        json!({
+            "id": "7200999",
+            "oc": "oc_chat_events_1",
+            "kind": "group",
+            "name": "Group One",
+            "external": false,
+            "member_count": 5,
+            "bot_count": 1,
+        }),
+    );
+
+    let gw = MockGateway::start(state).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let driver = OpenLarkDriver::start(gw.settings(dir.path()), stop_rx);
+    let _hello = driver.hello().await.unwrap();
+    gw.wait_for_subscribe_gen(0).await;
+
+    let (_, mut rx) = driver.subscribe(SubscribeReq { from: SubscribeFrom::Now }).await.unwrap();
+
+    // Prime space cache so diff detects AvatarChanged cleanly.
+    let meta = driver.get_space(&RemoteSpaceId::from("oc_chat_events_1")).await.unwrap();
+    assert!(meta.avatar_asset_id.is_none());
+
+    // 1. `op: "upsert"` with new avatar emits `AvatarChanged` (resolving to `oc_`).
+    gw.state.lock().await.broadcast_change(json!({
+        "kind": "chat",
+        "op": "upsert",
+        "at_ms": 1_730_000_050_000_i64,
+        "chat": {
+            "id": "7200999",
+            "oc": "oc_chat_events_1",
+            "kind": "group",
+            "name": "Group One",
+            "external": false,
+            "member_count": 5,
+            "bot_count": 1,
+            "avatar_ref": "a.c.7200999.v1_new_ava"
+        }
+    }));
+    let ev1 = next_event(&mut rx, |e| matches!(e, InboundEvent::SpaceUpdated(_))).await;
+    let InboundEvent::SpaceUpdated(s1) = ev1 else { unreachable!() };
+    assert_eq!(s1.space_id.as_str(), "oc_chat_events_1");
+    assert_eq!(s1.change, steve_channel_api::SpaceChangeKind::AvatarChanged);
+    assert_eq!(
+        s1.metadata.as_ref().and_then(|m| m.avatar_asset_id.as_ref()).map(|a| a.as_str()),
+        Some("a.c.7200999.v1_new_ava")
+    );
+
+    // 2. Identical `op: "upsert"` AND bare `op: "update"` feed-card bump emit nothing and call NO `chats.get`.
+    let calls_before = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "chats.get").count();
+    {
+        let mut st = gw.state.lock().await;
+        st.broadcast_change(json!({
+            "kind": "chat",
+            "op": "upsert",
+            "at_ms": 1_730_000_051_000_i64,
+            "chat": {
+                "id": "7200999",
+                "oc": "oc_chat_events_1",
+                "kind": "group",
+                "name": "Group One",
+                "external": false,
+                "member_count": 5,
+                "bot_count": 1,
+                "avatar_ref": "a.c.7200999.v1_new_ava"
+            }
+        }));
+        st.broadcast_change(json!({
+            "kind": "chat",
+            "op": "update",
+            "at_ms": 1_730_000_052_000_i64,
+            "chat": "7200999"
+        }));
+    }
+
+    // 3. Hydrated `op: "update"` carrying a changed `avatar_ref` DOES emit `AvatarChanged` without `chats.get`.
+    gw.state.lock().await.broadcast_change(json!({
+        "kind": "chat",
+        "op": "update",
+        "at_ms": 1_730_000_053_000_i64,
+        "chat": {
+            "id": "7200999",
+            "oc": "oc_chat_events_1",
+            "kind": "group",
+            "name": "Group One",
+            "external": false,
+            "member_count": 5,
+            "bot_count": 1,
+            "avatar_ref": "a.c.7200999.v2_feed_ava"
+        }
+    }));
+    let ev2 = next_event(&mut rx, |e| matches!(e, InboundEvent::SpaceUpdated(_))).await;
+    let InboundEvent::SpaceUpdated(s2) = ev2 else { unreachable!() };
+    assert_eq!(s2.change, steve_channel_api::SpaceChangeKind::AvatarChanged);
+    assert_eq!(
+        s2.metadata.as_ref().and_then(|m| m.avatar_asset_id.as_ref()).map(|a| a.as_str()),
+        Some("a.c.7200999.v2_feed_ava")
+    );
+    let calls_after = gw.state.lock().await.rpc_calls.iter().filter(|(m, _)| m == "chats.get").count();
+    assert_eq!(calls_after, calls_before, "noisy chat updates must never issue extra chats.get RPCs");
+
+    // 4. `op: "delete"` emits `SpaceChangeKind::Left`.
+    gw.state.lock().await.broadcast_change(json!({
+        "kind": "chat",
+        "op": "delete",
+        "at_ms": 1_730_000_054_000_i64,
+        "chat": "7200999"
+    }));
+    let ev3 = next_event(&mut rx, |e| matches!(e, InboundEvent::SpaceUpdated(_))).await;
+    let InboundEvent::SpaceUpdated(s3) = ev3 else { unreachable!() };
+    assert_eq!(s3.space_id.as_str(), "oc_chat_events_1");
+    assert_eq!(s3.change, steve_channel_api::SpaceChangeKind::Left);
+    assert!(s3.metadata.is_none());
+
+    let _ = stop_tx.send(true);
 }

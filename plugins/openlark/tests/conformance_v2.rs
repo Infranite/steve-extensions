@@ -850,3 +850,136 @@ async fn ws_media_proxy_handles_contact_party_avatar_zero_max_bytes_and_utf8_upl
 
     let _ = stop_tx.send(true);
 }
+
+#[tokio::test]
+async fn send_message_before_gateway_hello_and_after_disconnect_returns_upstream_unavailable() {
+    use steve_channel_api::{
+        AccountMode, AuthState, IdempotencyKey, MessageContent, OutboundTarget, PrincipalId, RetryDirective,
+        SendMessageReq,
+    };
+    use steve_plugin_openlark::config::{Settings, Timing};
+    use tokio::net::TcpListener;
+    use zeroize::Zeroizing;
+
+    // 1. Silent listener accepts TCP without completing WebSocket handshake or gateway `hello`,
+    //    putting the driver first in `LinkStatus::Connecting` and then `LinkStatus::Down`.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let dir_pre = tempfile::tempdir().unwrap();
+    let settings_pre = Settings {
+        gateway: steve_plugin_openlark::config::endpoints(&format!("ws://{silent_addr}")).unwrap(),
+        gateway_token: Zeroizing::new(common::GW_TOKEN.to_string()),
+        data: dir_pre.path().to_path_buf(),
+        timing: Timing {
+            health_tick: Duration::from_secs(60),
+            call_timeout: Duration::from_millis(120),
+            reconnect_min: Duration::from_millis(50),
+            reconnect_max: Duration::from_millis(100),
+            hello_wait: Duration::from_millis(100),
+            ..Timing::default()
+        },
+        enabled_capabilities: None,
+    };
+    let (stop_pre_tx, stop_pre_rx) = watch::channel(false);
+    let pre_driver = OpenLarkDriver::start(settings_pre, stop_pre_rx);
+
+    let health_connecting = pre_driver.health().await.unwrap();
+    assert_eq!(health_connecting.auth_state, AuthState::Degraded);
+    assert_ne!(
+        health_connecting.write_policy,
+        WritePolicy::Forbidden,
+        "pre-hello driver must not advertise WritePolicy::Forbidden"
+    );
+
+    let err_connecting = pre_driver
+        .send_message(SendMessageReq {
+            idempotency_key: IdempotencyKey::new("idem-e2e-connecting"),
+            expected_sender: PrincipalId::from(common::ME),
+            expected_mode: AccountMode::DelegatedUser,
+            target: OutboundTarget::main_timeline(SPACE_ID),
+            content: MessageContent::plain("connecting send"),
+            silent: false,
+            suppress_link_previews: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_connecting.code, ChannelErrorCode::UpstreamUnavailable);
+    assert_eq!(err_connecting.retry, RetryDirective::Backoff);
+
+    // Wait past `call_timeout` so the link transitions to `LinkStatus::Down`.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let err_down = pre_driver
+        .send_message(SendMessageReq {
+            idempotency_key: IdempotencyKey::new("idem-e2e-down"),
+            expected_sender: PrincipalId::from(common::ME),
+            expected_mode: AccountMode::DelegatedUser,
+            target: OutboundTarget::main_timeline(SPACE_ID),
+            content: MessageContent::plain("down send"),
+            silent: false,
+            suppress_link_previews: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_down.code, ChannelErrorCode::UpstreamUnavailable);
+    assert_eq!(err_down.retry, RetryDirective::Backoff);
+
+    let _ = stop_pre_tx.send(true);
+    accept_task.abort();
+
+    // 2. Post-hello with read-only credential -> WriteForbidden (-32006).
+    let dir_ro = tempfile::tempdir().unwrap();
+    let mut ro_state = GatewayState::minimal();
+    ro_state.scopes = vec!["chats.read".into(), "messages.read".into()];
+    ro_state.write_mode = None;
+    let gw_ro = MockGateway::start(ro_state).await;
+    let (stop_ro_tx, stop_ro_rx) = watch::channel(false);
+    let ro_driver = OpenLarkDriver::start(gw_ro.settings(dir_ro.path()), stop_ro_rx);
+    let ro_hello = ro_driver.hello().await.unwrap();
+    assert_eq!(ro_hello.write_policy, WritePolicy::Forbidden);
+
+    let ro_err = ro_driver
+        .send_message(SendMessageReq {
+            idempotency_key: IdempotencyKey::new("idem-e2e-ro"),
+            expected_sender: ro_hello.self_principal.id,
+            expected_mode: AccountMode::DelegatedUser,
+            target: OutboundTarget::main_timeline(SPACE_ID),
+            content: MessageContent::plain("read-only rejected"),
+            silent: false,
+            suppress_link_previews: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(ro_err.code, ChannelErrorCode::WriteForbidden);
+    assert_eq!(ro_err.code.json_rpc_code(), -32006);
+    let _ = stop_ro_tx.send(true);
+
+    // 3. Post-hello with full write capabilities -> send succeeds.
+    let dir_ok = tempfile::tempdir().unwrap();
+    let gw_ok = MockGateway::start(GatewayState::full()).await;
+    let (stop_ok_tx, stop_ok_rx) = watch::channel(false);
+    let ok_driver = OpenLarkDriver::start(gw_ok.settings(dir_ok.path()), stop_ok_rx);
+    let ok_hello = ok_driver.hello().await.unwrap();
+    assert_eq!(ok_hello.write_policy, WritePolicy::Allowed);
+
+    let receipt = ok_driver
+        .send_message(SendMessageReq {
+            idempotency_key: IdempotencyKey::new("idem-e2e-ok"),
+            expected_sender: ok_hello.self_principal.id,
+            expected_mode: AccountMode::DelegatedUser,
+            target: OutboundTarget::main_timeline(SPACE_ID),
+            content: MessageContent::plain("writable send"),
+            silent: false,
+            suppress_link_previews: false,
+        })
+        .await
+        .unwrap();
+    assert!(receipt.locator.platform_id.is_some());
+    let _ = stop_ok_tx.send(true);
+}
