@@ -120,6 +120,7 @@ pub struct GatewayState {
     pub chats_resolve_delay: Option<Duration>,
     pub messages_get_delay: Option<Duration>,
     pub reactions_list_delay: Option<Duration>,
+    pub reactions_list_gate: Option<tokio::sync::watch::Receiver<bool>>,
     /// When true, reject non-decimal `chat` parameters on gateway RPCs (`openlark-gateway::lark_id`).
     pub strict_decimal_chat_ids: bool,
     pub revoked_self: bool,
@@ -315,6 +316,7 @@ impl GatewayState {
             chats_resolve_delay: None,
             messages_get_delay: None,
             reactions_list_delay: None,
+            reactions_list_gate: None,
             strict_decimal_chat_ids: false,
             revoked_self: false,
             subscribers: Vec::new(),
@@ -1009,7 +1011,7 @@ async fn handle_rpc(
     params: Value,
     out_tx: &mpsc::UnboundedSender<Value>,
 ) -> Result<Value, Value> {
-    let (pre_delay, started_notify) = {
+    let (pre_delay, gate, started_notify) = {
         let mut st = state.lock().await;
         st.rpc_started.push((method.to_string(), params.clone()));
         let notify = st.rpc_started_notify.clone();
@@ -1020,9 +1022,13 @@ async fn handle_rpc(
             "reactions.list" => st.reactions_list_delay.or_else(|| st.rpc_delays.get(method).copied()),
             _ => st.rpc_delays.get(method).copied(),
         };
-        (delay, notify)
+        let gate = if method == "reactions.list" { st.reactions_list_gate.clone() } else { None };
+        (delay, gate, notify)
     };
     started_notify.notify_waiters();
+    if let Some(mut rx) = gate {
+        let _ = rx.wait_for(|&released| released).await;
+    }
     if let Some(delay) = pre_delay {
         tokio::time::sleep(delay).await;
     }

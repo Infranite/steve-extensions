@@ -1354,12 +1354,20 @@ fn parse_inline_style(slice: &str) -> Option<(usize, TextStyleFlags, &str)> {
     None
 }
 
-/// Validates and renders a `channel.v2` [`MessageContent`] into strict `openlark-protocol`
-/// outbound text/markdown, mentions, attachments, and explicit [`DegradationCode`]s.
-pub fn render_outbound_content(
-    content: &MessageContent,
-    limits: &ChannelLimits,
-) -> Result<RenderedOutbound, ChannelError> {
+/// Intermediate unadapted outbound payload produced by [`assemble_outbound_raw`] before
+/// post-Markdown adaptation and limit enforcement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawOutbound {
+    pub text: String,
+    pub has_rich: bool,
+    pub mentions: Vec<OutboundMention>,
+    pub attachments: Vec<OutboundAttachment>,
+    pub degradations: Vec<DegradationCode>,
+}
+
+/// Validates a `channel.v2` [`MessageContent`] and assembles raw outbound text/markdown,
+/// mentions, attachments, and degradation codes prior to post-Markdown adaptation.
+pub fn assemble_outbound_raw(content: &MessageContent) -> Result<RawOutbound, ChannelError> {
     if let Err(v) = content.validate() {
         return Err(ChannelError::invalid_field("content", violation_code(&v)));
     }
@@ -1373,17 +1381,22 @@ pub fn render_outbound_content(
         render_block_markdown(block, &mut md_parts, &mut mentions, &mut attachments, &mut degradations, &mut has_rich);
     }
 
-    let rendered = if md_parts.is_empty() { content.plain_fallback.clone() } else { md_parts.join("\n\n") };
+    let text = if md_parts.is_empty() { content.plain_fallback.clone() } else { md_parts.join("\n\n") };
+    Ok(RawOutbound { text, has_rich, mentions, attachments, degradations })
+}
+
+/// Enforces `max_text_bytes` and `max_text_chars` against the final outbound payload text.
+pub fn check_outbound_limits(text: &str, limits: &ChannelLimits) -> Result<(), ChannelError> {
     let clamped = limits.clamped_to_ceiling();
-    if rendered.len() > clamped.max_text_bytes {
+    if text.len() > clamped.max_text_bytes {
         return Err(ChannelError::limit_exceeded(
             ChannelErrorCode::ContentTooLarge,
             "max_text_bytes",
             clamped.max_text_bytes as u64,
-            Some(rendered.len() as u64),
+            Some(text.len() as u64),
         ));
     }
-    let char_count = rendered.chars().count();
+    let char_count = text.chars().count();
     if char_count > clamped.max_text_chars as usize {
         return Err(ChannelError::limit_exceeded(
             ChannelErrorCode::ContentTooLarge,
@@ -1392,9 +1405,83 @@ pub fn render_outbound_content(
             Some(char_count as u64),
         ));
     }
+    Ok(())
+}
 
-    let markdown = has_rich.then(|| rendered.clone());
-    Ok(RenderedOutbound { text: rendered, title: None, markdown, mentions, attachments, degradations })
+/// Validates and renders a `channel.v2` [`MessageContent`] into strict `openlark-protocol`
+/// outbound text/markdown, mentions, attachments, and explicit [`DegradationCode`]s.
+///
+/// Runs the Layer 1 Feishu `post` Markdown adapter before `max_text_bytes` / `max_text_chars`
+/// checks so byte/char limits always reflect the final outbound payload.
+pub fn render_outbound_content(
+    content: &MessageContent,
+    limits: &ChannelLimits,
+) -> Result<RenderedOutbound, ChannelError> {
+    let raw = assemble_outbound_raw(content)?;
+    let (adapted, stats) = crate::post_markdown::adapt_post_markdown_with_stats(&raw.text);
+
+    let mut has_rich = raw.has_rich;
+    let apply_adapted = raw.has_rich || stats.has_plain_promotion_rewrite();
+    if !raw.has_rich && stats.has_plain_promotion_rewrite() {
+        has_rich = true;
+    }
+
+    let raw_bytes = raw.text.len();
+    let (final_text, was_rewritten) = match (apply_adapted, adapted) {
+        (true, std::borrow::Cow::Owned(s)) if raw.text.trim().is_empty() || !s.trim().is_empty() => {
+            if let Err(err) = check_outbound_limits(&s, limits) {
+                // Repeating long table headers on wide tables can push a sendable sub-limit
+                // message over max_text_chars / max_text_bytes. Fall back verbatim to raw text so
+                // adaptation never turns a sendable message into ContentTooLarge.
+                tracing::debug!(
+                    raw_bytes,
+                    adapted_bytes = s.len(),
+                    error = ?err,
+                    "post-adapted outbound markdown exceeded channel limits; falling back to raw"
+                );
+                has_rich = raw.has_rich;
+                (raw.text, false)
+            } else {
+                (s, true)
+            }
+        }
+        (true, std::borrow::Cow::Owned(_)) => {
+            // Non-empty input adapted down to whitespace/empty: fall back verbatim so valid
+            // messages like `<!-- note -->`, `<div></div>`, or `##   ` are never dropped or
+            // rejected as empty_content.
+            has_rich = raw.has_rich;
+            (raw.text, false)
+        }
+        _ => (raw.text, false),
+    };
+
+    if was_rewritten {
+        tracing::debug!(
+            tables = stats.tables,
+            headings = stats.headings,
+            task_items = stats.task_items,
+            footnotes = stats.footnotes,
+            html_nodes = stats.html_nodes,
+            indented_code_blocks = stats.indented_code_blocks,
+            images = stats.images,
+            email_autolinks = stats.email_autolinks,
+            raw_bytes,
+            adapted_bytes = final_text.len(),
+            "adapted outbound markdown for Feishu post rendering"
+        );
+    } else {
+        check_outbound_limits(&final_text, limits)?;
+    }
+
+    let markdown = has_rich.then(|| final_text.clone());
+    Ok(RenderedOutbound {
+        text: final_text,
+        title: None,
+        markdown,
+        mentions: raw.mentions,
+        attachments: raw.attachments,
+        degradations: raw.degradations,
+    })
 }
 
 fn violation_code(v: &steve_channel_api::ContentViolation) -> &'static str {
@@ -1608,7 +1695,9 @@ fn render_inlines_markdown(inlines: &[InlineNode], mentions: &mut Vec<OutboundMe
 ///
 /// - When `allow_media` is `true` and `rendered.attachments` is non-empty, emits `Content::Image`
 ///   or `Content::File` without `mentions` (the gateway rejects mentions on image/file messages).
-/// - When `rendered.markdown` is present, emits `Content::Post` (`title` optional, `markdown`).
+/// - When `rendered.markdown` is present, emits `Content::Post` (`title` optional, `markdown`),
+///   which has already been adapted to Feishu post-safe Markdown and checked against limits by
+///   [`render_outbound_content`].
 /// - Otherwise emits `Content::Text` (`text`).
 pub fn attach_outbound_body(params: &mut Map<String, Value>, rendered: &RenderedOutbound, allow_media: bool) {
     if allow_media && let Some(att) = rendered.attachments.first() {
@@ -2397,5 +2486,252 @@ mod tests {
         let unknown_self = PrincipalRef::human("unknown", "Ada").with_cross_app_key(union_key);
         enrich_self_principal_keys(&mut unknown, &unknown_self);
         assert!(unknown.cross_app_keys.is_empty());
+    }
+
+    #[test]
+    fn outbound_post_adapts_tables_and_headings_without_and_with_mentions() {
+        let rich_no_mention = MessageContent::from_blocks(
+            vec![
+                ContentBlock::Heading { level: 2, inlines: vec![InlineNode::text("发布结果")] },
+                ContentBlock::Paragraph {
+                    inlines: vec![InlineNode::text("| 模块 | 状态 |\n|---|---|\n| openlark | **通过** |")],
+                },
+            ],
+            ContentProvenance::default(),
+        );
+        let rendered_no_at = render_outbound_content(&rich_no_mention, &ChannelLimits::default()).unwrap();
+        assert_eq!(rendered_no_at.markdown.as_deref(), Some("**发布结果**\n\n- 模块：openlark；状态：**通过**"));
+        let mut params_no_at = Map::new();
+        attach_outbound_body(&mut params_no_at, &rendered_no_at, true);
+        assert_eq!(params_no_at["content"]["type"], "post");
+        assert!(params_no_at.get("mentions").is_none());
+
+        let with_mention = MessageContent::from_blocks(
+            vec![
+                ContentBlock::Heading {
+                    level: 1,
+                    inlines: vec![
+                        InlineNode::text("请确认 "),
+                        InlineNode::mention_user(PrincipalRef::human("71001", "Alice"), false),
+                    ],
+                },
+                ContentBlock::Paragraph {
+                    inlines: vec![InlineNode::text("| 负责 | 任务 |\n|---|---|\n| @Alice | 回归 |")],
+                },
+            ],
+            ContentProvenance::default(),
+        );
+        let rendered_at = render_outbound_content(&with_mention, &ChannelLimits::default()).unwrap();
+        assert_eq!(rendered_at.markdown.as_deref(), Some("**请确认 @Alice**\n\n- 负责：@Alice；任务：回归"));
+        let mut params_at = Map::new();
+        attach_outbound_body(&mut params_at, &rendered_at, true);
+        assert_eq!(params_at["content"]["type"], "post");
+        assert_eq!(params_at["mentions"], json!([{ "user": "71001" }]));
+    }
+
+    #[test]
+    fn outbound_pure_table_paragraph_promotes_to_post_while_plain_indented_text_stays_text() {
+        let pure_table = MessageContent::from_blocks(
+            vec![ContentBlock::Paragraph {
+                inlines: vec![
+                    InlineNode::mention_user(PrincipalRef::human("71002", "Bob"), false),
+                    InlineNode::text("\n\n| A | B |\n|---|---|\n| 1 | 2 |"),
+                ],
+            }],
+            ContentProvenance::default(),
+        );
+        let rendered = render_outbound_content(&pure_table, &ChannelLimits::default()).unwrap();
+        assert_eq!(rendered.markdown.as_deref(), Some("@Bob\n\n- A：1；B：2"));
+        let mut params = Map::new();
+        attach_outbound_body(&mut params, &rendered, true);
+        assert_eq!(params["content"]["type"], "post");
+        assert_eq!(params["mentions"], json!([{ "user": "71002" }]));
+
+        let indented_plain = MessageContent::plain("    plain log line 1\n    plain log line 2");
+        let rendered_plain = render_outbound_content(&indented_plain, &ChannelLimits::default()).unwrap();
+        assert!(rendered_plain.markdown.is_none());
+        assert_eq!(rendered_plain.text, "    plain log line 1\n    plain log line 2");
+        let mut plain_params = Map::new();
+        attach_outbound_body(&mut plain_params, &rendered_plain, true);
+        assert_eq!(plain_params["content"]["type"], "text");
+    }
+
+    #[test]
+    fn outbound_limits_apply_to_post_adapted_output_and_reject_empty_result() {
+        // Table expands when repeating headers: raw bytes (fit inside 55) succeed verbatim when
+        // post-adapted output exceeds tight_bytes, instead of turning sendable raw text into ContentTooLarge.
+        let expanding = MessageContent::plain("| ColumnHeaderA | ColumnHeaderB |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |");
+        let raw = assemble_outbound_raw(&expanding).unwrap();
+        let adapted_len = crate::post_markdown::adapt_post_markdown(&raw.text).len();
+        assert!(raw.text.len() < adapted_len);
+        let tight_bytes = ChannelLimits { max_text_bytes: adapted_len - 1, ..Default::default() };
+        let rendered = render_outbound_content(&expanding, &tight_bytes).unwrap();
+        assert_eq!(rendered.text, raw.text);
+        assert_eq!(rendered.markdown, None);
+
+        // When the raw text itself exceeds max_text_bytes, ContentTooLarge still fires against raw.
+        let too_tight_bytes = ChannelLimits { max_text_bytes: raw.text.len() - 1, ..Default::default() };
+        let err = render_outbound_content(&expanding, &too_tight_bytes).unwrap_err();
+        assert_eq!(err.code, ChannelErrorCode::ContentTooLarge);
+        assert_eq!(
+            err.detail,
+            ErrorDetail::LimitExceeded {
+                limit_name: "max_text_bytes".into(),
+                max_value: (raw.text.len() - 1) as u64,
+                actual_value: Some(raw.text.len() as u64),
+            }
+        );
+
+        // CJK chars check: adapted char count exceeds tight max_text_chars while raw fits -> verbatim fallback.
+        let cjk_two_rows = MessageContent::plain(
+            "| 长期运行监控指标名称甲 | 状态 |\n|---|---|\n| 壹 | 贰 |\n| 参 | 肆 |\n| 伍 | 陆 |\n| 柒 | 捌 |\n| 玖 | 拾 |",
+        );
+        let raw_cjk2 = assemble_outbound_raw(&cjk_two_rows).unwrap();
+        let raw_chars2 = raw_cjk2.text.chars().count();
+        let adapted_cjk2 = crate::post_markdown::adapt_post_markdown(&raw_cjk2.text);
+        let adapted_chars2 = adapted_cjk2.chars().count();
+        assert!(adapted_chars2 > raw_chars2);
+        let tight_chars = ChannelLimits {
+            max_text_chars: (adapted_chars2 - 1) as u32,
+            max_text_bytes: adapted_cjk2.len() + 100,
+            ..Default::default()
+        };
+        let cjk_fallback = render_outbound_content(&cjk_two_rows, &tight_chars).unwrap();
+        assert_eq!(cjk_fallback.text, raw_cjk2.text);
+        assert_eq!(cjk_fallback.markdown, None);
+
+        let too_tight_chars = ChannelLimits {
+            max_text_chars: (raw_chars2 - 1) as u32,
+            max_text_bytes: adapted_cjk2.len() + 100,
+            ..Default::default()
+        };
+        let err_chars = render_outbound_content(&cjk_two_rows, &too_tight_chars).unwrap_err();
+        assert_eq!(err_chars.code, ChannelErrorCode::ContentTooLarge);
+        assert_eq!(
+            err_chars.detail,
+            ErrorDetail::LimitExceeded {
+                limit_name: "max_text_chars".into(),
+                max_value: (raw_chars2 - 1) as u64,
+                actual_value: Some(raw_chars2 as u64),
+            }
+        );
+
+        // Wide separator dashes shrink below limit after adaptation and succeed.
+        let wide_dashes =
+            MessageContent::plain(format!("| A | B |\n|{}|{}|\n| 1 | 2 |", "-".repeat(40), "-".repeat(40)));
+        let shrunk_limits = ChannelLimits { max_text_bytes: 25, max_text_chars: 25, ..Default::default() };
+        let ok = render_outbound_content(&wide_dashes, &shrunk_limits).unwrap();
+        assert_eq!(ok.markdown.as_deref(), Some("- A：1；B：2"));
+
+        // Empty-cell table adapts to empty string and falls back to raw plain text verbatim.
+        let empty_cells_table = MessageContent::plain("|   |   |\n|---|---|");
+        let fallback = render_outbound_content(&empty_cells_table, &ChannelLimits::default()).unwrap();
+        assert_eq!(fallback.text, "|   |   |\n|---|---|");
+        assert_eq!(fallback.markdown, None);
+    }
+
+    #[test]
+    fn sub_4k_wide_table_falls_back_to_raw_when_adapted_exceeds_default_limits() {
+        const COLS: usize = 20;
+        const ROWS: usize = 22;
+        let mut table = String::from("|");
+        for c in 0..COLS {
+            table.push_str(&format!(" Col{c:02}_LongMonitorMetricHeaderX |"));
+        }
+        table.push_str("\n|");
+        for _ in 0..COLS {
+            table.push_str("---|");
+        }
+        for _ in 0..ROWS {
+            table.push_str("\n|");
+            for _ in 0..COLS {
+                table.push_str(" 1 |");
+            }
+        }
+
+        let plain = MessageContent::plain(&table);
+        let raw_plain = assemble_outbound_raw(&plain).unwrap();
+        assert!(
+            raw_plain.text.chars().count() < 4_000,
+            "expected raw chars < 4000, got {}",
+            raw_plain.text.chars().count()
+        );
+        let adapted_plain = crate::post_markdown::adapt_post_markdown(&raw_plain.text);
+        assert!(
+            adapted_plain.chars().count() > 12_000,
+            "expected adapted chars > 12000, got {}",
+            adapted_plain.chars().count()
+        );
+
+        let default_limits = ChannelLimits::default();
+        let plain_out = render_outbound_content(&plain, &default_limits).unwrap();
+        assert_eq!(plain_out.text, raw_plain.text);
+        assert_eq!(plain_out.markdown, None);
+
+        let rich = MessageContent::from_blocks(
+            vec![
+                ContentBlock::Paragraph {
+                    inlines: vec![InlineNode::styled(
+                        TextStyleFlags::NONE.bold(),
+                        vec![InlineNode::text("指标汇总：")],
+                    )],
+                },
+                ContentBlock::Paragraph { inlines: vec![InlineNode::text(&table)] },
+            ],
+            ContentProvenance::default(),
+        );
+        let raw_rich = assemble_outbound_raw(&rich).unwrap();
+        assert!(raw_rich.has_rich);
+        assert!(raw_rich.text.chars().count() < 4_000);
+        let rich_out = render_outbound_content(&rich, &default_limits).unwrap();
+        assert_eq!(rich_out.text, raw_rich.text);
+        assert_eq!(rich_out.markdown.as_deref(), Some(raw_rich.text.as_str()));
+
+        let smaller_than_raw = ChannelLimits { max_text_bytes: raw_plain.text.len() - 1, ..Default::default() };
+        let err = render_outbound_content(&plain, &smaller_than_raw).unwrap_err();
+        assert_eq!(err.code, ChannelErrorCode::ContentTooLarge);
+    }
+
+    #[test]
+    fn plain_email_and_task_rewrites_do_not_promote_plain_text_to_post() {
+        let email_plain = MessageContent::plain("联系 <ops@example.com> 看 foo_bar_baz");
+        let email_out = render_outbound_content(&email_plain, &ChannelLimits::default()).unwrap();
+        assert_eq!(email_out.text, "联系 <ops@example.com> 看 foo_bar_baz");
+        assert_eq!(email_out.markdown, None);
+
+        let task_plain = MessageContent::plain("- [ ] 检查 foo_bar_baz");
+        let task_out = render_outbound_content(&task_plain, &ChannelLimits::default()).unwrap();
+        assert_eq!(task_out.text, "- [ ] 检查 foo_bar_baz");
+        assert_eq!(task_out.markdown, None);
+    }
+
+    #[test]
+    fn non_empty_input_adapting_to_blank_falls_back_to_raw_text() {
+        for raw_case in ["|   |   |\n|---|---|\n", "##   ", "<!-- note -->", "<div></div>"] {
+            let content = MessageContent::plain(raw_case);
+            let rendered = render_outbound_content(&content, &ChannelLimits::default())
+                .unwrap_or_else(|e| panic!("non-empty {raw_case:?} must never fail with empty_content: {e:?}"));
+            assert_eq!(rendered.text, raw_case);
+            assert_eq!(rendered.markdown, None);
+        }
+
+        let blank_rich_heading = MessageContent::from_blocks(
+            vec![ContentBlock::Heading { level: 2, inlines: vec![InlineNode::text("   ")] }],
+            ContentProvenance::default(),
+        );
+        let rich_rendered = render_outbound_content(&blank_rich_heading, &ChannelLimits::default())
+            .expect("rich blank heading must fall back without empty_content");
+        assert!(!rich_rendered.text.is_empty());
+        assert_eq!(rich_rendered.markdown.as_deref(), Some(rich_rendered.text.as_str()));
+
+        let standalone_header = MessageContent::plain("| H1 | H2 |\n|---|---|");
+        let ok_header = render_outbound_content(&standalone_header, &ChannelLimits::default()).unwrap();
+        assert_eq!(ok_header.text, "H1；H2");
+        assert_eq!(ok_header.markdown.as_deref(), Some("H1；H2"));
+
+        let standalone_img = MessageContent::plain("<img src=\"https://example.com/a.png\" alt=\"架构图\">");
+        let ok_img = render_outbound_content(&standalone_img, &ChannelLimits::default()).unwrap();
+        assert_eq!(ok_img.text, "[架构图](https://example.com/a.png)");
+        assert_eq!(ok_img.markdown.as_deref(), Some("[架构图](https://example.com/a.png)"));
     }
 }
